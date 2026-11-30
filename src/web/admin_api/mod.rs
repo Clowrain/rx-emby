@@ -8,8 +8,10 @@ use axum::{
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
+mod assets;
 mod auth;
 mod media;
+mod recognizer;
 pub(crate) mod smart_view_bundle;
 mod system;
 mod users;
@@ -32,6 +34,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/admin/configs",
             get(system::list_configs).post(system::update_configs),
         )
+        .route("/api/admin/configs/reveal", post(system::reveal_config))
         .route("/api/admin/sync/trigger", post(system::trigger_sync))
         .route("/api/admin/sync/logs", get(system::list_sync_logs))
         .route("/api/admin/cache/stats", get(system::image_cache_stats))
@@ -142,6 +145,58 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/api/admin/scrape/cancel",
             post(media::cancel_scrape_task),
+        )
+        .route(
+            "/api/admin/media/:id/batch_adjust_episodes",
+            post(media::batch_adjust_work_episodes),
+        )
+        .route(
+            "/api/admin/folders/:id/bind_external",
+            post(media::bind_folder_external),
+        )
+        .route(
+            "/api/admin/folders/:id/convert_local",
+            post(media::convert_folder_local),
+        )
+        .route(
+            "/api/admin/folders/batch_convert_local",
+            post(media::batch_convert_folders_local),
+        )
+        .route(
+            "/api/admin/scraper/search",
+            get(media::search_scraper_candidates),
+        )
+        .route(
+            "/api/admin/media/cleanup_orphan_cache",
+            post(recognizer::cleanup_orphan_cache),
+        )
+        .route(
+            "/api/admin/recognizer/test",
+            post(recognizer::test_recognizer),
+        )
+        .route(
+            "/api/admin/recognizer/dry_run",
+            post(recognizer::dry_run_sync),
+        )
+        .route(
+            "/api/admin/recognizer/directories",
+            get(recognizer::list_recognizer_directories),
+        )
+        .route(
+            "/api/admin/recognizer/exclude_prefix",
+            post(recognizer::update_exclude_prefix),
+        )
+        .route("/api/admin/sync/reparse", post(recognizer::reparse_sync))
+        .route("/api/admin/assets/export", get(assets::export_assets))
+        .route(
+            "/api/admin/assets/import/preview",
+            post(assets::preview_import_assets)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/admin/assets/import/apply",
+            post(assets::apply_import_assets)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
             "/api/admin/virtual_libraries",

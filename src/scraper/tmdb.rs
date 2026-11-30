@@ -307,6 +307,50 @@ pub struct TmdbEpisodeDetailResp {
 }
 
 impl AppState {
+    pub async fn search_tmdb_candidates(
+        &self, query: &str, year: Option<i32>, media_type: Option<&str>,
+    ) -> Result<Vec<super::resolver::ExternalSearchCandidate>> {
+        self.scraper.limiter.load().until_ready().await;
+        let cfg = self.config.load();
+        let endpoint = match media_type {
+            Some("movie") => "movie",
+            Some("tv") => "tv",
+            _ => "multi",
+        };
+        let url = format!("{}/search/{endpoint}", cfg.tmdb_api_base);
+        let mut req = self.tmdb_client.load().get(url)
+            .query(&[("api_key", cfg.tmdb_api_key.as_str()), ("language", "zh-CN"), ("query", query)]);
+        if let Some(year) = year {
+            match endpoint {
+                "movie" => req = req.query(&[("primary_release_year", year)]),
+                "tv" => req = req.query(&[("first_air_date_year", year)]),
+                _ => {}
+            }
+        }
+        let response: serde_json::Value = read_json_bounded(
+            req.send().await.map_err(reqwest::Error::without_url)?
+                .error_for_status().map_err(reqwest::Error::without_url)?
+        ).await?;
+        Ok(tmdb_candidates(&response["results"], endpoint))
+    }
+
+    pub async fn find_tmdb_by_imdb_id(
+        &self, imdb_id: &str,
+    ) -> Result<Vec<super::resolver::ExternalSearchCandidate>> {
+        anyhow::ensure!(imdb_id.strip_prefix("tt").is_some_and(|n|
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())), "IMDb ID 无效");
+        self.scraper.limiter.load().until_ready().await;
+        let cfg = self.config.load();
+        let response: serde_json::Value = read_json_bounded(self.tmdb_client.load()
+            .get(format!("{}/find/{imdb_id}", cfg.tmdb_api_base))
+            .query(&[("api_key", cfg.tmdb_api_key.as_str()), ("language", "zh-CN"), ("external_source", "imdb_id")])
+            .send().await.map_err(reqwest::Error::without_url)?
+            .error_for_status().map_err(reqwest::Error::without_url)?).await?;
+        let mut hits = tmdb_candidates(&response["movie_results"], "movie");
+        hits.extend(tmdb_candidates(&response["tv_results"], "tv"));
+        Ok(hits)
+    }
+
     /// 智能刮削入口：支持已知 TMDB ID 双向探测，以及无 ID 混合搜索匹配
     pub async fn scrape_tmdb_metadata(
         &self,
@@ -350,7 +394,7 @@ impl AppState {
             .await
     }
 
-    async fn fetch_tmdb_by_id(&self, tmdb_id: i32, media_type: &str) -> Result<ScrapedMetadata> {
+    pub(super) async fn fetch_tmdb_by_id(&self, tmdb_id: i32, media_type: &str) -> Result<ScrapedMetadata> {
         self.scraper.limiter.load().until_ready().await;
 
         let cfg = self.config.load();
@@ -369,10 +413,9 @@ impl AppState {
             .get(&url)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("请求 TMDB 详情失败")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("TMDB 返回非成功状态码: {}", resp.status()));
-        }
+        let resp = resp.error_for_status().map_err(reqwest::Error::without_url)?;
 
         if media_type == "movie" {
             let mut m: MovieDetailResp = read_json_bounded(resp)
@@ -844,4 +887,21 @@ mod tests {
         assert_eq!(stages[0].release_type, 4);
         assert_eq!(stages[0].date, "2026-10-01");
     }
+}
+
+fn tmdb_candidates(rows: &serde_json::Value, default_type: &str) -> Vec<super::resolver::ExternalSearchCandidate> {
+    rows.as_array().into_iter().flatten().filter_map(|row| {
+        let media_type = row["media_type"].as_str().unwrap_or(default_type);
+        if !matches!(media_type, "movie" | "tv") { return None; }
+        let id = i32::try_from(row["id"].as_i64()?).ok()?;
+        let field = |key: &str| row[key].as_str().map(str::to_owned);
+        Some(super::resolver::ExternalSearchCandidate {
+            source: "tmdb".into(), external_id: id.to_string(), tmdb_id: Some(id),
+            title: field("title").or_else(|| field("name"))?,
+            original_title: field("original_title").or_else(|| field("original_name")),
+            year: parse_year_from_date(row["release_date"].as_str().or_else(|| row["first_air_date"].as_str())),
+            media_type: media_type.into(), overview: field("overview"), poster_path: field("poster_path"),
+            rating: row["vote_average"].as_f64().map(|v| v as f32),
+        })
+    }).collect()
 }

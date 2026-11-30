@@ -1,0 +1,338 @@
+use super::{bangumi, douban, normalize_for_match, upsert_media_work, WorkUpsertMode};
+use crate::state::AppState;
+use anyhow::{ensure, Result};
+use sqlx::{PgPool, Postgres, Transaction};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExternalSearchCandidate {
+    pub source: String,
+    pub external_id: String,
+    pub tmdb_id: Option<i32>,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<i32>,
+    pub media_type: String,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub rating: Option<f32>,
+}
+
+pub struct ExternalDetail {
+    pub candidate: ExternalSearchCandidate,
+    pub imdb_id: Option<String>,
+    pub aliases: Vec<String>,
+    pub countries: Vec<String>,
+    pub genres: Vec<String>,
+}
+
+pub async fn search_external_candidates(
+    state: &AppState,
+    source: &str,
+    query: &str,
+    year: Option<i32>,
+    media_type: Option<&str>,
+) -> Result<Vec<ExternalSearchCandidate>> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure!(
+        media_type.is_none_or(|t| matches!(t, "tv" | "movie")),
+        "影视类型无效"
+    );
+    let mut hits = match source {
+        "tmdb" => {
+            state
+                .search_tmdb_candidates(query, year, media_type)
+                .await?
+        }
+        "bangumi" => bangumi::search_bangumi_candidates(state, query).await?,
+        "douban" => douban::search_douban_candidates(state, query, media_type).await?,
+        _ => anyhow::bail!("不支持的影视元数据来源：{source}"),
+    };
+    hits.retain(|c| media_type.is_none_or(|kind| c.media_type == kind));
+    hits.sort_by_key(|c| std::cmp::Reverse(score(c, query, year, media_type)));
+    Ok(hits)
+}
+
+// Normalized edit similarity, on a 0–100 scale, preserving character order.
+pub(super) fn similarity(left: &str, right: &str) -> i32 {
+    let left = normalize_for_match(left);
+    let right: Vec<char> = normalize_for_match(right).chars().collect();
+    let len = left.chars().count().max(right.len());
+    if left.is_empty() || right.is_empty() {
+        return 0;
+    }
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (i, a) in left.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in right.iter().enumerate() {
+            let previous = row[j + 1];
+            row[j + 1] = (diagonal + (a != *b) as usize)
+                .min(previous + 1)
+                .min(row[j] + 1);
+            diagonal = previous;
+        }
+    }
+    (100 * (len - row[right.len()]) / len) as i32
+}
+
+pub(super) fn score(
+    c: &ExternalSearchCandidate,
+    title: &str,
+    year: Option<i32>,
+    media_type: Option<&str>,
+) -> i32 {
+    let title_score = similarity(title, &c.title).max(
+        c.original_title
+            .as_deref()
+            .map_or(0, |original| similarity(title, original)),
+    );
+    if title_score < 75 {
+        return 0;
+    }
+    let year_score = match year.zip(c.year).map(|(a, b)| a.abs_diff(b)) {
+        Some(0) => 25,
+        Some(1) => 10,
+        Some(_) => return 0,
+        None => 0,
+    };
+    title_score * 2
+        + year_score
+        + if media_type == Some(c.media_type.as_str()) {
+            15
+        } else {
+            0
+        }
+}
+
+pub(super) async fn fetch_external_detail(
+    state: &AppState,
+    source: &str,
+    external_id: &str,
+    media_type: Option<&str>,
+) -> Result<ExternalDetail> {
+    let prefix = match source {
+        "bangumi" => "bgm:",
+        "douban" => "douban:",
+        _ => anyhow::bail!("不支持的影视元数据来源：{source}"),
+    };
+    let id: i64 = external_id
+        .strip_prefix(prefix)
+        .unwrap_or(external_id)
+        .parse()?;
+    ensure!(id > 0, "外部条目 ID 无效");
+    match source {
+        "bangumi" => bangumi::fetch_detail(state, id).await,
+        _ => douban::fetch_douban_detail(state, id, media_type).await,
+    }
+}
+
+pub async fn bind_folder_to_external(
+    state: &AppState,
+    folder_id: i64,
+    source: &str,
+    external_id: &str,
+    media_type: Option<&str>,
+    remember_rule: bool,
+) -> Result<i64> {
+    ensure!(
+        media_type.is_none_or(|t| matches!(t, "tv" | "movie")),
+        "影视类型无效"
+    );
+    let (inferred, category): (String, String) =
+        sqlx::query_as("SELECT inferred_media_type, category FROM sync_folders WHERE id = $1")
+            .bind(folder_id)
+            .fetch_one(&state.db)
+            .await?;
+    let kind = media_type.unwrap_or(&inferred);
+    let id = if source == "tmdb" {
+        let tmdb_id: i32 = external_id
+            .strip_prefix("tmdb:")
+            .unwrap_or(external_id)
+            .parse()?;
+        ensure!(tmdb_id > 0, "TMDB ID 无效");
+        let existing: Option<(i64, bool)> = sqlx::query_as(
+            "SELECT id, metadata_refresh_requested FROM media_works WHERE tmdb_id=$1 AND media_type=$2",
+        ).bind(tmdb_id).bind(kind).fetch_optional(&state.db).await?;
+        let work_id = if let Some((id, false)) = existing {
+            id
+        } else {
+            let meta = state.fetch_tmdb_by_id(tmdb_id, kind).await?;
+            upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?
+        };
+        let mut tx = state.db.begin().await?;
+        attach(&mut tx, folder_id, work_id, "verified", true, Some(tmdb_id)).await?;
+        remember(&mut tx, folder_id, work_id, remember_rule).await?;
+        tx.commit().await?;
+        if kind == "tv" {
+            if let Err(err) = super::scrape_work_seasons_by_id(state, work_id, true).await {
+                tracing::warn!("人工绑定后分集刮削失败 work_id={work_id}: {err:#}");
+            }
+        }
+        work_id
+    } else {
+        let mut detail = fetch_external_detail(state, source, external_id, Some(kind)).await?;
+        if let Some(media_type) = media_type {
+            detail.candidate.media_type = media_type.into();
+        }
+        store_detail(state, folder_id, &category, detail, true, remember_rule).await?
+    };
+    super::invalidate_admin_stats(state).await;
+    super::broadcast_verified_work(state, id, &category);
+    Ok(id)
+}
+
+pub async fn convert_folder_to_local_work(state: &AppState, folder_id: i64) -> Result<i64> {
+    convert_local(state, folder_id, true).await
+}
+
+/// 本地作品的跨实例稳定标识：基于归一化后的目录路径取 sha256 前 16 位 hex，
+/// 避免使用自增 folder_id 导致导入目标实例后与他人作品静默串绑。
+pub(super) fn local_external_id(root_dir: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = root_dir
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("local:{hex}")
+}
+
+pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool) -> Result<i64> {
+    let mut tx = state.db.begin().await?;
+    let (kind, title, year, category, root_dir): (String, String, Option<i32>, String, String) = sqlx::query_as(
+        "SELECT inferred_media_type, clean_title, year, category, root_dir FROM sync_folders WHERE id=$1 FOR UPDATE",
+    ).bind(folder_id).fetch_one(&mut *tx).await?;
+    let id = sqlx::query_scalar(
+        "INSERT INTO media_works (media_type,title,year,category,metadata_source,external_id,metadata_version,metadata_fetched_at)
+         VALUES ($1,$2,$3,$4,'local',$5,2,NOW())
+         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id
+         RETURNING id",
+    ).bind(&kind).bind(title).bind(year).bind(&category).bind(local_external_id(&root_dir))
+        .fetch_one(&mut *tx).await?;
+    attach(&mut tx, folder_id, id, "local_verified", manual, None).await?;
+    if kind == "tv" {
+        seed_local_episodes(&mut tx, id, folder_id).await?;
+    }
+    tx.commit().await?;
+    state.caches.metadata_tag_map_cache.invalidate_all();
+    super::invalidate_admin_stats(state).await;
+    super::broadcast_verified_work(state, id, &category);
+    Ok(id)
+}
+
+pub(super) async fn store_detail(
+    state: &AppState,
+    folder_id: i64,
+    category: &str,
+    detail: ExternalDetail,
+    manual: bool,
+    remember_rule: bool,
+) -> Result<i64> {
+    let mut tx = state.db.begin().await?;
+    let c = detail.candidate;
+    let id = sqlx::query_scalar(
+        "INSERT INTO media_works (metadata_source,external_id,media_type,title,original_title,year,overview,poster_path,rating,countries,genres,category,metadata_version,metadata_fetched_at)
+         VALUES ($1,$2,$3,LEFT($4,255),LEFT($5,255),$6,$7,$8,$9,$10,$11,$12,2,NOW())
+         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id
+         RETURNING id",
+    ).bind(c.source).bind(c.external_id).bind(&c.media_type).bind(c.title).bind(c.original_title).bind(c.year)
+        .bind(c.overview).bind(c.poster_path.filter(|p| p.chars().count() <= 255)).bind(c.rating.unwrap_or_default())
+        .bind(detail.countries).bind(detail.genres).bind(category).fetch_one(&mut *tx).await?;
+    attach(&mut tx, folder_id, id, "verified", manual, None).await?;
+    if c.media_type == "tv" {
+        seed_local_episodes(&mut tx, id, folder_id).await?;
+    }
+    remember(&mut tx, folder_id, id, remember_rule).await?;
+    tx.commit().await?;
+    state.caches.metadata_tag_map_cache.invalidate_all();
+    Ok(id)
+}
+
+pub(super) async fn attach(
+    tx: &mut Transaction<'_, Postgres>,
+    folder_id: i64,
+    work_id: i64,
+    status: &str,
+    manual: bool,
+    tmdb_id: Option<i32>,
+) -> Result<()> {
+    let result = sqlx::query(
+        "UPDATE sync_folders SET work_id=$1,scrape_state=$2,is_locked=is_locked OR $3,
+           parsed_tmdb_id=CASE WHEN $3 THEN $4 ELSE parsed_tmdb_id END,
+           conflict_reason=NULL,retry_count=0,next_retry_at=NULL,updated_at=NOW()
+         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')))",
+    ).bind(work_id).bind(status).bind(manual).bind(tmdb_id).bind(folder_id).execute(&mut **tx).await?;
+    ensure!(result.rows_affected() == 1, "目录不存在或已由其他操作处理");
+    Ok(())
+}
+
+pub(super) async fn seed_local_episodes(
+    tx: &mut Transaction<'_, Postgres>,
+    work_id: i64,
+    folder_id: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE sync_files SET season_number=0 WHERE folder_id=$1 AND is_special AND NOT manual_override AND season_number<>0",
+    ).bind(folder_id).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO work_seasons (work_id,season_number,name,scrape_attempts)
+         SELECT DISTINCT $1,season_number,CASE WHEN season_number=0 THEN '特别篇' ELSE '第 '||season_number||' 季' END,-1
+         FROM sync_files WHERE folder_id=$2 ON CONFLICT (work_id,season_number) DO NOTHING",
+    ).bind(work_id).bind(folder_id).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO work_episodes (work_id,season_number,episode_number,title,air_date)
+         SELECT DISTINCT ON (season_number,episode_number) $1,season_number,episode_number,COALESCE(sub_title,air_date),air_date
+         FROM sync_files WHERE folder_id=$2 ORDER BY season_number,episode_number,id
+         ON CONFLICT (work_id,season_number,episode_number) DO NOTHING",
+    ).bind(work_id).bind(folder_id).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE work_seasons s SET episode_count=(SELECT count(*) FROM work_episodes e
+          WHERE e.work_id=s.work_id AND e.season_number=s.season_number) WHERE s.work_id=$1",
+    )
+    .bind(work_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn remember(
+    tx: &mut Transaction<'_, Postgres>,
+    folder_id: i64,
+    work_id: i64,
+    enabled: bool,
+) -> Result<()> {
+    if enabled {
+        sqlx::query(
+            "INSERT INTO recognition_cache (cache_kind,lookup_key,media_type,year,work_id,tmdb_id,metadata_source,external_id)
+             SELECT 'manual_override',sf.path_hash::text,'',f.year,w.id,w.tmdb_id,w.metadata_source,w.external_id
+             FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id JOIN media_works w ON w.id=$2
+             WHERE sf.folder_id=$1
+             ON CONFLICT (cache_kind,lookup_key,media_type) DO UPDATE SET
+               work_id=EXCLUDED.work_id,tmdb_id=EXCLUDED.tmdb_id,metadata_source=EXCLUDED.metadata_source,
+               external_id=EXCLUDED.external_id,year=EXCLUDED.year,updated_at=NOW()",
+        ).bind(folder_id).bind(work_id).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+pub async fn cleanup_orphan_media_works(db: &PgPool) -> Result<i64> {
+    let result = sqlx::query(
+        "DELETE FROM media_works w WHERE NOT w.is_locked
+          AND NOT EXISTS (SELECT 1 FROM sync_folders WHERE work_id=w.id)
+          AND NOT EXISTS (SELECT 1 FROM recognition_cache WHERE work_id=w.id)
+          AND NOT EXISTS (SELECT 1 FROM play_histories WHERE work_id=w.id)
+          AND NOT EXISTS (SELECT 1 FROM user_favorites WHERE work_id=w.id)
+          AND NOT EXISTS (SELECT 1 FROM playlist_items WHERE item_id IN (w.id::text,'work_'||w.id,'media_'||w.id)
+             OR split_part(item_id,'_',1) IN ('ep','season') AND split_part(item_id,'_',2)=w.id::text)
+          AND NOT EXISTS (SELECT 1 FROM collection_items WHERE item_id IN (w.id::text,'work_'||w.id,'media_'||w.id)
+             OR split_part(item_id,'_',1) IN ('ep','season') AND split_part(item_id,'_',2)=w.id::text)",
+    ).execute(db).await?;
+    Ok(i64::try_from(result.rows_affected())?)
+}

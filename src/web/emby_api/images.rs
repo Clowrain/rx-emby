@@ -372,13 +372,17 @@ async fn get_item_image_inner(
         return head_image_response(&headers, &etag, content_type);
     }
 
-    let bytes = state
-        .get_or_fetch_tmdb_image(&size, &clean_name)
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("图片回源失败: {:#}", e)))?;
+    let external = is_external_image(&clean_name);
+    let bytes = fetch_image_bytes(&state, &size, &clean_name).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("图片回源失败: {:#}", e)))?;
 
-    let content_type = if clean_name.ends_with(".png") {
+    let content_type = if external && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else if external && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        "image/gif"
+    } else if (external && bytes.starts_with(b"\x89PNG\r\n\x1a\n")) || clean_name.ends_with(".png") {
         "image/png"
+    } else if external && (bytes.get(8..12) == Some(b"avif") || bytes.get(8..12) == Some(b"avis")) {
+        "image/avif"
     } else {
         "image/jpeg"
     };
@@ -397,6 +401,18 @@ async fn get_item_image_inner(
         .header(header::CACHE_CONTROL, "public, max-age=604800")
         .body(axum::body::Body::from(bytes))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn is_external_image(path: &str) -> bool {
+    path.starts_with("https://") || path.starts_with("http://")
+}
+
+async fn fetch_image_bytes(state: &AppState, size: &str, path: &str) -> anyhow::Result<Bytes> {
+    if is_external_image(path) {
+        crate::image_cache::get_or_fetch_external_image(state, path).await
+    } else {
+        state.get_or_fetch_tmdb_image(size, path).await
+    }
 }
 
 /// 根据条目 ID 定位 TMDB 图片路径，返回 `(size, 清洗后的文件名)`；`None` 表示该条目暂无图片
@@ -572,8 +588,7 @@ async fn try_serve_dynamic_cover(
                     .await
                     .ok_or_else(|| "无匹配媒体".to_string())?;
                 let clean_name = file_path.trim_start_matches('/');
-                let raw_bytes = state2
-                    .get_or_fetch_tmdb_image("w1280", clean_name)
+                let raw_bytes = fetch_image_bytes(&state2, "w1280", clean_name)
                     .await
                     .map_err(|e| e.to_string())?;
                 let jpg = tokio::task::spawn_blocking(move || {
@@ -862,10 +877,7 @@ async fn fetch_or_build_virtual_library_collage(
             for req in requests {
                 let st = state2.clone();
                 join_set.spawn(async move {
-                    let bytes = st
-                        .get_or_fetch_tmdb_image(req.size, &req.file_name)
-                        .await
-                        .ok();
+                    let bytes = fetch_image_bytes(&st, req.size, &req.file_name).await.ok();
                     (req.slot, bytes)
                 });
             }

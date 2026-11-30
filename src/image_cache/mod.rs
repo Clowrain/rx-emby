@@ -40,6 +40,85 @@ async fn atomic_write_image_file(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub async fn get_or_fetch_external_image(state: &AppState, url: &str) -> Result<Bytes> {
+    use sha2::{Digest, Sha256};
+
+    let url = reqwest::Url::parse(url)?;
+    anyhow::ensure!(matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty() && url.password().is_none(), "外部图片 URL 无效");
+    let key = format!("ext/{:x}", Sha256::digest(url.as_str().as_bytes()));
+    let bytes = state.caches.image_hot_bytes.try_get_with(key.clone(), async {
+        let cfg = state.config.load();
+        let full_path = cfg.image_cache_dir.join(&key);
+        if cfg.image_disk_cache_enabled {
+            if let Ok(bytes) = fs::read(&full_path).await { return Ok(Bytes::from(bytes)); }
+        }
+        let _permit = state.caches.image_download_permits.acquire().await?;
+        let mut response = request_external_image(url).await?;
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(data.len().saturating_add(chunk.len()) <= MAX_IMAGE_BYTES, "外部图片超过字节上限");
+            data.extend_from_slice(&chunk);
+        }
+        if cfg.image_disk_cache_enabled {
+            atomic_write_image_file(&full_path, &data).await?;
+            state.index_cached_image(&key, &key, data.len()).await;
+        }
+        Ok::<_, anyhow::Error>(Bytes::from(data))
+    }).await.map_err(|e| anyhow!("{e:#}"))?;
+    if state.config.load().image_disk_cache_enabled { state.touch_image_lru(&key).await; }
+    Ok(bytes)
+}
+
+async fn request_external_image(mut url: reqwest::Url) -> Result<reqwest::Response> {
+    use std::net::IpAddr;
+    for _ in 0..=3 {
+        let host = url.host_str().ok_or_else(|| anyhow!("外部图片缺少主机名"))?;
+        anyhow::ensure!(matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty() && url.password().is_none(), "外部图片 URL 无效");
+        let port = url.port_or_known_default().ok_or_else(|| anyhow!("外部图片端口无效"))?;
+        anyhow::ensure!(port == if url.scheme() == "https" { 443 } else { 80 }, "外部图片端口无效");
+
+        // Resolve and pin each hop; a redirect or DNS change cannot route to a private address.
+        let addresses: Vec<_> = tokio::time::timeout(Duration::from_secs(5),
+            tokio::net::lookup_host((host.trim_matches(['[', ']']), port))).await??.collect();
+        anyhow::ensure!(!addresses.is_empty() && addresses.iter().all(|addr| {
+            match addr.ip() {
+                IpAddr::V4(ip) => match ip.octets() {
+                    [0 | 10 | 127 | 224..=255, ..] | [100, 64..=127, ..] | [169, 254, ..]
+                    | [172, 16..=31, ..] | [192, 0 | 168, ..] | [192, 88, 99, _]
+                    | [198, 18 | 19, ..] | [198, 51, 100, _] | [203, 0, 113, _] => false,
+                    _ => true,
+                },
+                IpAddr::V6(ip) => matches!(ip.segments(), [0x2000..=0x3fff, ..])
+                    && !matches!(ip.segments(), [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002 | 0x3fff, ..]),
+            }
+        }), "外部图片目标不是公网地址");
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+            .no_proxy().timeout(Duration::from_secs(10)).resolve_to_addrs(host, &addresses).build()?;
+        let mut req = client.get(url.clone());
+        if ["doubanio.com", "douban.com"].iter().any(|domain|
+            host == *domain || host.strip_suffix(*domain).is_some_and(|prefix| prefix.ends_with('.'))) {
+            req = req.header(reqwest::header::REFERER, "https://movie.douban.com/")
+                .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+        }
+        let response = req.send().await.map_err(reqwest::Error::without_url)?;
+        if response.status().is_redirection() {
+            let location = response.headers().get(reqwest::header::LOCATION)
+                .ok_or_else(|| anyhow!("外部图片重定向缺少地址"))?;
+            url = url.join(location.to_str()?)?;
+            continue;
+        }
+        let response = response.error_for_status().map_err(reqwest::Error::without_url)?;
+        anyhow::ensure!(response.headers().get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|mime| mime.starts_with("image/") && !mime.starts_with("image/svg")),
+            "外部图片响应不是受支持的图片格式");
+        return Ok(response);
+    }
+    Err(anyhow!("外部图片重定向次数过多"))
+}
+
 impl AppState {
     /// 获取图片字节流（开启磁盘缓存时自动落盘并防击穿；关闭磁盘缓存时直接回源返回）。
     ///
@@ -130,24 +209,7 @@ impl AppState {
             let full_path = cfg.image_cache_dir.join(&rel_path);
             atomic_write_image_file(&full_path, bytes.as_ref()).await?;
 
-            if let Err(e) = sqlx::query(
-                r#"
-                INSERT INTO image_cache_index (cache_key, local_rel_path, size_bytes, last_accessed_at)
-                VALUES ($1, $2, $3, NOW())
-                ON CONFLICT (cache_key) DO UPDATE SET
-                    local_rel_path = EXCLUDED.local_rel_path,
-                    size_bytes = EXCLUDED.size_bytes,
-                    last_accessed_at = NOW()
-                "#,
-            )
-            .bind(cache_key)
-            .bind(&rel_path)
-            .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
-            .execute(&self.db)
-            .await
-            {
-                warn!("写入图片缓存 LRU 索引失败 ({}): {}", cache_key, e);
-            }
+            self.index_cached_image(cache_key, &rel_path, bytes.len()).await;
 
             // 刚落盘的内容 30 分钟去抖窗口内无需再 touch
             self.caches
@@ -157,6 +219,27 @@ impl AppState {
         }
 
         Ok(bytes)
+    }
+
+    async fn index_cached_image(&self, cache_key: &str, rel_path: &str, len: usize) {
+        if let Err(e) = sqlx::query(
+            r#"
+            INSERT INTO image_cache_index (cache_key, local_rel_path, size_bytes, last_accessed_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (cache_key) DO UPDATE SET
+                local_rel_path = EXCLUDED.local_rel_path,
+                size_bytes = EXCLUDED.size_bytes,
+                last_accessed_at = NOW()
+            "#,
+        )
+        .bind(cache_key)
+        .bind(rel_path)
+        .bind(i64::try_from(len).unwrap_or(i64::MAX))
+        .execute(&self.db)
+        .await
+        {
+            warn!("写入图片缓存 LRU 索引失败 ({}): {}", cache_key, e);
+        }
     }
 
     /// 去抖更新 LRU 访问时间：同一 key 在 30 分钟窗口内至多触发一次落库 UPDATE，

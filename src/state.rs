@@ -626,6 +626,15 @@ fn validate_runtime_config(cfg: &DynamicConfig) -> Result<()> {
         Ok(())
     }
 
+    anyhow::ensure!(
+        matches!(cfg.sync_special_mode.as_str(), "season0" | "filter"),
+        "sync.special_mode 必须为 season0 或 filter"
+    );
+    anyhow::ensure!(
+        matches!(cfg.scraper_no_match_policy.as_str(), "archive" | "auto_local"),
+        "scraper.no_match_policy 必须为 archive 或 auto_local"
+    );
+
     validate_url(&cfg.tmdb_api_base, &["http", "https"], "TMDB API base")?;
     validate_url(&cfg.tmdb_image_base, &["http", "https"], "TMDB image base")?;
     if let Some(proxy) = cfg

@@ -1,0 +1,399 @@
+mod context;
+mod filter;
+pub(crate) mod mojibake;
+mod tokens;
+mod words;
+
+use super::parser::{self, ParsedStrmRecord};
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RecognizerOptions {
+    pub path_include_prefixes: String,
+    pub path_exclude_prefixes: String,
+    pub filename_exclude_patterns: String,
+    pub ignore_left_path: bool,
+    pub custom_recognition_words: String,
+    pub special_mode: String,
+}
+
+impl Default for RecognizerOptions {
+    fn default() -> Self {
+        Self {
+            path_include_prefixes: String::new(),
+            path_exclude_prefixes: String::new(),
+            filename_exclude_patterns: "sample,trailer,preview,ncop,nced,menu".into(),
+            ignore_left_path: false,
+            custom_recognition_words: String::new(),
+            special_mode: "season0".into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecognizeDebugResult {
+    pub line_number: usize,
+    pub record: Option<ParsedStrmRecord>,
+    pub excluded_reason: Option<&'static str>,
+    pub matched_rules: Vec<String>,
+}
+
+pub fn test_recognize_lines(
+    lines: &[String],
+    options: &RecognizerOptions,
+) -> Vec<RecognizeDebugResult> {
+    let recognizer = Recognizer::new(options);
+    let mut results = Vec::with_capacity(lines.len());
+    let mut records = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let mut matched_rules = Vec::new();
+        let excluded_reason = match recognizer.parse(line, &mut matched_rules) {
+            Ok(record) => {
+                records.push(record);
+                None
+            }
+            Err(reason) => Some(reason),
+        };
+        results.push(RecognizeDebugResult {
+            line_number: i + 1,
+            record: None,
+            excluded_reason,
+            matched_rules,
+        });
+    }
+    recognizer.refine(&mut records);
+    let mut records = records.into_iter();
+    for result in &mut results {
+        if result.excluded_reason.is_none() {
+            result.record = records.next();
+        }
+    }
+    results
+}
+
+pub(super) struct Recognizer {
+    filters: filter::Filters,
+    words: Vec<words::Word>,
+    ignore_left: bool,
+    filter_specials: bool,
+}
+
+impl Recognizer {
+    pub(super) fn new(options: &RecognizerOptions) -> Self {
+        Self {
+            filters: filter::Filters::new(
+                &options.path_include_prefixes,
+                &options.path_exclude_prefixes,
+                &options.filename_exclude_patterns,
+            ),
+            words: words::compile(&options.custom_recognition_words),
+            ignore_left: options.ignore_left_path,
+            filter_specials: options.special_mode == "filter",
+        }
+    }
+
+    pub(super) fn parse(
+        &self,
+        line: &str,
+        hits: &mut Vec<String>,
+    ) -> Result<ParsedStrmRecord, &'static str> {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return Err("empty_or_comment");
+        }
+        let (left, right) = line
+            .split_once('#')
+            .map_or(("", line), |(l, r)| (l.trim(), r.trim()));
+        let alist_path = parser::extract_clean_alist_path(right).ok_or("invalid_path")?;
+        let (parent, file_name) = alist_path.rsplit_once('/').ok_or("invalid_path")?;
+        let (stem, container) = parser::video_stem_container(file_name).ok_or("non_video")?;
+        if let Some(reason) = self.filters.rejects(&alist_path, file_name) {
+            return Err(reason);
+        }
+
+        let repaired_stem = mojibake::repair_if_mojibake(stem);
+        let (name, file_offset) = words::apply(&self.words, &repaired_stem, hits);
+        let file = tokens::scan(&name);
+        let mut root = parent;
+        let mut leaf = String::new();
+        let mut folder = tokens::scan("");
+        let mut parent_season = None;
+        let mut parent_special = None;
+        let mut parent_tmdb = None;
+        let mut parent_imdb = None;
+        let mut folder_offset = 0;
+        let mut id_root = None;
+        while let Some((above, segment)) = root.rsplit_once('/') {
+            let repaired_seg = mojibake::repair_if_mojibake(segment);
+            let (name, offset) = words::apply(&self.words, &repaired_seg, hits);
+            let token = tokens::scan(&name);
+            parent_season = parent_season.or(token.season);
+            parent_tmdb = parent_tmdb.or(token.tmdb);
+            parent_imdb = parent_imdb.or_else(|| token.imdb.clone());
+            parent_special = parent_special.or_else(|| token.special.clone());
+            if parser::is_pure_tmdb_segment(&repaired_seg) {
+                id_root.get_or_insert(root);
+            }
+            if token.title.is_empty()
+                || tokens::range(&repaired_seg)
+                || parser::is_auxiliary_subdir(&repaired_seg)
+                || token.special.is_some()
+                || parser::is_special_season_dir(&repaired_seg)
+            {
+                root = above;
+                continue;
+            }
+            if !parser::is_collection_or_category_folder(&repaired_seg)
+                && !matches!(
+                    repaired_seg.as_str(),
+                    "电视剧" | "动漫" | "综艺" | "刮削失败" | "每日更新"
+                )
+            {
+                leaf = repaired_seg;
+                folder = token;
+                folder_offset = offset;
+            }
+            break;
+        }
+
+        let is_special = file.special.is_some()
+            || parent_special.is_some()
+            || file.season.or(parent_season) == Some(0);
+        if is_special && self.filter_specials {
+            return Err("special_mode");
+        }
+        let is_tv = is_special
+            || file.episode.is_some()
+            || file.season.is_some()
+            || parent_season.is_some()
+            || file.date.is_some();
+        let names_match = [
+            &folder.title,
+            folder.english.as_ref().unwrap_or(&folder.title),
+        ]
+        .iter()
+        .any(|left| {
+            [&file.title, file.english.as_ref().unwrap_or(&file.title)]
+                .iter()
+                .any(|right| {
+                    !left.is_empty() && tokens::title_key(left) == tokens::title_key(right)
+                })
+        });
+        let folder_is_work = !folder.title.is_empty()
+            && (names_match || file.title.is_empty() || id_root.is_some() && !leaf.is_empty());
+        let (preferred, alternate) = if is_tv
+            || folder_is_work && tokens::has_chinese(&folder.title)
+            || file.title.is_empty()
+        {
+            (&folder, &file)
+        } else {
+            (&file, &folder)
+        };
+        let selected = if preferred.title.is_empty() {
+            alternate
+        } else {
+            preferred
+        };
+        let mut clean_title = selected.title.clone();
+        let mut en_title = selected.english.clone().or_else(|| {
+            (names_match
+                || folder_is_work && selected.year.is_some() && selected.year == alternate.year)
+                .then(|| alternate.english.clone())
+                .flatten()
+        });
+        let year = file.year.or(folder.year);
+        let right_tmdb_id = file.tmdb.or(parent_tmdb);
+        let mut left_tmdb_id = None;
+        let left = if self.ignore_left {
+            String::new()
+        } else {
+            parser::lossy_url_decode(left)
+        };
+        let mut left_title = None;
+        let mut left_id = None;
+        let mut year_conflict = false;
+        for (position, segment) in left
+            .rsplit('/')
+            .filter(|s| !s.is_empty())
+            .take(4)
+            .enumerate()
+        {
+            let left_name = if position == 0 {
+                segment
+                    .strip_suffix(".strm")
+                    .or_else(|| parser::video_stem_container(segment).map(|(stem, _)| stem))
+                    .unwrap_or(segment)
+            } else {
+                segment
+            };
+            let repaired_left = mojibake::repair_if_mojibake(left_name);
+            let token = tokens::scan(&repaired_left);
+            if token.tmdb.is_some()
+                && year
+                    .zip(token.year)
+                    .is_some_and(|(right, left)| (right - left).abs() > 1)
+            {
+                year_conflict = true;
+            }
+            left_id = left_id.or(token.tmdb);
+            if !token.title.is_empty()
+                && !parser::is_collection_or_category_folder(segment)
+                && !parser::is_auxiliary_subdir(segment)
+                && !parser::is_special_season_dir(segment)
+            {
+                let names_agree = [&file, &folder].iter().any(|right| {
+                    !right.title.is_empty()
+                        && [Some(right.title.as_str()), right.english.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|name| {
+                                [Some(token.title.as_str()), token.english.as_deref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|other| {
+                                        tokens::title_key(name) == tokens::title_key(other)
+                                    })
+                            })
+                });
+                let year_agrees = year
+                    .is_none_or(|right| token.year.is_some_and(|left| (right - left).abs() <= 1));
+                if left_tmdb_id.is_none() && names_agree && year_agrees {
+                    left_tmdb_id = left_id;
+                }
+                if left_title.is_none() && tokens::has_chinese(&token.title) {
+                    left_title = Some(token.title);
+                }
+            }
+        }
+        if clean_title.is_empty() {
+            clean_title = left_title.ok_or("unrecognized_title")?;
+            en_title = None;
+        }
+
+        let root_dir = if let Some(id_root) = id_root.filter(|_| !is_tv) {
+            id_root.trim_start_matches('/').to_owned()
+        } else if is_tv && !leaf.is_empty() && folder.season.is_some() {
+            let above = root.rsplit_once('/').map_or("", |(above, _)| above);
+            context::movie_key(above.trim_start_matches('/'), &clean_title, folder.year)
+        } else if is_tv || folder_is_work {
+            let root = root.trim_start_matches('/');
+            if root.is_empty() || leaf.is_empty() {
+                context::movie_key(root, &clean_title, year)
+            } else {
+                root.to_owned()
+            }
+        } else {
+            context::movie_key(parent.trim_start_matches('/'), &clean_title, year)
+        };
+        let raw_folder_name = if leaf.is_empty() || (!is_tv && root_dir.contains("::")) {
+            repaired_stem.as_str()
+        } else {
+            leaf.as_str()
+        };
+        let season_number = if is_special {
+            0
+        } else if is_tv {
+            file.season.or(parent_season).unwrap_or(1)
+        } else {
+            0
+        };
+        let episode_number = if is_tv {
+            file.episode
+                .or_else(|| tokens::loose(&name))
+                .unwrap_or(1)
+                .saturating_add(if file_offset != 0 {
+                    file_offset
+                } else {
+                    folder_offset
+                })
+                .max(1)
+        } else {
+            1
+        };
+        let sub_title = if is_special {
+            file.special
+                .map(|s| {
+                    let rest = s.strip_prefix(&clean_title).map(tokens::trim).unwrap_or(&s);
+                    rest.to_owned()
+                })
+                .filter(|s| !s.is_empty())
+                .or(parent_special)
+        } else {
+            None
+        };
+        let repaired_parent_segs: Vec<String> = parent
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(mojibake::repair_if_mojibake)
+            .collect();
+        let repaired_parent_refs: Vec<&str> =
+            repaired_parent_segs.iter().map(String::as_str).collect();
+        let (version_tag, priority_score) =
+            parser::extract_version_tag_and_score(&alist_path, file_name, &clean_title, &container);
+        Ok(ParsedStrmRecord {
+            subtitles: Vec::new(),
+            root_dir,
+            raw_folder_name: raw_folder_name.to_owned(),
+            clean_title,
+            en_title,
+            year,
+            inferred_media_type: if is_tv { "tv" } else { "movie" }.into(),
+            inferred_category: parser::infer_category_from_segments(&repaired_parent_refs, is_tv),
+            tmdb_id: right_tmdb_id.or(left_tmdb_id.filter(|_| !year_conflict)),
+            imdb_id: file.imdb.or(parent_imdb),
+            air_date: file.date,
+            sub_title,
+            is_special,
+            season_number,
+            episode_number,
+            path_hash: xxh3_64(alist_path.as_bytes()) as i64,
+            file_name: file_name.to_owned(),
+            container,
+            alist_path,
+            version_tag,
+            priority_score,
+            has_noise_prefix: left.trim_start_matches('/').starts_with("刮削失败/"),
+        })
+    }
+
+    pub(super) fn refine(&self, records: &mut [ParsedStrmRecord]) {
+        context::refine(records, &self.words);
+    }
+}
+
+pub(super) fn refine_collection_titles(records: &mut [ParsedStrmRecord]) {
+    context::refine_collection_titles(records, &[]);
+}
+
+pub(super) fn parse_default(line: &str) -> Option<ParsedStrmRecord> {
+    static DEFAULT: once_cell::sync::Lazy<Recognizer> =
+        once_cell::sync::Lazy::new(|| Recognizer::new(&RecognizerOptions::default()));
+    DEFAULT.parse(line, &mut Vec::new()).ok()
+}
+
+pub(super) fn preview_episode(
+    file_name: &str,
+    alist_path: &str,
+    count: usize,
+) -> (i32, i32, &'static str) {
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(stem, _)| stem);
+    let file = tokens::scan(stem);
+    let season = file.season.or_else(|| {
+        alist_path.rsplit('/').skip(1).find_map(|part| {
+            tokens::scan(part)
+                .season
+                .or_else(|| parser::is_special_season_dir(part).then_some(0))
+        })
+    });
+    if let Some(ep) = file.episode {
+        (season.unwrap_or(1), ep, "季集标记")
+    } else if let Some(ep) = tokens::loose(stem).filter(|_| count > 1 || season.is_some()) {
+        (season.unwrap_or(1), ep, "纯数字集号")
+    } else {
+        (season.unwrap_or(0), 1, "单片/未识别集号")
+    }
+}

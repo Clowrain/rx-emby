@@ -28,7 +28,9 @@ import {
   ExternalLink,
   FileSearch,
   PauseCircle,
-  PlayCircle
+  PlayCircle,
+  Inbox,
+  Ban
 } from 'lucide-vue-next'
 import { adminApi } from '../api/admin'
 import { useToast } from '../composables/useToast'
@@ -91,6 +93,8 @@ const filters = reactive({
 })
 
 const reasonCounts = ref(null)
+const stateCounts = ref(null)
+const stagingSelection = ref([])
 const inspectDrawer = reactive({
   folder: null,
   files: [],
@@ -102,6 +106,9 @@ const bindModal = reactive({
   mode: 'work', // 'work' | 'staging'
   targetId: null,
   rootDir: '',
+  parsedTitle: '',
+  parsedYear: null,
+  hint_tmdb_id: null,
   tmdbId: '',
   mediaType: ''
 })
@@ -181,6 +188,8 @@ async function loadData({ silent = false } = {}) {
       stagingFolders.value = data.items || []
       total.value = data.total ?? stagingFolders.value.length
       reasonCounts.value = data.reason_counts || null
+      stateCounts.value = data.state_counts || null
+      stagingSelection.value = []
     }
   } catch (err) {
     toast.error('加载列表失败：' + err.message)
@@ -270,6 +279,65 @@ async function handlePublishWithoutTmdb(folder) {
   }
 }
 
+async function handleConvertLocalFolder(folder) {
+  scrapingId.value = folder.id
+  try {
+    const res = await adminApi.convertFolderLocal(folder.id)
+    toast.success(res.message || '已转换为本地作品')
+    if (inspectDrawer.folder?.id === folder.id) inspectDrawer.folder = null
+    await loadData({ silent: true })
+  } catch (err) {
+    toast.error('转本地失败：' + err.message)
+  } finally {
+    scrapingId.value = null
+  }
+}
+
+async function handleBatchConvertLocal(folderIds) {
+  if (!folderIds?.length) return
+  try {
+    const res = await adminApi.batchConvertFoldersLocal(folderIds)
+    toast.success(`已转换 ${res.converted_count ?? 0} 个目录为本地作品`)
+    if (res.failed_ids?.length) {
+      toast.warn(`${res.failed_ids.length} 个目录转换失败：${res.failed_ids.join(', ')}`)
+    }
+    inspectDrawer.folder = null
+    await loadData({ silent: true })
+  } catch (err) {
+    toast.error('批量转本地失败：' + err.message)
+  }
+}
+
+function toggleStagingSelection(id, checked) {
+  const next = new Set(stagingSelection.value)
+  if (checked) next.add(id)
+  else next.delete(id)
+  stagingSelection.value = Array.from(next)
+}
+
+function handleInspectFilterState(stateKey) {
+  filters.viewMode = 'staging'
+  filters.isIgnored = 'false'
+  filters.stagingState = stateKey === 'all' ? 'all' : stateKey
+  inspectDrawer.folder = null
+  resetAndLoad()
+}
+
+async function handleExcludeFolderPrefix(folder) {
+  const prefix = String(folder.folder_path || '').replace(/\/[^/]*$/, '')
+  if (!prefix) {
+    return toast.warn('无法从该目录推断排除前缀')
+  }
+  try {
+    const res = await adminApi.toggleExcludePrefix(prefix, 'add')
+    toast.success(`已排除目录 ${res.prefix}`)
+    inspectDrawer.folder = null
+    await loadData({ silent: true })
+  } catch (err) {
+    toast.error('排除目录失败：' + err.message)
+  }
+}
+
 async function handleToggleIgnoreStaging(folder) {
   try {
     const res = await adminApi.toggleIgnoreStagingFolder(folder.id, !folder.is_ignored)
@@ -334,6 +402,9 @@ function openBindWorkModal(item) {
   bindModal.mode = 'work'
   bindModal.targetId = item.id
   bindModal.rootDir = `正式作品 #${item.id} · ${item.title}`
+  bindModal.parsedTitle = item.title || ''
+  bindModal.parsedYear = item.year || null
+  bindModal.hint_tmdb_id = item.tmdb_id || null
   bindModal.tmdbId = item.tmdb_id || ''
   bindModal.mediaType = item.media_type || ''
   bindModal.visible = true
@@ -343,6 +414,9 @@ function openBindStagingModal(folder) {
   bindModal.mode = 'staging'
   bindModal.targetId = folder.id
   bindModal.rootDir = folder.folder_path
+  bindModal.parsedTitle = folder.parsed_title || ''
+  bindModal.parsedYear = folder.parsed_year || null
+  bindModal.hint_tmdb_id = folder.hint_tmdb_id || null
   bindModal.tmdbId = folder.hint_tmdb_id || ''
   bindModal.mediaType = folder.media_type || ''
   bindModal.visible = true
@@ -382,26 +456,54 @@ async function handleAcceptHintTmdb(folder, overrideMediaType = null) {
   }
 }
 
-async function submitBindTmdb() {
-  const tmdbId = parseInt(bindModal.tmdbId, 10)
-  if (!tmdbId) {
-    return toast.warn('请输入有效的数字 TMDB ID')
+async function submitBindTmdb(payload) {
+  const source = payload?.source || 'tmdb'
+  const externalId = String(payload?.external_id || '').trim()
+  if (!externalId) {
+    return toast.warn('请选择候选条目或填写有效的外部条目 ID')
   }
   binding.value = true
   try {
-    const payload = {
-      tmdb_id: tmdbId,
-      media_type: bindModal.mediaType || null
+    let res
+    if (bindModal.mode === 'staging') {
+      // 中间表目录通过 bind_external 统一支持 TMDB / 豆瓣 / Bangumi 并可选记住纠偏规则
+      res = await adminApi.bindFolderExternal(bindModal.targetId, {
+        source,
+        external_id: externalId,
+        media_type: payload.media_type || null,
+        remember_rule: payload.remember_rule === true
+      })
+    } else {
+      if (source !== 'tmdb') {
+        throw new Error('正式作品换绑暂仅支持 TMDB；豆瓣 / Bangumi 请先解绑回收至中间表后再绑定')
+      }
+      const tmdbId = parseInt(externalId, 10)
+      if (!tmdbId) throw new Error('TMDB ID 必须为数字')
+      res = await adminApi.bindTmdb(bindModal.targetId, {
+        tmdb_id: tmdbId,
+        media_type: payload.media_type || null
+      })
     }
-    const res =
-      bindModal.mode === 'staging'
-        ? await adminApi.promoteStagingFolder(bindModal.targetId, payload)
-        : await adminApi.bindTmdb(bindModal.targetId, payload)
-    toast.success(res.message)
+    toast.success(res?.message || '已绑定并完成刮削')
     bindModal.visible = false
     await loadData({ silent: true })
   } catch (err) {
     toast.error('绑定失败：' + err.message)
+  } finally {
+    binding.value = false
+  }
+}
+
+async function handleConvertLocalFromModal() {
+  if (bindModal.mode !== 'staging' || !bindModal.targetId) return
+  binding.value = true
+  try {
+    const res = await adminApi.convertFolderLocal(bindModal.targetId)
+    toast.success(res.message || '已转换为本地作品')
+    bindModal.visible = false
+    await loadData({ silent: true })
+  } catch (err) {
+    toast.error('转本地失败：' + err.message)
   } finally {
     binding.value = false
   }
@@ -565,6 +667,16 @@ onMounted(() => {
           >
             <RotateCcw class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
             <span>重试全部失败/存疑项</span>
+          </button>
+
+          <button
+            type="button"
+            :disabled="stagingSelection.length === 0"
+            @click="handleBatchConvertLocal(stagingSelection)"
+            class="cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1 rounded-lg text-xs font-medium bg-emerald-600/15 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 transition-colors flex items-center gap-1.5"
+          >
+            <Inbox class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>批量转本地 ({{ stagingSelection.length }})</span>
           </button>
 
           <button
@@ -789,7 +901,16 @@ onMounted(() => {
           :key="f.id"
           class="card rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
         >
-          <div class="space-y-1.5 min-w-0 flex-1">
+          <div class="flex items-start gap-3 min-w-0 flex-1">
+            <input
+              :id="`staging-select-${f.id}`"
+              type="checkbox"
+              :checked="stagingSelection.includes(f.id)"
+              :aria-label="`选择目录 ${f.parsed_title}`"
+              class="mt-1 rounded border-slate-600 bg-slate-900 text-emerald-500 shrink-0"
+              @change="toggleStagingSelection(f.id, $event.target.checked)"
+            />
+            <div class="space-y-1.5 min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-semibold text-sm text-white">{{ f.parsed_title }}</span>
               <span v-if="f.parsed_year" class="text-xs font-mono text-slate-400">({{ f.parsed_year }})</span>
@@ -859,6 +980,7 @@ onMounted(() => {
               }}
             </div>
           </div>
+          </div>
 
           <div class="flex flex-wrap items-center gap-2 shrink-0">
             <button
@@ -896,6 +1018,25 @@ onMounted(() => {
             >
               <Send class="w-3.5 h-3.5" aria-hidden="true" />
               <span>无 TMDB 直接发布</span>
+            </button>
+
+            <button
+              type="button"
+              @click="handleConvertLocalFolder(f)"
+              :disabled="scrapingId === f.id"
+              class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/30 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Inbox class="w-3.5 h-3.5" aria-hidden="true" />
+              <span>转本地作品</span>
+            </button>
+
+            <button
+              type="button"
+              @click="handleExcludeFolderPrefix(f)"
+              class="cursor-pointer px-3 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/60 text-rose-300 text-xs font-medium flex items-center gap-1.5"
+            >
+              <Ban class="w-3.5 h-3.5" aria-hidden="true" />
+              <span>排除目录</span>
             </button>
 
             <button
@@ -977,6 +1118,7 @@ onMounted(() => {
       :binding="binding"
       @close="bindModal.visible = false"
       @submit="submitBindTmdb"
+      @convert-local="handleConvertLocalFromModal"
     />
 
     <StagingInspectorDrawer
@@ -984,12 +1126,17 @@ onMounted(() => {
       :files="inspectDrawer.files"
       :files-loading="inspectDrawer.loading"
       :busy="inspectDrawer.folder ? scrapingId === inspectDrawer.folder.id : false"
+      :state-counts="stateCounts"
       @close="inspectDrawer.folder = null"
       @scrape="handleScrapeStagingFolder"
       @open-bind="openBindStagingModal"
       @accept-hint="handleAcceptHintTmdb($event)"
       @accept-hint-movie="handleAcceptHintTmdb($event, 'movie')"
       @publish-without-tmdb="handlePublishWithoutTmdb"
+      @convert-local="handleConvertLocalFolder"
+      @batch-convert-local="handleBatchConvertLocal"
+      @exclude-prefix="handleExcludeFolderPrefix"
+      @filter-state="handleInspectFilterState"
     />
   </section>
 </template>

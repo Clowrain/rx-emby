@@ -1,12 +1,15 @@
+pub mod asset_bundle;
 pub mod batch_db;
 pub mod parser;
+pub mod recognizer;
 pub mod scanner;
 
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
-use batch_db::{apply_sync_diff, deduplicate_records};
+use batch_db::{apply_sync_diff_mode, deduplicate_paths, deduplicate_records};
+pub use batch_db::SyncDryRunReport;
 use chrono::Utc;
-use parser::parse_strm_line;
+use recognizer::{Recognizer, RecognizerOptions};
 use reqwest::{Client, Proxy, StatusCode};
 use std::{
     collections::HashMap,
@@ -381,6 +384,14 @@ impl Drop for SyncFlagGuard<'_> {
 }
 
 pub async fn run_sync_once(state: &AppState, force: bool) -> Result<()> {
+    run_sync_mode(state, force, false).await
+}
+
+pub async fn run_full_reparse_once(state: &AppState) -> Result<()> {
+    run_sync_mode(state, true, true).await
+}
+
+async fn run_sync_mode(state: &AppState, force: bool, reparse: bool) -> Result<()> {
     if state
         .sync_ctrl
         .is_syncing
@@ -392,7 +403,7 @@ pub async fn run_sync_once(state: &AppState, force: bool) -> Result<()> {
     }
 
     let _sync_flag = SyncFlagGuard(state);
-    let res = execute_sync_pipeline(state, force).await;
+    let res = execute_sync_pipeline(state, force, reparse).await;
     *state.sync_ctrl.progress.write().await = None;
     res
 }
@@ -658,28 +669,92 @@ impl Drop for SyncMemoryTrimGuard {
     }
 }
 
-async fn execute_sync_pipeline(state: &AppState, force: bool) -> Result<()> {
+fn recognizer_options(cfg: &crate::config::DynamicConfig) -> RecognizerOptions {
+    RecognizerOptions {
+        path_include_prefixes: cfg.sync_path_include_prefixes.clone(),
+        path_exclude_prefixes: cfg.sync_path_exclude_prefixes.clone(),
+        filename_exclude_patterns: cfg.sync_filename_exclude_patterns.clone(),
+        ignore_left_path: cfg.sync_ignore_left_path,
+        custom_recognition_words: cfg.sync_custom_recognition_words.clone(),
+        special_mode: cfg.sync_special_mode.clone(),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DryRunOverrides {
+    pub path_include_prefixes: Option<String>,
+    pub path_exclude_prefixes: Option<String>,
+    pub filename_exclude_patterns: Option<String>,
+    pub ignore_left_path: Option<bool>,
+    pub custom_recognition_words: Option<String>,
+    pub special_mode: Option<String>,
+}
+
+pub async fn run_sync_dry_run(
+    state: &AppState,
+    override_cfg: Option<DryRunOverrides>,
+) -> Result<SyncDryRunReport> {
+    let cfg = state.config.load();
+    let source = cfg.strm_txt_source.clone();
+    let mut options = recognizer_options(&cfg);
+    drop(cfg);
+    if let Some(overrides) = override_cfg {
+        if let Some(value) = overrides.path_include_prefixes {
+            options.path_include_prefixes = value;
+        }
+        if let Some(value) = overrides.path_exclude_prefixes {
+            options.path_exclude_prefixes = value;
+        }
+        if let Some(value) = overrides.filename_exclude_patterns {
+            options.filename_exclude_patterns = value;
+        }
+        if let Some(value) = overrides.ignore_left_path {
+            options.ignore_left_path = value;
+        }
+        if let Some(value) = overrides.custom_recognition_words {
+            options.custom_recognition_words = value;
+        }
+        if let Some(value) = overrides.special_mode {
+            options.special_mode = value;
+        }
+    }
+
+    let FetchedSource::Bytes { data, .. } = fetch_source_bytes(state, &source, None, true).await?
+    else {
+        return Err(anyhow!("Dry-Run 需要完整索引，索引源返回 HTTP 304"));
+    };
+    let txt = if is_zip_payload(&source, &data) {
+        extract_txt_from_zip(data).await?
+    } else {
+        data
+    };
+    let mut lines = tokio::io::BufReader::new(txt.as_slice()).lines();
+    let recognizer = Recognizer::new(&options);
+    let mut report = SyncDryRunReport::default();
+    let mut records = Vec::new();
+    while let Some(line) = lines.next_line().await? {
+        report.total_lines += 1;
+        match recognizer.parse(&line, &mut Vec::new()) {
+            Ok(rec) => records.push(rec),
+            Err("empty_or_comment" | "non_video") => {}
+            Err(_) => report.excluded += 1,
+        }
+    }
+    drop(lines);
+    drop(txt);
+    recognizer.refine(&mut records);
+    batch_db::dry_run_diff(&state.db, &deduplicate_paths(records), report).await
+}
+
+async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> Result<()> {
     let _mem_trim_guard = SyncMemoryTrimGuard;
     let start_instant = Instant::now();
     let started_at = Utc::now();
     let cfg = state.config.load();
     let source = cfg.strm_txt_source.clone();
     let batch_size = cfg.db_batch_size;
-    let max_lines = cfg.sync_max_lines_limit;
-
-    let includes: Vec<String> = cfg
-        .sync_include_prefixes
-        .split(',')
-        .map(|s| s.trim().trim_start_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let excludes: Vec<String> = cfg
-        .sync_exclude_keywords
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let max_lines = if reparse { 0 } else { cfg.sync_max_lines_limit };
+    let recognizer = Recognizer::new(&recognizer_options(&cfg));
 
     let persisted_etag = load_persisted_cursor(state, "sync.last_etag").await;
     let mut mem_hash = *state.sync_ctrl.last_file_hash.read().await;
@@ -715,6 +790,19 @@ async fn execute_sync_pipeline(state: &AppState, force: bool) -> Result<()> {
     .await;
 
     let fetched = match fetch_source_bytes(state, &source, persisted_etag.as_deref(), force).await {
+        Ok(FetchedSource::NotModified) if reparse => {
+            let error = anyhow!("全量重解析需要完整索引，索引源返回 HTTP 304");
+            record_sync_failure(
+                &state.db,
+                log_id,
+                started_at,
+                Utc::now(),
+                start_instant.elapsed().as_millis() as i64,
+                &error.to_string(),
+            )
+            .await?;
+            return Err(error);
+        }
         Ok(FetchedSource::NotModified) => {
             info!("远程索引源 ETag 未变更 (304 Not Modified)，跳过本次同步");
             let now = Utc::now();
@@ -829,17 +917,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool) -> Result<()> {
             total_lines += 1;
 
             subtitle_index.add_line(&line);
-            if let Some(rec) = parse_strm_line(&line) {
-                if !includes.is_empty() && !includes.iter().any(|inc| rec.root_dir.starts_with(inc))
-                {
-                    continue;
-                }
-                if excludes
-                    .iter()
-                    .any(|exc| rec.root_dir.contains(exc) || rec.alist_path.contains(exc))
-                {
-                    continue;
-                }
+            if let Ok(rec) = recognizer.parse(&line, &mut Vec::new()) {
                 parsed_records.push(rec);
             }
 
@@ -893,8 +971,12 @@ async fn execute_sync_pipeline(state: &AppState, force: bool) -> Result<()> {
 
         subtitle_index.attach(&mut parsed_records);
         drop(subtitle_index);
-        parser::refine_multi_tmdb_collection_titles(&mut parsed_records);
-        let deduped = deduplicate_records(parsed_records);
+        recognizer.refine(&mut parsed_records);
+        let deduped = if reparse {
+            deduplicate_paths(parsed_records)
+        } else {
+            deduplicate_records(parsed_records)
+        };
 
         set_sync_progress(
             state,
@@ -911,7 +993,9 @@ async fn execute_sync_pipeline(state: &AppState, force: bool) -> Result<()> {
         )
         .await;
 
-        let stats = apply_sync_diff(&state.db, deduped, total_lines, batch_size, force).await?;
+        let stats =
+            apply_sync_diff_mode(&state.db, deduped, total_lines, batch_size, force, reparse)
+                .await?;
         if stats.deleted_episodes > 0 {
             state.caches.collage_cache.invalidate_all();
         }
@@ -992,7 +1076,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool) -> Result<()> {
             }
 
             state.caches.admin_stats_cache.invalidate_all();
-            if added > 0 || deleted > 0 {
+            if reparse || added > 0 || deleted > 0 {
                 state.caches.metadata_tag_map_cache.invalidate_all();
             }
             // Newly inserted staging folders are not visible in /Items until scraping verifies them.

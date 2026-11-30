@@ -6,7 +6,7 @@
       @click.self="emit('close')"
     >
       <aside
-        class="w-full max-w-xl bg-slate-900 sm:border-l border-slate-800 h-full flex flex-col shadow-2xl overscroll-contain"
+        class="w-full max-w-2xl bg-slate-900 sm:border-l border-slate-800 h-full flex flex-col shadow-2xl overscroll-contain"
         role="dialog"
         aria-modal="true"
         aria-label="目录刮削与校验排查"
@@ -22,13 +22,7 @@
               </span>
               <span
                 class="px-2 py-0.5 rounded-md text-[11px] font-medium"
-                :class="
-                  folder.scrape_state === 'conflict'
-                    ? 'bg-amber-950 text-amber-300 border border-amber-500/40'
-                    : folder.scrape_state === 'failed'
-                      ? 'bg-rose-950 text-rose-300 border border-rose-500/40'
-                      : 'bg-slate-800 text-slate-300'
-                "
+                :class="stateBadgeClass(folder.scrape_state)"
               >
                 {{ stateLabel(folder.scrape_state) }}
               </span>
@@ -43,6 +37,35 @@
           >
             <X class="w-4 h-4" />
           </button>
+        </div>
+
+        <!-- 状态分栏 -->
+        <div class="px-4 sm:px-5 py-2.5 border-b border-slate-800 bg-slate-950/50">
+          <div role="tablist" aria-label="中间表目录状态分栏" class="flex flex-wrap gap-1.5">
+            <button
+              v-for="tab in stateTabs"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              :aria-selected="folder.scrape_state === tab.key || (tab.key === 'all' && !tab.count)"
+              @click="emit('filter-state', tab.key)"
+              class="cursor-pointer px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors flex items-center gap-1.5"
+              :class="
+                (tab.key === folder.scrape_state || (tab.key === 'all' && folder.scrape_state === 'all'))
+                  ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
+                  : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+              "
+            >
+              <component :is="tab.icon" class="w-3 h-3 shrink-0" :stroke-width="1.85" aria-hidden="true" />
+              <span>{{ tab.label }}</span>
+              <span
+                v-if="tab.badge != null"
+                class="px-1 rounded bg-slate-800 text-[10px] font-mono tabular-nums text-slate-300"
+              >
+                {{ tab.badge }}
+              </span>
+            </button>
+          </div>
         </div>
 
         <div class="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
@@ -112,15 +135,60 @@
             </div>
           </div>
 
+          <!-- 行内快捷操作 -->
+          <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
+            <span class="text-[11px] font-semibold text-slate-300 mr-1">行内处置</span>
+            <button
+              type="button"
+              @click="emit('open-bind', folder)"
+              class="cursor-pointer px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/35 text-indigo-300 text-[11px] font-medium flex items-center gap-1.5"
+            >
+              <Link2 class="w-3 h-3" aria-hidden="true" />
+              <span>多源搜索绑定</span>
+            </button>
+            <button
+              type="button"
+              @click="emit('convert-local', folder)"
+              :disabled="busy"
+              class="cursor-pointer disabled:opacity-50 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-[11px] font-medium flex items-center gap-1.5"
+            >
+              <Inbox class="w-3 h-3" aria-hidden="true" />
+              <span>转本地</span>
+            </button>
+            <button
+              type="button"
+              @click="emit('exclude-prefix', folder)"
+              class="cursor-pointer px-2.5 py-1.5 rounded-lg bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/60 text-rose-300 text-[11px] font-medium flex items-center gap-1.5"
+            >
+              <Ban class="w-3 h-3" aria-hidden="true" />
+              <span>一键排除目录</span>
+            </button>
+          </div>
+
           <!-- 目录内视频文件明细 -->
           <div class="space-y-2">
-            <div class="flex items-center justify-between">
-              <h4 class="text-xs font-semibold text-slate-200">
+            <div class="flex items-center justify-between gap-2">
+              <h4 class="text-xs font-semibold text-slate-200 min-w-0 truncate">
                 目录内文件解析明细（最多展示 500 条）
               </h4>
-              <span class="text-[11px] text-slate-400 font-mono">
+              <span class="text-[11px] text-slate-400 font-mono shrink-0">
                 {{ filesLoading ? '加载中…' : `${files.length} 个文件` }}
               </span>
+            </div>
+
+            <div v-if="selectedIds.size > 0" class="flex flex-wrap items-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-950/25 px-3 py-2">
+              <span class="text-[11px] text-indigo-200 font-mono tabular-nums">
+                已选 {{ selectedIds.size }} 个文件
+              </span>
+              <button
+                type="button"
+                :disabled="busy"
+                @click="emit('batch-convert-local', [folder.id])"
+                class="cursor-pointer disabled:opacity-50 ml-auto px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center gap-1.5"
+              >
+                <Inbox class="w-3 h-3" aria-hidden="true" />
+                <span>批量转本地作品</span>
+              </button>
             </div>
 
             <div v-if="filesLoading" class="space-y-2">
@@ -135,13 +203,40 @@
             </div>
 
             <div v-else class="space-y-2">
+              <label
+                class="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/50 px-3 py-2 text-[11px] text-slate-300 cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  :checked="allSelected"
+                  class="rounded border-slate-600 bg-slate-900 text-indigo-500"
+                  @change="toggleAll($event.target.checked)"
+                />
+                <span>全选当前目录文件</span>
+              </label>
+
               <div
                 v-for="file in files"
                 :key="file.id"
-                class="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-1.5"
+                class="rounded-xl border p-3 space-y-1.5 transition-colors"
+                :class="
+                  selectedIds.has(file.id)
+                    ? 'border-indigo-500/50 bg-indigo-950/20'
+                    : 'border-slate-800 bg-slate-950/70'
+                "
               >
-                <div class="flex items-start justify-between gap-2">
-                  <span class="text-xs font-medium text-slate-100 break-all">{{ file.file_name }}</span>
+                <div class="flex items-start gap-2">
+                  <input
+                    :id="`file-select-${file.id}`"
+                    type="checkbox"
+                    :checked="selectedIds.has(file.id)"
+                    class="mt-0.5 rounded border-slate-600 bg-slate-900 text-indigo-500 shrink-0"
+                    :aria-label="`选择文件 ${file.file_name}`"
+                    @change="toggleFile(file.id, $event.target.checked)"
+                  />
+                  <label :for="`file-select-${file.id}`" class="text-xs font-medium text-slate-100 break-all flex-1 cursor-pointer">
+                    {{ file.file_name }}
+                  </label>
                   <span class="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-sky-300 shrink-0">
                     S{{ String(file.season_number).padStart(2, '0') }}E{{ String(file.episode_number).padStart(2, '0') }}
                   </span>
@@ -202,15 +297,6 @@
 
           <button
             type="button"
-            @click="emit('open-bind', folder)"
-            class="cursor-pointer px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/35 text-indigo-300 text-xs font-medium flex items-center gap-1.5"
-          >
-            <Link2 class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>手动绑定 TMDB</span>
-          </button>
-
-          <button
-            type="button"
             @click="emit('publish-without-tmdb', folder)"
             :disabled="busy"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
@@ -225,14 +311,30 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
-import { X, ExternalLink, CheckCircle2, Film, Sparkles, Link2, Send } from 'lucide-vue-next'
+import { ref, computed, watch } from 'vue'
+import {
+  X,
+  ExternalLink,
+  CheckCircle2,
+  Film,
+  Sparkles,
+  Link2,
+  Send,
+  Inbox,
+  Ban,
+  Clock,
+  ShieldAlert,
+  AlertTriangle,
+  Layers,
+  XCircle
+} from 'lucide-vue-next'
 
 const props = defineProps({
   folder: { type: Object, default: null },
   files: { type: Array, default: () => [] },
   filesLoading: { type: Boolean, default: false },
-  busy: { type: Boolean, default: false }
+  busy: { type: Boolean, default: false },
+  stateCounts: { type: Object, default: null }
 })
 
 const emit = defineEmits([
@@ -241,12 +343,52 @@ const emit = defineEmits([
   'open-bind',
   'accept-hint',
   'accept-hint-movie',
-  'publish-without-tmdb'
+  'publish-without-tmdb',
+  'convert-local',
+  'batch-convert-local',
+  'exclude-prefix',
+  'filter-state'
 ])
+
+const selectedIds = ref(new Set())
+
+const allSelected = computed(
+  () => props.files.length > 0 && props.files.every(f => selectedIds.value.has(f.id))
+)
+
+const stateTabs = computed(() => {
+  const counts = props.stateCounts || {}
+  const total = Object.values(counts).reduce((sum, v) => sum + Number(v || 0), 0)
+  return [
+    { key: 'all', label: '全部', icon: Layers, badge: total || null },
+    { key: 'pending', label: '待刮削', icon: Clock, badge: counts.pending ?? null },
+    { key: 'conflict', label: '存疑', icon: ShieldAlert, badge: counts.conflict ?? null },
+    { key: 'failed', label: '失败', icon: AlertTriangle, badge: counts.failed ?? null },
+    { key: 'no_match', label: '未命中', icon: XCircle, badge: counts.no_match ?? null }
+  ]
+})
 
 const hasS0MultiFiles = computed(() => {
   return props.files.filter((f) => f.season_number === 0).length > 1
 })
+
+watch(
+  () => props.folder?.id,
+  () => {
+    selectedIds.value = new Set()
+  }
+)
+
+function toggleFile(id, checked) {
+  const next = new Set(selectedIds.value)
+  if (checked) next.add(id)
+  else next.delete(id)
+  selectedIds.value = next
+}
+
+function toggleAll(checked) {
+  selectedIds.value = checked ? new Set(props.files.map(f => f.id)) : new Set()
+}
 
 function stateLabel(state) {
   switch (state) {
@@ -256,11 +398,26 @@ function stateLabel(state) {
       return '未匹配'
     case 'pending':
       return '待刮削'
+    case 'paused':
+      return '暂停刮削'
+    case 'no_match':
+      return '未命中'
     case 'verified':
       return '已校验'
+    case 'local_verified':
+      return '本地校验'
     default:
-      return state
+      return state || '未知'
   }
+}
+
+function stateBadgeClass(state) {
+  if (state === 'conflict') return 'bg-amber-950 text-amber-300 border border-amber-500/40'
+  if (state === 'failed' || state === 'no_match') return 'bg-rose-950 text-rose-300 border border-rose-500/40'
+  if (state === 'verified' || state === 'local_verified') {
+    return 'bg-emerald-950 text-emerald-300 border border-emerald-500/40'
+  }
+  return 'bg-slate-800 text-slate-300'
 }
 
 function tmdbUrl(folder) {

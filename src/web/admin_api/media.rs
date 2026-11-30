@@ -1589,7 +1589,28 @@ pub(super) async fn list_staging_folders(
         None
     };
 
-    Ok(Json(json!({ "items": items, "total": total, "reason_counts": reason_counts })))
+    // 各 scrape_state 计数（含 no_match / local_verified），供前端状态页签直接展示
+    let state_counts: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT f.scrape_state, COUNT(*)::bigint
+        FROM sync_folders f
+        WHERE f.is_ignored = $1
+          AND ($2::text IS NULL OR f.category = $2)
+        GROUP BY f.scrape_state
+        "#,
+    )
+    .bind(ignored_filter)
+    .bind(&q.category)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "reason_counts": reason_counts,
+        "state_counts": state_counts.into_iter().collect::<std::collections::HashMap<_, _>>(),
+    })))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -1978,6 +1999,358 @@ pub(super) async fn batch_pause_staging_folders(
         } else {
             format!("已将 {} 个目录恢复至「待刮削」", affected)
         }
+    })))
+}
+
+// =========================================================================
+// 人工干预：外部元数据检索 / 目录绑定 / 本地作品转换 / 分集批量校正
+// =========================================================================
+
+#[derive(Deserialize, Default)]
+pub(super) struct ScraperSearchQuery {
+    source: Option<String>,
+    query: Option<String>,
+    year: Option<i32>,
+    media_type: Option<String>,
+}
+
+/// 外部元数据检索（TMDB / 豆瓣 / Bangumi），供人工绑定使用
+pub(super) async fn search_scraper_candidates(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ScraperSearchQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let source = q.source.as_deref().map(str::trim).unwrap_or("");
+    if source.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "source 不能为空".into()));
+    }
+    let query = q.query.as_deref().map(str::trim).unwrap_or("");
+    if query.is_empty() {
+        return Ok(Json(json!({ "status": "ok", "items": [] })));
+    }
+    let media_type = q
+        .media_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+
+    let items = crate::scraper::resolver::search_external_candidates(
+        &state, source, query, q.year, media_type,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    Ok(Json(json!({ "status": "ok", "items": items })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct BindExternalReq {
+    source: String,
+    external_id: String,
+    media_type: Option<String>,
+    #[serde(default)]
+    remember_rule: bool,
+}
+
+/// 将待处理目录人工绑定到指定外部条目
+pub(super) async fn bind_folder_external(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(payload): Json<BindExternalReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let work_id = crate::scraper::resolver::bind_folder_to_external(
+        &state,
+        folder_id,
+        payload.source.trim(),
+        payload.external_id.trim(),
+        payload.media_type.as_deref().map(str::trim).filter(|t| !t.is_empty()),
+        payload.remember_rule,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    invalidate_admin_stats(&state).await;
+    broadcast_work_visibility(&state, work_id, true).await;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "folder_id": folder_id,
+        "work_id": work_id,
+        "message": "已绑定外部条目并完成刮削"
+    })))
+}
+
+/// 将待处理目录转换为本地作品（不走任何外部 API）
+pub(super) async fn convert_folder_local(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let work_id = crate::scraper::resolver::convert_folder_to_local_work(&state, folder_id)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    invalidate_admin_stats(&state).await;
+    broadcast_work_visibility(&state, work_id, true).await;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "folder_id": folder_id,
+        "work_id": work_id,
+        "message": "已转换为本地作品"
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct BatchConvertLocalReq {
+    folder_ids: Vec<i64>,
+}
+
+/// 批量将待处理目录转换为本地作品
+pub(super) async fn batch_convert_folders_local(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<BatchConvertLocalReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if payload.folder_ids.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "请至少选择一个目录".into()));
+    }
+    let mut converted_count = 0i64;
+    let mut failed_ids = Vec::new();
+    for folder_id in payload.folder_ids {
+        match crate::scraper::resolver::convert_folder_to_local_work(&state, folder_id).await {
+            Ok(work_id) => {
+                converted_count += 1;
+                broadcast_work_visibility(&state, work_id, true).await;
+            }
+            Err(e) => {
+                tracing::warn!("目录 {folder_id} 转换为本地作品失败: {e:#}");
+                failed_ids.push(folder_id);
+            }
+        }
+    }
+    invalidate_admin_stats(&state).await;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "converted_count": converted_count,
+        "failed_ids": failed_ids
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct BatchAdjustEpisodesReq {
+    folder_id: Option<i64>,
+    season_override: Option<i32>,
+    episode_offset: Option<i32>,
+    #[serde(default)]
+    remember_rule: bool,
+    #[serde(default)]
+    preview: bool,
+}
+
+#[derive(Serialize)]
+struct EpisodeAdjustItem {
+    file_id: i64,
+    file_name: String,
+    old_season: i32,
+    old_episode: i32,
+    new_season: i32,
+    new_episode: i32,
+    changed: bool,
+}
+
+/// 针对作品下全部（或指定目录）物理文件批量校正季/集号，可选择写入识别规则
+pub(super) async fn batch_adjust_work_episodes(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(payload): Json<BatchAdjustEpisodesReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let season_override = payload.season_override;
+    let episode_offset = payload.episode_offset.unwrap_or(0);
+    if season_override.is_none()
+        && (payload.episode_offset.is_none() || (!payload.remember_rule && episode_offset == 0))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "season_override 与 episode_offset 至少需要提供一项".into(),
+        ));
+    }
+    if season_override.is_some_and(|s| s < 0) {
+        return Err((StatusCode::BAD_REQUEST, "季号必须 >= 0".into()));
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    #[derive(sqlx::FromRow)]
+    struct AdjustFile {
+        id: i64,
+        folder_id: i64,
+        root_dir: String,
+        path_hash: i64,
+        file_name: String,
+        alist_path: String,
+        season_number: i32,
+        episode_number: i32,
+        season_override: Option<i32>,
+        episode_offset: Option<i32>,
+        file_rule: bool,
+    }
+    let files: Vec<AdjustFile> = sqlx::query_as(
+        r#"
+        SELECT sf.id, f.id AS folder_id, f.root_dir, sf.path_hash, sf.file_name, sf.alist_path,
+               sf.season_number, sf.episode_number, rule.season_override, rule.episode_offset,
+               $3 AND EXISTS (
+                   SELECT 1 FROM recognition_cache rc
+                   WHERE rc.cache_kind = 'manual_override' AND rc.lookup_key = sf.path_hash::text
+               ) AS file_rule
+        FROM sync_files sf
+        JOIN sync_folders f ON f.id = sf.folder_id
+        LEFT JOIN LATERAL (
+            SELECT rc.season_override, rc.episode_offset
+            FROM recognition_cache rc
+            WHERE rc.cache_kind = 'manual_override' AND rc.lookup_key = f.root_dir
+            ORDER BY (rc.media_type = '') DESC, (rc.media_type = f.inferred_media_type) DESC,
+                     rc.updated_at DESC, rc.id DESC LIMIT 1
+        ) rule ON $3
+        WHERE f.work_id = $1
+          AND ($2::bigint IS NULL OR sf.folder_id = $2)
+        ORDER BY sf.season_number ASC, sf.episode_number ASC, sf.id ASC
+        FOR UPDATE OF sf
+        "#,
+    )
+    .bind(work_id)
+    .bind(payload.folder_id)
+    .bind(payload.remember_rule)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if files.iter().all(|file| file.file_rule) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "该作品下没有可批量调整的物理文件".into(),
+        ));
+    }
+
+    let remembered_numbers = if payload.remember_rule {
+        use crate::sync::batch_db::{remembered_episode_numbers, RememberedEpisodeRule};
+        let specs: Vec<_> = files
+            .iter()
+            .map(|file| RememberedEpisodeRule {
+                path: &file.alist_path,
+                root_dir: &file.root_dir,
+                path_hash: file.path_hash,
+                season: season_override.or(file.season_override),
+                offset: payload.episode_offset.or(file.episode_offset),
+                file_rule: file.file_rule,
+            })
+            .collect();
+        remembered_episode_numbers(&mut tx, &state.config.load(), work_id, &specs)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut rules = std::collections::BTreeMap::new();
+    let mut items = Vec::with_capacity(files.len());
+    for file in files.into_iter().filter(|file| !file.file_rule) {
+        let old_season = file.season_number;
+        let old_episode = file.episode_number;
+        let (new_season, new_episode) = if payload.remember_rule {
+            // 记住的偏移以原始识别集号为基准；省略字段保留目录现有规则。
+            rules.insert(
+                file.folder_id,
+                (
+                    season_override.or(file.season_override),
+                    payload.episode_offset.or(file.episode_offset),
+                ),
+            );
+            remembered_numbers[&file.path_hash]
+        } else {
+            (
+                season_override.unwrap_or(old_season),
+                old_episode.saturating_add(episode_offset).max(1),
+            )
+        };
+        items.push(EpisodeAdjustItem {
+            file_id: file.id,
+            file_name: file.file_name,
+            old_season,
+            old_episode,
+            new_season,
+            new_episode,
+            changed: new_season != old_season || new_episode != old_episode,
+        });
+    }
+    let changed_count = items.iter().filter(|i| i.changed).count();
+
+    if payload.preview {
+        return Ok(Json(json!({
+            "status": "ok",
+            "preview": true,
+            "work_id": work_id,
+            "changed_count": changed_count,
+            "items": items
+        })));
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE sync_files sf
+        SET season_number = x.new_season, episode_number = x.new_episode,
+            manual_override = TRUE, updated_at = NOW()
+        FROM jsonb_to_recordset($1::jsonb) AS x(file_id bigint, new_season int, new_episode int)
+        WHERE sf.id = x.file_id
+        "#,
+    )
+    .bind(sqlx::types::Json(&items))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if payload.remember_rule {
+        let rules: Vec<_> = rules.into_iter().map(|(folder_id, (season, offset))| {
+            json!({ "folder_id": folder_id, "season": season, "episode_offset": offset })
+        }).collect();
+        sqlx::query(
+            r#"
+            INSERT INTO recognition_cache
+                (cache_kind, lookup_key, media_type, year, work_id, tmdb_id,
+                 metadata_source, external_id, season_override, episode_offset)
+            SELECT 'manual_override', f.root_dir, '',
+                   f.year, w.id, w.tmdb_id, w.metadata_source, w.external_id, x.season, x.episode_offset
+            FROM jsonb_to_recordset($1::jsonb) AS x(folder_id bigint, season int, episode_offset int)
+            JOIN sync_folders f ON f.id = x.folder_id
+            JOIN media_works w ON w.id = f.work_id
+            ON CONFLICT (cache_kind, lookup_key, media_type) DO UPDATE SET
+                year = EXCLUDED.year, work_id = EXCLUDED.work_id, tmdb_id = EXCLUDED.tmdb_id,
+                metadata_source = EXCLUDED.metadata_source, external_id = EXCLUDED.external_id,
+                season_override = EXCLUDED.season_override,
+                episode_offset = EXCLUDED.episode_offset,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(sqlx::types::Json(&rules))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    invalidate_admin_stats(&state).await;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "preview": false,
+        "work_id": work_id,
+        "changed_count": changed_count,
+        "remember_rule": payload.remember_rule,
+        "items": items
     })))
 }
 

@@ -187,6 +187,104 @@ export const adminApi = {
     })
   },
 
+  // 1c. 识别规则沙盒 / 目录透视 / 资产迁移 / 外部多源检索
+  testRecognizer(payload) {
+    return requestJson('/api/admin/recognizer/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+  },
+  dryRunRecognizer(payload = {}) {
+    return requestJson('/api/admin/recognizer/dry_run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+  },
+  triggerFullReparse() {
+    return requestJson('/api/admin/sync/reparse', { method: 'POST' })
+  },
+  listRecognizerDirectories(parent = '', limit = 200) {
+    const params = { limit: String(limit) }
+    if (parent) params.parent = parent
+    const qs = new URLSearchParams(params).toString()
+    return requestJson(`/api/admin/recognizer/directories?${qs}`)
+  },
+  toggleExcludePrefix(prefix, action = 'add') {
+    return requestJson('/api/admin/recognizer/exclude_prefix', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefix, action })
+    })
+  },
+  cleanupOrphanCache() {
+    return requestJson('/api/admin/media/cleanup_orphan_cache', { method: 'POST' })
+  },
+  searchExternalScraper({ source, query, year, media_type }) {
+    const params = new URLSearchParams({ source: source || '', query: query || '' })
+    if (year) params.set('year', String(year))
+    if (media_type) params.set('media_type', media_type)
+    return requestJson(`/api/admin/scraper/search?${params.toString()}`)
+  },
+  bindFolderExternal(folderId, payload) {
+    return requestJson(`/api/admin/folders/${folderId}/bind_external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+  },
+  convertFolderLocal(folderId) {
+    return requestJson(`/api/admin/folders/${folderId}/convert_local`, { method: 'POST' })
+  },
+  batchConvertFoldersLocal(folderIds) {
+    return requestJson('/api/admin/folders/batch_convert_local', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder_ids: folderIds })
+    })
+  },
+  batchAdjustEpisodes(workId, payload) {
+    return requestJson(`/api/admin/media/${workId}/batch_adjust_episodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+  },
+  async exportAssets() {
+    const token = getAdminToken()
+    const headers = new Headers()
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    const res = await fetch('/api/admin/assets/export', { headers })
+    if (!res.ok) {
+      const errText = await res.text()
+      if (res.status === 401 || res.status === 403) {
+        clearAdminToken()
+        if (unauthorizedHandler) unauthorizedHandler(errText || '登录已失效，请重新登录')
+      }
+      throw new Error(errText || `HTTP ${res.status}`)
+    }
+    const disposition = res.headers.get('Content-Disposition') || ''
+    const match = /filename="?([^";]+)"?/.exec(disposition)
+    return { blob: await res.blob(), filename: match ? match[1] : 'rx-emby-assets.json' }
+  },
+  // 直接发送 File.text() 原始字符串，禁止 JSON.parse 后重编码，避免 64 位 path_hash 精度丢失
+  previewImportAssets(rawText) {
+    return requestJson('/api/admin/assets/import/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: rawText
+    })
+  },
+  applyImportAssets(rawText, resetSyncTables = false) {
+    const qs = new URLSearchParams({ reset_sync_tables: String(Boolean(resetSyncTables)) }).toString()
+    return requestJson(`/api/admin/assets/import/apply?${qs}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: rawText
+    })
+  },
+
   // 1b. 中间表 (Staging) 工作台
   listStagingFolders(params) {
     const qs = new URLSearchParams(params).toString()
@@ -336,6 +434,13 @@ export const adminApi = {
   // 5. 全局动态热配置
   listConfigs() {
     return requestJson('/api/admin/configs')
+  },
+  revealConfig(configKey) {
+    return requestJson('/api/admin/configs/reveal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config_key: configKey })
+    })
   },
   updateConfigs(updates) {
     return requestJson('/api/admin/configs', {

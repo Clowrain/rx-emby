@@ -1,6 +1,6 @@
 <script setup>
 import { computed } from 'vue'
-import { LayoutDashboard, Film, ListTodo, Cpu, Menu } from 'lucide-vue-next'
+import { LayoutDashboard, Film, ListTodo, SlidersHorizontal, Menu } from 'lucide-vue-next'
 
 const props = defineProps({
   activeTab: { type: String, required: true },
@@ -13,7 +13,7 @@ const shortcuts = [
   { key: 'overview', label: '总览', icon: LayoutDashboard },
   { key: 'poster', label: '海报墙', icon: Film },
   { key: 'tasks', label: '任务', icon: ListTodo },
-  { key: 'resources', label: '监控', icon: Cpu }
+  { key: 'sync', label: '识别', icon: SlidersHorizontal }
 ]
 
 const shortcutKeys = new Set(shortcuts.map((s) => s.key))

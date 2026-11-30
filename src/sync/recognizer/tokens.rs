@@ -1,0 +1,201 @@
+use once_cell::sync::Lazy;
+use regex::Regex;
+
+macro_rules! pattern {
+    ($name:ident, $expr:literal) => {
+        static $name: Lazy<Regex> = Lazy::new(|| Regex::new($expr).expect("固定识别表达式"));
+    };
+}
+
+pattern!(
+    TECH,
+    r"(?i)\b(?:\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10\+?|hdr|sdr|dv|dolby[ ._-]?vision|(?:ddp?|aac|eac3|ac3|dts(?:[ ._-]?hd)?|flac|truehd)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux)\b|(?i:\[[\da-f]{8}\])"
+);
+pattern!(
+    DATE,
+    r"(?-u:\b)((?:19|20)\d{2})-?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])(?-u:\b)"
+);
+pattern!(
+    PAIR,
+    r"(?i)\b(?:S(\d{1,4})E|(\d{1,4})x)(\d{1,4})(?:[ ._-]*E\d{1,4})?\b"
+);
+pattern!(
+    EP,
+    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4})?\b|\[(\d{1,4})(?:v\d+)?\]|(?:^|[\s.])-\s*(\d{1,3})(?:v\d+)?\b|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期]|\b(?:part|pt|cd|disc)[ ._-]*(\d{1,3})\b"
+);
+pattern!(PART, r"(?:(上|中|下)[集部篇]|[（(\[](上|中|下)[）)\]])");
+pattern!(
+    SEASON,
+    r"(?i)\b(?:season[ ._-]*|s)(\d{1,4})\b|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*季"
+);
+pattern!(YEAR, r"\b((?:19|20)\d{2})\b");
+pattern!(TMDB, r"(?i)\{tmdb-(\d+)\}");
+pattern!(IMDB, r"(?i)\btt\d{7,9}\b");
+pattern!(
+    SPECIAL,
+    r"直拍|纯享|加更|花絮|幕后|未播|先导|彩蛋|番外|特别篇|(?i:(?-u:\b)(?:sp|ova|oad)(?:[ ._-]*\d{1,3})?(?-u:\b)|\bspecials?\b)"
+);
+pattern!(
+    TITLES,
+    r"^(.+?\p{Han}.*?)\s+([A-Za-z][A-Za-z0-9 .’'&:\-]+)$"
+);
+pattern!(
+    REVERSE_TITLES,
+    r"^([A-Za-z][A-Za-z0-9 .’'&:\-]+?)\s+(\p{Han}.*)$"
+);
+pattern!(
+    LEADING_NUMBER,
+    r"^(\d{1,3})(?:v\d+)?(?:\s+|[._-]+)([^\d].*)$"
+);
+pattern!(BARE, r"^\d{1,3}$");
+pattern!(RANGE, r"^\d+\s*[-~～–]\s*\d+$");
+
+pub(super) fn trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || "._-[]()【】（）{}|".contains(c))
+}
+
+fn number(value: &str) -> Option<i32> {
+    if let Ok(n) = value.parse() {
+        return Some(n);
+    }
+    let mut total = 0;
+    let mut digit = 0;
+    for c in value.chars() {
+        match c {
+            '十' => {
+                total += digit.max(1) * 10;
+                digit = 0;
+            }
+            '百' => {
+                total += digit.max(1) * 100;
+                digit = 0;
+            }
+            '两' => digit = 2,
+            '〇' => digit = 0,
+            _ => digit = "零一二三四五六七八九".chars().position(|n| n == c)? as i32,
+        }
+    }
+    Some(total + digit)
+}
+
+pub(super) fn bare(s: &str) -> Option<i32> {
+    let s = trim(s);
+    BARE.is_match(s).then(|| s.parse().ok()).flatten()
+}
+
+pub(super) fn loose(s: &str) -> Option<i32> {
+    bare(s).or_else(|| LEADING_NUMBER.captures(trim(s)).and_then(|c| number(&c[1])))
+}
+
+pub(super) fn range(s: &str) -> bool {
+    RANGE.is_match(s.trim())
+}
+
+pub(super) struct Tokens {
+    pub title: String,
+    pub english: Option<String>,
+    pub year: Option<i32>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub date: Option<String>,
+    pub special: Option<String>,
+    pub tmdb: Option<i32>,
+    pub imdb: Option<String>,
+}
+
+pub(super) fn scan(s: &str) -> Tokens {
+    let normalized = s.replace('_', " ");
+    let s = normalized.as_str();
+    let tmdb = TMDB.captures(s).and_then(|c| c[1].parse().ok());
+    let imdb = IMDB.find(s).map(|m| m.as_str().to_ascii_lowercase());
+    let s = TMDB.replace_all(s, " ");
+    let s = IMDB.replace_all(&s, " ");
+    let date = DATE.captures_iter(&s).find_map(|c| {
+        chrono::NaiveDate::from_ymd_opt(c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?)
+            .map(|date| date.to_string())
+    });
+    let s = DATE.replace_all(&s, " ");
+    let s = TECH.replace_all(&s, " ");
+    let mut season = PAIR.captures(&s).and_then(|c| {
+        c.get(1)
+            .or_else(|| c.get(2))
+            .and_then(|m| number(m.as_str()))
+    });
+    let mut episode = PAIR.captures(&s).and_then(|c| number(&c[3]));
+    let s = PAIR.replace_all(&s, " ");
+    episode = episode.or_else(|| {
+        EP.captures(&s)
+            .and_then(|c| c.iter().skip(1).flatten().find_map(|m| number(m.as_str())))
+    });
+    let s = EP.replace_all(&s, " ");
+    episode = episode.or_else(|| {
+        PART.captures(&s)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .map(|m| if m.as_str() == "上" { 1 } else { 2 })
+    });
+    let s = PART.replace_all(&s, " ");
+    season = season.or_else(|| {
+        SEASON
+            .captures(&s)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .and_then(|m| number(m.as_str()))
+    });
+    let s = SEASON.replace_all(&s, " ");
+    let special = SPECIAL.find(&s).map(|_| trim(&s).replace(['.', '_'], " "));
+    let mut title = trim(&s);
+    let mut year = None;
+    if let Some(m) = YEAR.captures_iter(title).last().and_then(|c| c.get(1)) {
+        let before = trim(&title[..m.start()]);
+        let after = trim(&title[m.end()..]);
+        if !before.is_empty() {
+            year = number(m.as_str());
+            title = before;
+        } else if after.chars().any(char::is_alphabetic) {
+            year = number(m.as_str());
+            title = after;
+        }
+    }
+    let normalized = trim(title).replace(['.', '_'], " ");
+    let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (title, english) = if let Some(c) = TITLES.captures(&normalized) {
+        (trim(&c[1]).to_owned(), Some(trim(&c[2]).to_owned()))
+    } else if let Some(c) = REVERSE_TITLES.captures(&normalized) {
+        (trim(&c[2]).to_owned(), Some(trim(&c[1]).to_owned()))
+    } else {
+        (
+            normalized.clone(),
+            normalized
+                .chars()
+                .any(|c| c.is_ascii_alphabetic())
+                .then_some(normalized)
+                .filter(|s| s.is_ascii()),
+        )
+    };
+    let title = if bare(&title).is_some() || !title.chars().any(char::is_alphanumeric) {
+        String::new()
+    } else {
+        title
+    };
+    Tokens {
+        title,
+        english,
+        year,
+        season,
+        episode,
+        date,
+        special,
+        tmdb,
+        imdb,
+    }
+}
+
+pub(super) fn has_chinese(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+pub(super) fn title_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}

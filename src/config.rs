@@ -47,8 +47,12 @@ pub struct SyncSection {
     pub sync_interval_sec: u64,
     pub parse_concurrency: usize,
     pub db_batch_size: usize,
-    pub include_prefixes: String,
-    pub exclude_keywords: String,
+    pub path_exclude_prefixes: String,
+    pub path_include_prefixes: String,
+    pub filename_exclude_patterns: String,
+    pub ignore_left_path: bool,
+    pub custom_recognition_words: String,
+    pub special_mode: String,
     pub max_lines_limit: usize,
 }
 
@@ -59,17 +63,41 @@ impl Default for SyncSection {
             sync_interval_sec: 21600,
             parse_concurrency: 16,
             db_batch_size: 5000,
-            include_prefixes: String::new(),
-            exclude_keywords: "演唱会,短剧,广播剧".to_string(),
+            path_exclude_prefixes: String::new(),
+            path_include_prefixes: String::new(),
+            filename_exclude_patterns: "sample,trailer,preview,ncop,nced,menu".to_string(),
+            ignore_left_path: false,
+            custom_recognition_words: String::new(),
+            special_mode: "season0".to_string(),
             max_lines_limit: 0,
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ScraperSection {
     pub auto_background: bool,
+    pub enable_bangumi_fallback: bool,
+    pub enable_douban_fallback: bool,
+    pub douban_cookie: String,
+    pub douban_min_interval_ms: u64,
+    pub no_match_policy: String,
+    pub auto_local_categories: String,
+}
+
+impl Default for ScraperSection {
+    fn default() -> Self {
+        Self {
+            auto_background: false,
+            enable_bangumi_fallback: true,
+            enable_douban_fallback: false,
+            douban_cookie: String::new(),
+            douban_min_interval_ms: 2000,
+            no_match_policy: "archive".to_string(),
+            auto_local_categories: "纪录片,综艺".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,12 +178,22 @@ pub struct DynamicConfig {
     pub sync_interval_sec: u64,
     pub parse_concurrency: usize,
     pub db_batch_size: usize,
-    pub sync_include_prefixes: String,
-    pub sync_exclude_keywords: String,
+    pub sync_path_exclude_prefixes: String,
+    pub sync_path_include_prefixes: String,
+    pub sync_filename_exclude_patterns: String,
+    pub sync_ignore_left_path: bool,
+    pub sync_custom_recognition_words: String,
+    pub sync_special_mode: String,
     pub sync_max_lines_limit: usize,
 
     // 刮削控制
     pub scraper_auto_background: bool,
+    pub scraper_enable_bangumi_fallback: bool,
+    pub scraper_enable_douban_fallback: bool,
+    pub scraper_douban_cookie: String,
+    pub scraper_douban_min_interval_ms: u64,
+    pub scraper_no_match_policy: String,
+    pub scraper_auto_local_categories: String,
 
     // AList 配置
     pub alist_base_url: String,
@@ -205,8 +243,12 @@ impl BootstrapFileConfig {
         env_parse("SYNC_INTERVAL_SEC", &mut self.sync.sync_interval_sec);
         env_parse("PARSE_CONCURRENCY", &mut self.sync.parse_concurrency);
         env_parse("DB_BATCH_SIZE", &mut self.sync.db_batch_size);
-        env_str("SYNC_INCLUDE_PREFIXES", &mut self.sync.include_prefixes);
-        env_str("SYNC_EXCLUDE_KEYWORDS", &mut self.sync.exclude_keywords);
+        env_str("SYNC_PATH_EXCLUDE_PREFIXES", &mut self.sync.path_exclude_prefixes);
+        env_str("SYNC_PATH_INCLUDE_PREFIXES", &mut self.sync.path_include_prefixes);
+        env_str("SYNC_FILENAME_EXCLUDE_PATTERNS", &mut self.sync.filename_exclude_patterns);
+        env_parse("SYNC_IGNORE_LEFT_PATH", &mut self.sync.ignore_left_path);
+        env_str("SYNC_CUSTOM_RECOGNITION_WORDS", &mut self.sync.custom_recognition_words);
+        env_str("SYNC_SPECIAL_MODE", &mut self.sync.special_mode);
         env_parse("SYNC_MAX_LINES_LIMIT", &mut self.sync.max_lines_limit);
 
         // [scraper]
@@ -217,6 +259,13 @@ impl BootstrapFileConfig {
                 _ => {}
             }
         }
+
+        env_parse("SCRAPER_ENABLE_BANGUMI_FALLBACK", &mut self.scraper.enable_bangumi_fallback);
+        env_parse("SCRAPER_ENABLE_DOUBAN_FALLBACK", &mut self.scraper.enable_douban_fallback);
+        env_str("SCRAPER_DOUBAN_COOKIE", &mut self.scraper.douban_cookie);
+        env_parse("SCRAPER_DOUBAN_MIN_INTERVAL_MS", &mut self.scraper.douban_min_interval_ms);
+        env_str("SCRAPER_NO_MATCH_POLICY", &mut self.scraper.no_match_policy);
+        env_str("SCRAPER_AUTO_LOCAL_CATEGORIES", &mut self.scraper.auto_local_categories);
 
         // [alist]
         env_str("ALIST_BASE_URL", &mut self.alist.base_url);
@@ -262,10 +311,20 @@ impl BootstrapFileConfig {
             sync_interval_sec: self.sync.sync_interval_sec,
             parse_concurrency: self.sync.parse_concurrency,
             db_batch_size: self.sync.db_batch_size,
-            sync_include_prefixes: self.sync.include_prefixes,
-            sync_exclude_keywords: self.sync.exclude_keywords,
+            sync_path_exclude_prefixes: self.sync.path_exclude_prefixes,
+            sync_path_include_prefixes: self.sync.path_include_prefixes,
+            sync_filename_exclude_patterns: self.sync.filename_exclude_patterns,
+            sync_ignore_left_path: self.sync.ignore_left_path,
+            sync_custom_recognition_words: self.sync.custom_recognition_words,
+            sync_special_mode: self.sync.special_mode,
             sync_max_lines_limit: self.sync.max_lines_limit,
             scraper_auto_background: self.scraper.auto_background,
+            scraper_enable_bangumi_fallback: self.scraper.enable_bangumi_fallback,
+            scraper_enable_douban_fallback: self.scraper.enable_douban_fallback,
+            scraper_douban_cookie: self.scraper.douban_cookie,
+            scraper_douban_min_interval_ms: self.scraper.douban_min_interval_ms,
+            scraper_no_match_policy: self.scraper.no_match_policy,
+            scraper_auto_local_categories: self.scraper.auto_local_categories,
             alist_base_url: self.alist.base_url.trim_end_matches('/').to_string(),
             alist_username: self.alist.username,
             alist_password: self.alist.password,
@@ -382,17 +441,45 @@ impl DynamicConfig {
             |s: &str| s.parse::<usize>()
         );
         merge_field!(
-            "sync.include_prefixes",
-            self.sync_include_prefixes,
+            "sync.path_exclude_prefixes",
+            self.sync_path_exclude_prefixes,
             "string",
-            "同步目录白名单前缀(逗号分隔,留空全收)",
+            "右侧 AList 排除目录前缀（换行或逗号分隔）",
             |s: &str| Ok::<_, ()>(s.to_string())
         );
         merge_field!(
-            "sync.exclude_keywords",
-            self.sync_exclude_keywords,
+            "sync.path_include_prefixes",
+            self.sync_path_include_prefixes,
             "string",
-            "同步排除关键词(逗号分隔)",
+            "右侧 AList 包含目录前缀（换行或逗号分隔，留空全收）",
+            |s: &str| Ok::<_, ()>(s.to_string())
+        );
+        merge_field!(
+            "sync.filename_exclude_patterns",
+            self.sync_filename_exclude_patterns,
+            "string",
+            "末级文件名排除规则",
+            |s: &str| Ok::<_, ()>(s.to_string())
+        );
+        merge_field!(
+            "sync.ignore_left_path",
+            self.sync_ignore_left_path,
+            "bool",
+            "忽略左侧路径提示，仅使用右侧路径",
+            |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "sync.custom_recognition_words",
+            self.sync_custom_recognition_words,
+            "string",
+            "自定义识别词（每行一条 MoviePilot 规则）",
+            |s: &str| Ok::<_, ()>(s.to_string())
+        );
+        merge_field!(
+            "sync.special_mode",
+            self.sync_special_mode,
+            "string",
+            "特别篇处理方式：season0 或 filter",
             |s: &str| Ok::<_, ()>(s.to_string())
         );
         merge_field!(
@@ -409,6 +496,49 @@ impl DynamicConfig {
             "bool",
             "是否开启后台全库自动刮削(false则仅点开时按需刮削)",
             |s: &str| s.parse::<bool>()
+        );
+
+        merge_field!(
+            "scraper.enable_bangumi_fallback",
+            self.scraper_enable_bangumi_fallback,
+            "bool",
+            "启用 Bangumi 后备识别",
+            |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "scraper.enable_douban_fallback",
+            self.scraper_enable_douban_fallback,
+            "bool",
+            "启用豆瓣后备识别",
+            |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "scraper.douban_cookie",
+            self.scraper_douban_cookie,
+            "secret",
+            "豆瓣 Cookie",
+            |s: &str| Ok::<_, ()>(s.to_string())
+        );
+        merge_field!(
+            "scraper.douban_min_interval_ms",
+            self.scraper_douban_min_interval_ms,
+            "int",
+            "豆瓣最小请求间隔（毫秒）",
+            |s: &str| s.parse::<u64>()
+        );
+        merge_field!(
+            "scraper.no_match_policy",
+            self.scraper_no_match_policy,
+            "string",
+            "无匹配策略：archive 或 auto_local",
+            |s: &str| Ok::<_, ()>(s.to_string())
+        );
+        merge_field!(
+            "scraper.auto_local_categories",
+            self.scraper_auto_local_categories,
+            "string",
+            "允许自动创建本地作品的分类",
+            |s: &str| Ok::<_, ()>(s.to_string())
         );
 
         merge_field!(

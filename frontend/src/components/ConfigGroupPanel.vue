@@ -26,13 +26,17 @@
         v-for="c in filteredConfigs"
         :key="c.config_key"
         class="bg-slate-950/70 p-4 rounded-xl border border-slate-800/90 flex flex-col justify-between space-y-3"
+        :class="{ 'md:col-span-2': isMultilineConfig(c) }"
       >
         <div class="space-y-1">
           <div class="flex items-center justify-between gap-2">
-            <label :for="`cfg-${c.config_key}`" class="font-semibold text-sm text-slate-100">
+            <label
+              :for="`cfg-${c.config_key}`"
+              :title="c.config_key"
+              class="font-semibold text-sm text-slate-100"
+            >
               {{ friendlyLabel(c.config_key) }}
             </label>
-            <span class="text-[11px] font-mono text-slate-500">{{ c.config_key }}</span>
           </div>
           <p :id="`desc-${c.config_key}`" class="text-xs text-slate-400 leading-relaxed">
             {{ friendlyDesc(c) }}
@@ -78,14 +82,47 @@
           />
           <button
             type="button"
+            :disabled="revealingKeys[c.config_key]"
             :aria-label="`${revealedKeys[c.config_key] ? '隐藏' : '显示'} ${friendlyLabel(c.config_key)}`"
-            @click="revealedKeys[c.config_key] = !revealedKeys[c.config_key]"
-            class="cursor-pointer absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 hover:text-slate-200 px-1.5 py-0.5 rounded flex items-center gap-1"
+            @click="toggleReveal(c)"
+            class="cursor-pointer disabled:opacity-50 absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 hover:text-slate-200 px-1.5 py-0.5 rounded flex items-center gap-1"
           >
             <EyeOff v-if="revealedKeys[c.config_key]" class="w-3.5 h-3.5" aria-hidden="true" />
             <Eye v-else class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{{ revealedKeys[c.config_key] ? '隐藏' : '显示' }}</span>
+            <span>{{ revealingKeys[c.config_key] ? '读取中' : revealedKeys[c.config_key] ? '隐藏' : '显示' }}</span>
           </button>
+        </div>
+
+        <div v-else-if="selectOptions(c)" class="space-y-2">
+          <select
+            :id="`cfg-${c.config_key}`"
+            v-model="c.config_value"
+            :aria-describedby="`desc-${c.config_key}`"
+            class="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3.5 py-2 text-xs text-slate-100 cursor-pointer"
+          >
+            <option
+              v-for="opt in selectOptions(c)"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
+            </option>
+          </select>
+        </div>
+
+        <div v-else-if="isMultilineConfig(c)" class="space-y-1.5">
+          <textarea
+            :id="`cfg-${c.config_key}`"
+            v-model="c.config_value"
+            rows="5"
+            :placeholder="multilinePlaceholder(c)"
+            :aria-describedby="`desc-${c.config_key}`"
+            spellcheck="false"
+            class="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-xs font-mono leading-relaxed text-slate-100 resize-y"
+          ></textarea>
+          <p class="text-[11px] text-slate-500 font-mono tabular-nums text-right">
+            {{ effectiveLineCount(c.config_value) }} 条 / 每行一条
+          </p>
         </div>
 
         <input
@@ -106,9 +143,15 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { Check, Eye, EyeOff, AlertTriangle } from 'lucide-vue-next'
 import { adminApi } from '../api/admin'
 import { useToast } from '../composables/useToast'
+import {
+  SPECIAL_MODE_OPTIONS,
+  NO_MATCH_POLICY_OPTIONS,
+  RECOGNITION_WORD_EXAMPLE
+} from '../utils/recognizerWords'
 
 const props = defineProps({
-  prefix: { type: String, required: true },
+  prefix: { type: String, default: '' },
+  keys: { type: Array, default: () => [] },
   title: { type: String, required: true },
   description: { type: String, default: '' },
   icon: { type: [Object, Function], default: null }
@@ -120,6 +163,29 @@ const loading = ref(false)
 const saving = ref(false)
 const configs = ref([])
 const revealedKeys = reactive({})
+const revealingKeys = reactive({})
+
+async function toggleReveal(c) {
+  const key = c.config_key
+  if (revealedKeys[key]) {
+    revealedKeys[key] = false
+    return
+  }
+  if (c.config_value === '********') {
+    revealingKeys[key] = true
+    try {
+      const data = await adminApi.revealConfig(key)
+      c.config_value = data.config_value ?? ''
+      revealedKeys[key] = true
+    } catch (err) {
+      toast.error('读取配置原文失败：' + err.message)
+    } finally {
+      revealingKeys[key] = false
+    }
+  } else {
+    revealedKeys[key] = true
+  }
+}
 
 const labelMap = {
   'alist.base_url': '小雅 / AList 服务地址',
@@ -138,9 +204,19 @@ const labelMap = {
   'sync.sync_interval_sec': '增量同步定时间隔（秒）',
   'sync.parse_concurrency': '索引解析并发线程数',
   'sync.db_batch_size': '数据库单批写入行数',
-  'sync.include_prefixes': '同步目录白名单前缀（逗号分隔）',
-  'sync.exclude_keywords': '同步排除黑名单关键词（逗号分隔）',
+  'sync.path_include_prefixes': '同步包含目录前缀（白名单，每行一个）',
+  'sync.path_exclude_prefixes': '同步排除目录前缀（黑名单，每行一个）',
+  'sync.filename_exclude_patterns': '末级文件名排除规则（每行一个）',
+  'sync.ignore_left_path': '忽略左侧路径提示，仅按右侧路径识别',
+  'sync.custom_recognition_words': '自定义识别词（MoviePilot 规则，每行一条）',
+  'sync.special_mode': '特别篇处理方式',
   'sync.max_lines_limit': '单次最大解析行数限制（0 为不限）',
+  'scraper.enable_bangumi_fallback': '启用 Bangumi 后备识别',
+  'scraper.enable_douban_fallback': '启用豆瓣后备识别',
+  'scraper.douban_cookie': '豆瓣 Cookie（人工绑定与搜索用）',
+  'scraper.douban_min_interval_ms': '豆瓣最小请求间隔（毫秒）',
+  'scraper.no_match_policy': 'TMDB 未命中处理策略',
+  'scraper.auto_local_categories': '允许自动创建本地作品的分类',
   'image_cache.disk_cache_enabled': '海报与剧照本地磁盘缓存',
   'image_cache.cache_dir': '本地图片缓存目录',
   'image_cache.max_size_mb': '图片缓存最大磁盘配额（MB）',
@@ -165,9 +241,19 @@ const descMap = {
   'sync.sync_interval_sec': '后台自动检查并同步 strm.txt 变更的时间间隔（例如 3600 表示每小时一次）',
   'sync.parse_concurrency': '解析路径与计算哈希的并发工作线程数，建议与 CPU 核心数相当',
   'sync.db_batch_size': '每次批量写入数据库的记录条数，默认 2000~5000 即可兼顾速度与内存占用',
-  'sync.include_prefixes': '仅同步匹配指定前缀的目录（多个用逗号分隔），留空则同步全部目录',
-  'sync.exclude_keywords': '路径中包含这些关键词的条目将被自动跳过（多个用逗号分隔）',
+  'sync.path_include_prefixes': '右侧 AList 逻辑路径白名单：仅识别命中这些前缀的目录，留空表示全收（每行一个，如 /电影）',
+  'sync.path_exclude_prefixes': '右侧 AList 逻辑路径黑名单：命中任意前缀（含其子目录）的条目会被直接跳过，每行一个。也可在「资源目录透视」中一键排除',
+  'sync.filename_exclude_patterns': '针对视频文件名（末级）的排除规则，命中即跳过，每行一条子串或文件名',
+  'sync.ignore_left_path': '开启后无视左侧（网盘分享侧）路径提示，完全依据右侧 AList 路径解析片名与季集',
+  'sync.custom_recognition_words': '按 MoviePilot 语法逐行自定义识别词，用于修正片名、合并版本或做集数偏移；保存后沙盒与正式同步同时生效',
+  'sync.special_mode': '识别到特别篇（SP / S00 / 特典）时，归入 Season 0 保留，或直接过滤不入库',
   'sync.max_lines_limit': '设为 0 表示全量读取；调试时可设为较小数值（如 5000）以加快测试速度',
+  'scraper.enable_bangumi_fallback': 'TMDB 未命中时回退 Bangumi 检索，适合番剧与国漫',
+  'scraper.enable_douban_fallback': 'TMDB 未命中时回退豆瓣检索，建议配合下方豆瓣 Cookie 提升成功率',
+  'scraper.douban_cookie': '搜索或绑定豆瓣条目所需的登录 Cookie，未填写时豆瓣检索可能被风控拦截',
+  'scraper.douban_min_interval_ms': '两次豆瓣请求之间的最小间隔，避免触发频率限制，建议 800~2000',
+  'scraper.no_match_policy': '全库刮削仍未命中 TMDB 时：归档保留在待处理中间表等待人工纠偏，或按分类自动转为本地作品直接入库',
+  'scraper.auto_local_categories': '允许「自动转本地作品」的分类列表（逗号分隔，如 电影,电视剧,动漫），留空表示不自动转换',
   'image_cache.disk_cache_enabled': '开启后将拉取的 TMDB 海报与剧照落盘保存，配合 24 MB 轻量内存热缓存实现秒开与低内存常驻；关闭后不写磁盘，内存淘汰后需实时回源 TMDB',
   'image_cache.cache_dir': '海报与剧照在本地磁盘上的存储目录路径',
   'image_cache.max_size_mb': '本地图片缓存允许占用的最大磁盘空间（MB）',
@@ -176,7 +262,13 @@ const descMap = {
 }
 
 const filteredConfigs = computed(() => {
-  const prefixes = props.prefix.split('|')
+  if (props.keys && props.keys.length > 0) {
+    const order = new Map(props.keys.map((k, idx) => [k, idx]))
+    return configs.value
+      .filter(c => order.has(c.config_key))
+      .sort((a, b) => order.get(a.config_key) - order.get(b.config_key))
+  }
+  const prefixes = (props.prefix || '').split('|').filter(Boolean)
   return configs.value.filter(c => prefixes.some(p => c.config_key.startsWith(p)))
 })
 
@@ -196,6 +288,47 @@ function isBooleanConfig(c) {
     c.config_value === 'true' ||
     c.config_value === 'false'
   )
+}
+
+const MULTILINE_KEYS = new Set([
+  'sync.path_include_prefixes',
+  'sync.path_exclude_prefixes',
+  'sync.filename_exclude_patterns',
+  'sync.custom_recognition_words',
+  'scraper.auto_local_categories'
+])
+
+function isMultilineConfig(c) {
+  return MULTILINE_KEYS.has(c.config_key)
+}
+
+function multilinePlaceholder(c) {
+  if (c.config_key === 'sync.custom_recognition_words') {
+    return RECOGNITION_WORD_EXAMPLE
+  }
+  if (c.config_key === 'sync.path_include_prefixes') {
+    return '/电影\n/电视剧\n/动漫'
+  }
+  if (c.config_key === 'sync.path_exclude_prefixes') {
+    return '/成人\n/预告片\n/花絮'
+  }
+  if (c.config_key === 'sync.filename_exclude_patterns') {
+    return 'sample\n-trailer.\n未删减特典'
+  }
+  return '电影,电视剧,动漫'
+}
+
+function selectOptions(c) {
+  if (c.config_key === 'sync.special_mode') return SPECIAL_MODE_OPTIONS
+  if (c.config_key === 'scraper.no_match_policy') return NO_MATCH_POLICY_OPTIONS
+  return null
+}
+
+function effectiveLineCount(value) {
+  return String(value || '')
+    .split(/\r?\n/)
+    .filter(line => line.trim() !== '')
+    .length
 }
 
 async function loadConfigs() {

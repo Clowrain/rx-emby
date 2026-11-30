@@ -36,11 +36,52 @@ pub(super) async fn list_configs(
 }
 
 #[derive(Deserialize)]
+pub(super) struct RevealConfigReq {
+    config_key: String,
+}
+
+/// 管理员按需查看单条敏感配置原文（仅返回指定 key，避免常规列表暴露全部密钥）
+pub(super) async fn reveal_config(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<RevealConfigReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let key = payload.config_key.trim();
+    if key.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "config_key 不能为空".into()));
+    }
+    let row: Option<ConfigRow> = sqlx::query_as(
+        "SELECT config_key, config_value, value_type, description FROM system_configs WHERE config_key = $1",
+    )
+    .bind(key)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let Some(row) = row else {
+        return Err((StatusCode::NOT_FOUND, "配置项不存在".into()));
+    };
+
+    Ok(Json(json!({
+        "config_key": row.config_key,
+        "config_value": row.config_value
+    })))
+}
+
+#[derive(Deserialize)]
 pub(super) struct UpdateConfigsReq {
     updates: HashMap<String, String>,
 }
 
 async fn validate_config_update(key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "sync.special_mode" if !matches!(value, "season0" | "filter") => {
+            return Err("sync.special_mode 必须为 season0 或 filter".into());
+        }
+        "scraper.no_match_policy" if !matches!(value, "archive" | "auto_local") => {
+            return Err("scraper.no_match_policy 必须为 archive 或 auto_local".into());
+        }
+        _ => {}
+    }
     let url_scheme = match key {
         "tmdb.api_base_url" | "tmdb.image_base_url" | "alist.base_url" => {
             Some(&["http", "https"][..])

@@ -2,33 +2,13 @@ use once_cell::sync::Lazy;
 use percent_encoding::percent_decode;
 use regex::Regex;
 use std::collections::HashSet;
-use xxhash_rust::xxh3::xxh3_64;
 
 static TMDB_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\{tmdb-(\d+)\}").unwrap());
 static YEAR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[\(\[（](19\d{2}|20\d{2})[\)\]）]|\b(19\d{2}|20\d{2})\b").unwrap());
-static SEASON_EP_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:S(\d{1,3})E(\d{1,4})|(?:^|[^A-Za-z0-9])EP?(\d{1,4})(?:$|[^0-9])|第\s*(\d{1,4})\s*[集话期])").unwrap()
-});
-static CN_PART_EP_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:(?:^|[\s._\-\[\(（])(上|中|下)[集篇部卷]|[\(\[（](上|中|下)[\)\]）])(?:$|[\s._\-\]\)）])").unwrap()
-});
-static PART_CD_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(?:^|[\s._\-\[\(（])(?:PART|PT|CD|DISC)[\s._\-]*(\d{1,2})(?:$|[\s._\-\]\)）])").unwrap()
-});
-static BARE_NUM_START_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^0*(\d{1,3})(?:$|[\s._\-\[\(])").unwrap()
-});
-static BARE_NUM_END_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:^|[\s._\-])(?:EP?)?0*(\d{1,3})$").unwrap()
-});
 static SEASON_DIR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:(?:^|[\s._\-\[\(])Season\s*(\d{1,4})(?:$|[\s._\-\]\)])|(?:^|[\s._\-\[\(])S0*(\d{1,3})(?:$|[\s._\-\]\)])|第\s*(\d{1,3})\s*季)").unwrap()
 });
-static NOISE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?:刮削失败|每日更新|临时目录|未分类|115|阿里云盘|夸克网盘)/+").unwrap()
-});
-
 static VIDEO_EXTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     [
         "mp4", "mkv", "rmvb", "iso", "ts", "flv", "avi", "rm", "mov", "wmv", "webm", "m4v",
@@ -37,7 +17,7 @@ static VIDEO_EXTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     .collect()
 });
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ParsedStrmRecord {
     pub subtitles: Vec<String>,
     /// 影视根目录唯一键（用于聚合同一部电影或电视剧）
@@ -48,6 +28,11 @@ pub struct ParsedStrmRecord {
     pub clean_title: String,
     /// 识别出的年份
     pub year: Option<i32>,
+    pub en_title: Option<String>,
+    pub imdb_id: Option<String>,
+    pub air_date: Option<String>,
+    pub sub_title: Option<String>,
+    pub is_special: bool,
     /// 初步推断类型 ('movie' 或 'tv'，后续由 TMDB 元数据二次覆写)
     pub inferred_media_type: String,
     /// 初步分类 ('电影' / '电视剧' / '动漫' / '纪录片' / '综艺')
@@ -78,143 +63,23 @@ pub struct ParsedStrmRecord {
 
 /// 解析单行 strm.txt 文本，返回 None 表示非视频杂项/样片/非法行需拦截过滤
 pub fn parse_strm_line(raw_line: &str) -> Option<ParsedStrmRecord> {
-    let line = raw_line.trim();
-    if line.is_empty() || line.starts_with('#') {
+    super::recognizer::parse_default(raw_line)
+}
+
+pub(super) fn video_stem_container(name: &str) -> Option<(&str, String)> {
+    if name.is_empty() {
         return None;
     }
-
-    // 1. 按第一个 '#' 切分为逻辑路径与真实直链（若无 '#' 则左右共用同一路径）
-    let (left_raw, right_raw) = match line.split_once('#') {
-        Some((l, r)) => (l.trim(), r.trim()),
-        None => (line, line),
-    };
-
-    // 2. 清洗右侧真实 AList 路径（剥离任意占位域名、/d 前缀及 ?sign=...）
-    let alist_path = extract_clean_alist_path(right_raw)?;
-    let lower_path = alist_path.to_lowercase();
-
-    // 拦截样片与花絮
-    if lower_path.contains("-sample")
-        || lower_path.contains(".sample.")
-        || lower_path.contains("/sample/")
-        || lower_path.contains("/trailer")
-        || lower_path.contains("/preview")
-    {
-        return None;
-    }
-
-    // 提取真实文件名与扩展名校验
-    let file_name = alist_path.rsplit('/').next()?.trim().to_string();
-    if file_name.is_empty() {
-        return None;
-    }
-
-    let container = match file_name.rsplit_once('.') {
-        Some((_, ext)) => {
-            let ext_lower = ext.to_lowercase();
-            // 若存在扩展名且不在视频白名单内（如 .mp3, .jpg, .nfo, .ass），直接过滤
-            if ext_lower.len() <= 5 && !VIDEO_EXTS.contains(ext_lower.as_str()) {
-                return None;
-            }
-            if VIDEO_EXTS.contains(ext_lower.as_str()) {
-                ext_lower
-            } else {
-                "mp4".to_string()
-            }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        let ext = ext.to_ascii_lowercase();
+        if VIDEO_EXTS.contains(ext.as_str()) {
+            return Some((stem, ext));
         }
-        None => "mp4".to_string(), // 无扩展名网盘视频流放行
-    };
-
-    // 3. 清洗左侧逻辑路径，剥离前导噪声分类前缀
-    let mut left_clean = lossy_url_decode(left_raw)
-        .trim_start_matches('/')
-        .to_string();
-    let has_noise_prefix = left_clean.starts_with("刮削失败/");
-    while NOISE_PREFIX_RE.is_match(&left_clean) {
-        left_clean = NOISE_PREFIX_RE.replace(&left_clean, "").to_string();
-    }
-
-    // 4. 双端 {tmdb-ID} 互补提取
-    let tmdb_id = extract_tmdb_id(&left_clean).or_else(|| extract_tmdb_id(&alist_path));
-
-    // 5. 解析结构目录、季集号、片名与年份
-    let segments: Vec<&str> = left_clean.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        return None;
-    }
-
-    // 定位季集号（优先看右侧真实文件名，防止上游左侧误标如 S20E19，其次回退左侧文件名）
-    let left_file = segments.last().copied().unwrap_or(&file_name);
-    let mut suppress_year_season_backfill = false;
-    let (mut season_opt, ep_num_opt) = match extract_season_episode(&file_name) {
-        Some(pair) => pair,
-        None => match extract_season_episode(left_file) {
-            Some((Some(s), Some(e)))
-                if is_upstream_year_misparse_as_season_ep(s, e, &file_name) =>
-            {
-                suppress_year_season_backfill = true;
-                (None, None)
-            }
-            Some(pair) => pair,
-            None => (None, None),
-        },
-    };
-
-    // 若文件名未写明季号（如仅写了 "01.mkv" / "E01.mkv" 或位于 Specials / Season X 下），从父级目录回溯季号
-    if season_opt.is_none() && segments.len() >= 2 {
-        for seg in segments.iter().rev().skip(1).take(2) {
-            if let Some(s) = extract_season_from_dir(seg) {
-                if suppress_year_season_backfill && matches!(s, 19 | 20) {
-                    continue;
-                }
-                season_opt = Some(s);
-                break;
-            }
+        if ext.len() <= 5 {
+            return None;
         }
     }
-
-    let is_tv = ep_num_opt.is_some() || season_opt.is_some();
-    let inferred_category = infer_category_from_segments(&segments, is_tv);
-    let (inferred_media_type, final_season, final_episode) = if is_tv {
-        (
-            "tv".to_string(),
-            season_opt.unwrap_or(1),
-            ep_num_opt.unwrap_or(1),
-        )
-    } else {
-        ("movie".to_string(), 0, 1)
-    };
-
-    // 定位影视根目录（跳过末级文件名以及可能存在的 Season X / Specials / 语言版本子目录）
-    let (root_dir, raw_folder_name) = locate_media_root(&segments, is_tv, &file_name);
-    let (clean_title, year) = extract_title_and_year(&raw_folder_name);
-
-    // 6. 提取版本标签与排序权重（白名单正则 -> 父目录差集 -> 网盘来源/容器兜底）
-    let (version_tag, priority_score) =
-        extract_version_tag_and_score(&alist_path, &file_name, &clean_title, &container);
-
-    // 7. 计算全局物理路径哈希 (xxh3_64)
-    let path_hash = xxh3_64(alist_path.as_bytes()) as i64;
-
-    Some(ParsedStrmRecord {
-        subtitles: Vec::new(),
-        root_dir,
-        raw_folder_name,
-        clean_title,
-        year,
-        inferred_media_type,
-        inferred_category,
-        tmdb_id,
-        season_number: final_season,
-        episode_number: final_episode,
-        alist_path,
-        path_hash,
-        file_name,
-        container,
-        version_tag,
-        priority_score,
-        has_noise_prefix,
-    })
+    Some((name, "mp4".into()))
 }
 
 /// 剥离域名与 ?sign= 参数，返回归一化且容错解码后的 AList 逻辑路径
@@ -236,12 +101,16 @@ pub(super) fn extract_clean_alist_path(raw_url: &str) -> Option<String> {
         .map(|s| format!("/{}", s))
         .unwrap_or(decoded);
 
-    // 归一化多余斜杠，如 //电视剧///庆余年 -> /电视剧/庆余年
-    let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+    // 归一化多余斜杠，并按段自动还原上游 strm.txt 写入的乱码路径（实测 AList 真实路径为正常 UTF-8）
+    let parts: Vec<String> = stripped
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(crate::sync::recognizer::mojibake::repair_if_mojibake)
+        .collect();
     if parts.is_empty()
         || parts
             .iter()
-            .any(|segment| *segment == "." || *segment == "..")
+            .any(|segment| segment == "." || segment == ".." || segment.contains('/'))
     {
         return None;
     }
@@ -255,14 +124,7 @@ pub fn lossy_url_decode(input: &str) -> String {
         .into_owned()
 }
 
-fn extract_tmdb_id(text: &str) -> Option<i32> {
-    TMDB_ID_RE
-        .captures(text)
-        .and_then(|c| c.get(1))
-        .and_then(|m| m.as_str().parse::<i32>().ok())
-}
-
-fn infer_category_from_segments(segments: &[&str], is_tv: bool) -> String {
+pub(super) fn infer_category_from_segments(segments: &[&str], is_tv: bool) -> String {
     for seg in segments.iter().take(3) {
         if seg.contains("动漫") || seg.contains("动画") || seg.contains("番剧") {
             return "动漫".to_string();
@@ -287,23 +149,6 @@ fn infer_category_from_segments(segments: &[&str], is_tv: bool) -> String {
     }
 }
 
-fn extract_season_episode(name: &str) -> Option<(Option<i32>, Option<i32>)> {
-    let caps = SEASON_EP_RE.captures(name)?;
-    if let (Some(s_m), Some(ep_m)) = (caps.get(1), caps.get(2)) {
-        let s = s_m.as_str().parse::<i32>().ok()?;
-        let e = ep_m.as_str().parse::<i32>().ok()?;
-        Some((Some(s), Some(e)))
-    } else if let Some(ep_m) = caps.get(3) {
-        let e = ep_m.as_str().parse::<i32>().ok()?;
-        Some((None, Some(e)))
-    } else if let Some(cn_ep) = caps.get(4) {
-        let e = cn_ep.as_str().parse::<i32>().ok()?;
-        Some((None, Some(e)))
-    } else {
-        None
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ManualReparseSuggestion {
     pub season_number: i32,
@@ -325,96 +170,15 @@ pub fn reparse_file_for_manual_preview(
     let (version_tag, priority_score) =
         extract_version_tag_and_score(alist_path, file_name, clean_title, container);
 
-    let mut parent_season: Option<i32> = None;
-    let path_segs: Vec<&str> = alist_path.split('/').filter(|s| !s.is_empty()).collect();
-    if path_segs.len() >= 2 {
-        for seg in path_segs.iter().rev().skip(1).take(2) {
-            if let Some(s) = extract_season_from_dir(seg) {
-                parent_season = Some(s);
-                break;
-            }
-        }
-    }
-
-    if let Some((s_opt, e_opt)) = extract_season_episode(file_name) {
-        return ManualReparseSuggestion {
-            season_number: s_opt.or(parent_season).unwrap_or(1),
-            episode_number: e_opt.unwrap_or(1),
-            version_tag,
-            priority_score,
-            detected_rule: "标准季集 (SxxExx/第x集)".to_string(),
-        };
-    }
-
-    if let Some(caps) = CN_PART_EP_RE.captures(file_name) {
-        if let Some(marker) = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()) {
-            let ep = match marker {
-                "上" => 1,
-                "中" | "下" => 2,
-                _ => 1,
-            };
-            return ManualReparseSuggestion {
-                season_number: parent_season.unwrap_or(1),
-                episode_number: ep,
-                version_tag,
-                priority_score,
-                detected_rule: "中文分部 (上下集/上下篇)".to_string(),
-            };
-        }
-    }
-
-    if let Some(caps) = PART_CD_RE.captures(file_name) {
-        if let Some(ep) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) {
-            if ep >= 1 {
-                return ManualReparseSuggestion {
-                    season_number: parent_season.unwrap_or(1),
-                    episode_number: ep,
-                    version_tag,
-                    priority_score,
-                    detected_rule: "分部编号 (Part/CD/Disc)".to_string(),
-                };
-            }
-        }
-    }
-
-    if folder_file_count > 1 {
-        let stem = file_name
-            .rsplit_once('.')
-            .map(|(s, _)| s)
-            .unwrap_or(file_name)
-            .trim();
-        let bare_ep = BARE_NUM_START_RE
-            .captures(stem)
-            .or_else(|| BARE_NUM_END_RE.captures(stem))
-            .and_then(|c| c.get(1))
-            .and_then(|m| m.as_str().parse::<i32>().ok())
-            .filter(|&n| (1..=999).contains(&n) && !matches!(n, 264 | 265 | 480 | 720));
-        if let Some(ep) = bare_ep {
-            return ManualReparseSuggestion {
-                season_number: parent_season.unwrap_or(1),
-                episode_number: ep,
-                version_tag,
-                priority_score,
-                detected_rule: "多文件纯数字集号".to_string(),
-            };
-        }
-    }
-
+    let (season_number, episode_number, detected_rule) =
+        super::recognizer::preview_episode(file_name, alist_path, folder_file_count);
     ManualReparseSuggestion {
-        season_number: parent_season.unwrap_or(0),
-        episode_number: 1,
+        season_number,
+        episode_number,
         version_tag,
         priority_score,
-        detected_rule: "单片/未识别集号".to_string(),
+        detected_rule: detected_rule.to_owned(),
     }
-}
-
-fn is_upstream_year_misparse_as_season_ep(season: i32, episode: i32, right_file_name: &str) -> bool {
-    if !matches!(season, 19 | 20) || !(0..=99).contains(&episode) {
-        return false;
-    }
-    let year_str = format!("{:02}{:02}", season, episode);
-    right_file_name.contains(&year_str)
 }
 
 fn parse_cn_season_dir(dir_name: &str) -> Option<i32> {
@@ -446,7 +210,7 @@ fn parse_cn_season_dir(dir_name: &str) -> Option<i32> {
     Some(val)
 }
 
-fn is_special_season_dir(dir_name: &str) -> bool {
+pub(super) fn is_special_season_dir(dir_name: &str) -> bool {
     matches!(
         dir_name.trim().to_ascii_lowercase().as_str(),
         "specials"
@@ -465,7 +229,7 @@ fn is_special_season_dir(dir_name: &str) -> bool {
     )
 }
 
-fn is_auxiliary_subdir(dir_name: &str) -> bool {
+pub(super) fn is_auxiliary_subdir(dir_name: &str) -> bool {
     matches!(
         dir_name.trim().to_ascii_lowercase().as_str(),
         "国语"
@@ -503,65 +267,6 @@ fn extract_season_from_dir(dir_name: &str) -> Option<i32> {
         .or_else(|| caps.get(2))
         .or_else(|| caps.get(3))
         .and_then(|m| m.as_str().parse::<i32>().ok())
-}
-
-fn locate_media_root(segments: &[&str], is_tv: bool, file_name: &str) -> (String, String) {
-    if segments.len() == 1 {
-        let name = segments[0].to_string();
-        return (name.clone(), name);
-    }
-
-    // 去掉末级文件名，并循环剥离末尾的季目录 / 特别篇目录 / 纯语言或附属子目录
-    let mut dir_end = segments.len() - 1;
-    loop {
-        // 如 ".../安妮卡 (2021)/Season 2/{tmdb-130273}" -> 跳过 Season 2/{tmdb-130273} 聚合到主剧集根目录
-        if dir_end >= 3
-            && is_pure_tmdb_segment(segments[dir_end - 1])
-            && extract_season_from_dir(segments[dir_end - 2]).is_some()
-        {
-            dir_end -= 2;
-            continue;
-        }
-        // 如 ".../豪斯医生 (2004)/{tmdb-1408}/Specials"、".../黑死病 (2018)/{tmdb-76303}/Season 1/extras"、".../青春训练班 (2022)/{tmdb-155769}/国语"
-        if dir_end >= 2
-            && (extract_season_from_dir(segments[dir_end - 1]).is_some()
-                || is_auxiliary_subdir(segments[dir_end - 1]))
-        {
-            dir_end -= 1;
-            continue;
-        }
-        break;
-    }
-
-    let root_dir = segments[..dir_end].join("/");
-    let mut raw_folder_name = segments[dir_end - 1].to_string();
-
-    // 若当前目录名仅为 {tmdb-xxx}（如 "电影/人人影视电影合集/{tmdb-54093}/Killing.Bono.2011.mkv"
-    // 或 "动漫/【合集】迪士尼动画/国语版/{tmdb-10681}/WALL.E.2008.mkv"）：
-    // 仅当上级（或上上级）是无年份的合集/系列/分类目录、且非剧集、且文件名不是纯集号/分辨率标签时，才从文件名提取片名；
-    // 否则保留上级真实片名目录（如 "传闻中的陈芊芊 (2020)/{tmdb-103635}/S01E01.mp4" 或 "扎职2/{tmdb-993100}/4K.帧琦映画.mp4"）。
-    if is_pure_tmdb_segment(&raw_folder_name) {
-        let parent_seg = if dir_end >= 2 {
-            segments[dir_end - 2]
-        } else {
-            ""
-        };
-        let grandparent_seg = if dir_end >= 3 {
-            Some(segments[dir_end - 3])
-        } else {
-            None
-        };
-        if should_extract_from_filename_for_pure_tmdb(parent_seg, grandparent_seg, is_tv) {
-            if let Some(stem_clean) = clean_video_stem(file_name) {
-                raw_folder_name = stem_clean;
-            } else if !parent_seg.is_empty() {
-                raw_folder_name = parent_seg.to_string();
-            }
-        } else if !parent_seg.is_empty() {
-            raw_folder_name = parent_seg.to_string();
-        }
-    }
-    (root_dir, raw_folder_name)
 }
 
 pub fn is_pure_tmdb_segment(seg: &str) -> bool {
@@ -604,68 +309,10 @@ fn should_extract_from_filename_for_pure_tmdb(
 /// （如 `动漫/【合集】迪士尼动画/国语版`、`电影/4K系列/憨豆先生电影5部+短片`、`音乐/演唱会/雅尼音乐会` 等），
 /// 自动从视频文件名回填真实片名与年份；严格排除季目录、带年份的单作品目录及剧集，确保 0 误伤。
 pub fn refine_multi_tmdb_collection_titles(records: &mut [ParsedStrmRecord]) {
-    use std::collections::HashMap;
-
-    let mut parent_to_tmdbs: HashMap<String, HashSet<i32>> = HashMap::new();
-    for rec in records.iter() {
-        if rec.inferred_media_type != "movie" {
-            continue;
-        }
-        let Some(tid) = rec.tmdb_id else {
-            continue;
-        };
-        let Some((parent_dir, last_seg)) = rec.root_dir.rsplit_once('/') else {
-            continue;
-        };
-        if !is_pure_tmdb_segment(last_seg) || parent_dir.is_empty() {
-            continue;
-        }
-        let parent_leaf = parent_dir.rsplit('/').next().unwrap_or("");
-        if extract_season_from_dir(parent_leaf).is_some() {
-            continue;
-        }
-        let (_, parent_year) = extract_title_and_year(parent_leaf);
-        if parent_year.is_some() {
-            continue;
-        }
-        parent_to_tmdbs
-            .entry(parent_dir.to_string())
-            .or_default()
-            .insert(tid);
-    }
-
-    let collection_parents: HashSet<String> = parent_to_tmdbs
-        .into_iter()
-        .filter_map(|(parent, tids)| (tids.len() >= 2).then_some(parent))
-        .collect();
-    if collection_parents.is_empty() {
-        return;
-    }
-
-    for rec in records.iter_mut() {
-        if rec.inferred_media_type != "movie" {
-            continue;
-        }
-        let Some((parent_dir, last_seg)) = rec.root_dir.rsplit_once('/') else {
-            continue;
-        };
-        if !is_pure_tmdb_segment(last_seg) || !collection_parents.contains(parent_dir) {
-            continue;
-        }
-        if let Some(stem_clean) = clean_video_stem(&rec.file_name) {
-            let (new_title, new_year) = extract_title_and_year(&stem_clean);
-            if !new_title.is_empty() && !is_generic_non_title(&new_title) {
-                rec.raw_folder_name = stem_clean;
-                rec.clean_title = new_title;
-                if new_year.is_some() {
-                    rec.year = new_year;
-                }
-            }
-        }
-    }
+    super::recognizer::refine_collection_titles(records);
 }
 
-fn is_collection_or_category_folder(seg: &str) -> bool {
+pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
     const COLLECTION_KEYWORDS: &[&str] = &[
         "合集",
         "系列",

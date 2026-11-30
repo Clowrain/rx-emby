@@ -22,7 +22,10 @@
       </div>
     </div>
 
+    <AssetMigrationPanel v-if="activeSection === 'migration'" />
+
     <ConfigGroupPanel
+      v-else
       :key="currentSectionMeta.key"
       :prefix="currentSectionMeta.prefix"
       :title="currentSectionMeta.title"
@@ -35,34 +38,35 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { SlidersHorizontal, Link2, Crosshair } from 'lucide-vue-next'
+import { Link2, Crosshair, FileJson } from 'lucide-vue-next'
 import ConfigGroupPanel from './ConfigGroupPanel.vue'
+import AssetMigrationPanel from './recognizer/AssetMigrationPanel.vue'
 
 defineEmits(['saved'])
 
-const activeSection = ref('sync')
+const activeSection = ref('alist')
 
 const sections = [
   {
-    key: 'sync',
-    icon: SlidersHorizontal,
-    title: '同步策略与过滤',
-    prefix: 'sync.',
-    desc: '配置 strm.txt 索引源路径、定时同步周期、目录白名单前缀、排除关键词与调试行数上限。'
-  },
-  {
     key: 'alist',
     icon: Link2,
-    title: '小雅 / AList 网关与直链',
+    title: '小雅 / AList 网关',
     prefix: 'alist.',
     desc: '配置内网小雅或 AList 服务地址、自动登录凭据以及 302 网盘直链内存缓存有效期。'
   },
   {
     key: 'tmdb',
     icon: Crosshair,
-    title: 'TMDB 刮削与网络代理',
-    prefix: 'tmdb.|scraper.',
-    desc: '配置 TMDB API 密钥、HTTP/SOCKS5 代理、自定义镜像域名、令牌桶限流速率及后台自动刮削开关。'
+    title: 'TMDB 与网络代理',
+    prefix: 'tmdb.',
+    desc: '配置 TMDB API 密钥、HTTP/SOCKS5 代理、自定义镜像域名与令牌桶限流速率。'
+  },
+  {
+    key: 'migration',
+    icon: FileJson,
+    title: '数据备份与迁移',
+    prefix: '',
+    desc: '导出或导入全库已刮削元数据、用户播放进度与历史绑定快照，实现大版本零 API 无损迁移。'
   }
 ]
 

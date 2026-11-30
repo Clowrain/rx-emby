@@ -1,120 +1,25 @@
 <template>
-  <section class="space-y-6">
-    <!-- 顶部 3 大任务控制卡片 -->
-    <div class="grid grid-cols-1 xl:grid-cols-3 gap-5">
-      <!-- 1. TMDB 刮削调度器（支持暂停 / 继续 / 取消 / 重启） -->
-      <div class="card p-6 rounded-2xl flex flex-col justify-between gap-4">
+  <section class="space-y-5">
+    <!-- 核心双任务工作流：左=索引同步与重解析（0 API），右=元数据刮削调度（外部 API） -->
+    <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      <!-- 1. 索引同步与重解析 -->
+      <div class="card p-5 rounded-2xl flex flex-col justify-between gap-4">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-2">
-            <h2 class="text-base font-bold text-white flex items-center gap-2 min-w-0">
-              <Sparkles class="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
-              <span class="truncate">TMDB 刮削任务调度</span>
-            </h2>
-            <span
-              class="shrink-0 px-2.5 py-0.5 text-[11px] font-semibold rounded-full border"
-              :class="scrapeBadgeClass"
-            >
-              {{ scrapeBadgeLabel }}
-            </span>
-          </div>
-
-          <div class="space-y-1.5 text-xs text-slate-400">
-            <div class="flex items-center justify-between gap-2 tabular-nums">
-              <span class="truncate text-slate-200 font-medium">
-                {{ scrapeStatus.task_name || (scrapeStatus.pending_remaining > 0 ? '待刮削队列等待中' : '当前无活跃刮削批次') }}
-              </span>
-              <span v-if="scrapeStatus.batch_total > 0" class="font-mono text-emerald-300 shrink-0">
-                {{ scrapeStatus.batch_done }} / {{ scrapeStatus.batch_total }} ({{ scrapePercent }}%)
-              </span>
-            </div>
-            <div class="w-full h-2 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
-              <div
-                v-if="scrapeStatus.batch_total > 0"
-                class="h-full rounded-full transition-all duration-300"
-                :class="scrapeStatus.status === 'paused' ? 'bg-amber-400' : 'bg-gradient-to-r from-emerald-500 to-cyan-400'"
-                :style="{ width: `${scrapePercent}%` }"
-              ></div>
-              <div
-                v-else-if="scrapeStatus.status === 'running'"
-                class="h-full w-1/3 rounded-full bg-emerald-500/80 animate-pulse"
-              ></div>
-            </div>
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums pt-0.5">
-              <span class="text-slate-400">队列剩余 {{ scrapeStatus.pending_remaining || 0 }}</span>
-              <span class="text-emerald-400">成功 {{ scrapeStatus.batch_succeeded || 0 }}</span>
-              <span class="text-amber-400">失败/存疑 {{ scrapeStatus.batch_failed || 0 }}</span>
-            </div>
-            <p v-if="scrapeStatus.current_item" class="text-[11px] text-slate-400 truncate" :title="scrapeStatus.current_item">
-              正在处理：{{ scrapeStatus.current_item }}
-            </p>
-          </div>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2 pt-1">
-          <button
-            v-if="scrapeStatus.status === 'running'"
-            type="button"
-            :disabled="busyScrapeAction !== null"
-            @click="handlePauseScrape"
-            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-          >
-            <Pause class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>暂停任务</span>
-          </button>
-          <button
-            v-if="scrapeStatus.status === 'paused' || scrapeStatus.can_resume_auto"
-            type="button"
-            :disabled="busyScrapeAction !== null"
-            @click="handleResumeScrape"
-            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
-          >
-            <Play class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{{ scrapeStatus.status === 'paused' ? '继续任务' : '重新开始刮削' }}</span>
-          </button>
-          <button
-            v-if="scrapeStatus.status === 'running' || scrapeStatus.status === 'paused'"
-            type="button"
-            :disabled="busyScrapeAction !== null"
-            @click="handleCancelScrape"
-            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-          >
-            <X class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>取消任务</span>
-          </button>
-          <button
-            type="button"
-            @click="loadAll"
-            class="cursor-pointer px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors ml-auto"
-          >
-            <RefreshCw class="w-3.5 h-3.5 text-slate-300" aria-hidden="true" />
-            <span>刷新</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- 2. strm.txt / .zip 媒体库同步 -->
-      <div class="card p-6 rounded-2xl flex flex-col justify-between gap-4">
-        <div class="space-y-2.5">
-          <div class="flex items-center justify-between gap-2">
-            <h2 class="text-base font-bold text-white flex items-center gap-2 min-w-0">
+            <h2 class="text-sm font-bold text-white flex items-center gap-2 min-w-0">
               <Database class="w-4 h-4 text-sky-400 shrink-0" aria-hidden="true" />
-              <span class="truncate">strm.txt / .zip 媒体库同步</span>
+              <span class="truncate">索引同步与重解析</span>
             </h2>
-            <span
-              class="shrink-0 whitespace-nowrap px-2.5 py-0.5 text-[11px] font-mono rounded-md border"
-              :class="
-                isSyncActive
-                  ? 'bg-sky-950 text-sky-300 border-sky-500/40'
-                  : 'bg-emerald-950 text-emerald-300 border-emerald-500/30'
-              "
-            >
-              {{ isSyncActive ? `同步中 ${activeProgress?.percent ?? 5}%` : '增量对账' }}
+            <span class="shrink-0 px-2 py-0.5 text-[11px] font-mono rounded-full border bg-emerald-950/70 text-emerald-300 border-emerald-500/35">
+              0 外部 API
             </span>
           </div>
+
           <p class="text-xs text-slate-400 leading-relaxed">
-            对比本地 strm.txt 或远程 strm.zip 索引变更，完成新增入库、失效清理、多版本识别与熔断保护。
+            仅在本地解析 strm.txt 变更、多版本与季集并自动复挂已有作品，不消耗 TMDB 配额。
           </p>
-          <div v-if="activeProgress" class="space-y-1.5 pt-1">
+
+          <div v-if="activeProgress" class="space-y-1.5 pt-0.5">
             <div class="flex items-center justify-between text-[11px] text-sky-300 font-mono tabular-nums">
               <span class="truncate">{{ activeProgress.message }}</span>
               <span>{{ activeProgress.percent }}%</span>
@@ -131,63 +36,169 @@
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2.5 pt-1">
+        <div class="flex flex-wrap items-center gap-2 pt-1">
           <button
             type="button"
             @click="handleTriggerSync"
             :disabled="isSyncActive"
-            class="cursor-pointer shrink-0 whitespace-nowrap bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5"
+            class="cursor-pointer disabled:opacity-50 bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5"
           >
             <Zap class="w-3.5 h-3.5 shrink-0" :class="{ 'animate-pulse': isSyncActive }" aria-hidden="true" />
-            <span>{{ isSyncActive ? `同步中 (${activeProgress?.percent ?? 5}%)…` : '立即同步媒体库' }}</span>
+            <span>{{ isSyncActive ? `同步中 (${activeProgress?.percent ?? 5}%)…` : '立即增量同步' }}</span>
+          </button>
+          <button
+            type="button"
+            @click="handleFullReparse"
+            :disabled="reparsing || isSyncActive"
+            title="按最新识别词与路径排除规则原地重算全库条目，不删除已有作品"
+            class="cursor-pointer disabled:opacity-50 bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-100 px-3.5 py-2 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5"
+          >
+            <ScanSearch class="w-3.5 h-3.5 text-indigo-400 shrink-0" :class="{ 'animate-pulse': reparsing }" aria-hidden="true" />
+            <span>{{ reparsing ? '重解析已提交…' : '全量原地重解析' }}</span>
           </button>
         </div>
       </div>
 
-      <!-- 3. TMDB 扩展信息维护与失败重试 -->
-      <div class="card p-6 rounded-2xl flex flex-col justify-between gap-4">
-        <div class="space-y-2.5">
+      <!-- 2. 元数据刮削调度 -->
+      <div class="card p-5 rounded-2xl flex flex-col justify-between gap-4">
+        <div class="space-y-3">
           <div class="flex items-center justify-between gap-2">
-            <h2 class="text-base font-bold text-white flex items-center gap-2 min-w-0">
-              <Layers class="w-4 h-4 text-cyan-400 shrink-0" aria-hidden="true" />
-              <span class="truncate">TMDB 扩展信息维护</span>
+            <h2 class="text-sm font-bold text-white flex items-center gap-2 min-w-0">
+              <Sparkles class="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+              <span class="truncate">元数据刮削调度</span>
             </h2>
-            <span
-              v-if="metadataStats"
-              class="shrink-0 whitespace-nowrap px-2.5 py-0.5 text-[11px] font-mono rounded-md bg-slate-900 text-cyan-300 border border-slate-700/80 tabular-nums"
-            >
-              覆盖 {{ metadataPercent }}%
-            </span>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span class="px-2 py-0.5 text-[10px] font-mono rounded-full border bg-amber-950/70 text-amber-300 border-amber-500/30">
+                外部 API
+              </span>
+              <span
+                class="px-2.5 py-0.5 text-[11px] font-semibold rounded-full border"
+                :class="scrapeBadgeClass"
+              >
+                {{ scrapeBadgeLabel }}
+              </span>
+            </div>
           </div>
-          <p class="text-xs text-slate-400 leading-relaxed">
-            为已刮削影视补齐语言、投票数、时长与平台等扩展信息，并集中重排全部失败/存疑目录。
-          </p>
-          <p v-if="metadataStats" class="text-[11px] text-slate-500 tabular-nums font-mono">
-            已补齐 {{ (metadataStats.enriched || 0).toLocaleString() }} / {{ (metadataStats.total || 0).toLocaleString() }} · 队列 {{ metadataStats.queued || 0 }} · 失败 {{ metadataStats.failed || 0 }}
-          </p>
+
+          <div class="space-y-1.5 text-xs text-slate-400">
+            <div class="flex items-center justify-between gap-2 tabular-nums">
+              <span class="truncate text-slate-200 font-medium">
+                {{ scrapeStatus.task_name || (scrapeStatus.pending_remaining > 0 ? '待刮削队列等待中' : '当前无活跃刮削批次') }}
+              </span>
+              <span v-if="scrapeStatus.batch_total > 0" class="font-mono text-emerald-300 shrink-0">
+                {{ scrapeStatus.batch_done }} / {{ scrapeStatus.batch_total }} ({{ scrapePercent }}%)
+              </span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+              <div
+                v-if="scrapeStatus.batch_total > 0"
+                class="h-full rounded-full transition-all duration-300"
+                :class="scrapeStatus.status === 'paused' ? 'bg-amber-400' : 'bg-gradient-to-r from-emerald-500 to-cyan-400'"
+                :style="{ width: `${scrapePercent}%` }"
+              ></div>
+              <div
+                v-else-if="scrapeStatus.status === 'running'"
+                class="h-full w-1/3 rounded-full bg-emerald-500/80 animate-pulse"
+              ></div>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
+              <span class="text-slate-400">待处理 {{ scrapeStatus.pending_remaining || 0 }}</span>
+              <span class="text-emerald-400">成功 {{ scrapeStatus.batch_succeeded || 0 }}</span>
+              <span class="text-amber-400">失败/存疑 {{ scrapeStatus.batch_failed || 0 }}</span>
+              <span v-if="scrapeStatus.current_item" class="text-slate-500 truncate max-w-[220px]" :title="scrapeStatus.current_item">
+                · {{ scrapeStatus.current_item }}
+              </span>
+            </div>
+          </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2.5 pt-1">
+        <div class="flex flex-wrap items-center gap-2 pt-1">
           <button
+            v-if="scrapeStatus.status === 'running'"
             type="button"
-            @click="handleBackfill"
-            :disabled="backfilling"
-            class="cursor-pointer shrink-0 whitespace-nowrap bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5"
+            :disabled="busyScrapeAction !== null"
+            @click="handlePauseScrape"
+            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
           >
-            <Sparkles class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>{{ backfilling ? '正在加入队列…' : '补齐 TMDB 扩展信息' }}</span>
+            <Pause class="w-3.5 h-3.5" aria-hidden="true" />
+            <span>暂停</span>
+          </button>
+          <button
+            v-if="scrapeStatus.status === 'paused' || scrapeStatus.can_resume_auto"
+            type="button"
+            :disabled="busyScrapeAction !== null"
+            @click="handleResumeScrape"
+            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+          >
+            <Play class="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{{ scrapeStatus.status === 'paused' ? '继续' : '开始刮削' }}</span>
+          </button>
+          <button
+            v-if="scrapeStatus.status === 'running' || scrapeStatus.status === 'paused'"
+            type="button"
+            :disabled="busyScrapeAction !== null"
+            @click="handleCancelScrape"
+            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+          >
+            <X class="w-3.5 h-3.5" aria-hidden="true" />
+            <span>取消</span>
           </button>
           <button
             type="button"
             @click="handleRetryFailed"
             :disabled="retrying"
-            class="cursor-pointer shrink-0 whitespace-nowrap bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-4 py-2 rounded-xl text-xs font-medium text-slate-200 transition-colors flex items-center gap-1.5"
+            class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
           >
-            <RotateCcw class="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
-            <span>{{ retrying ? '正在重排…' : '重试失败/存疑项' }}</span>
+            <RotateCcw class="w-3.5 h-3.5 text-amber-300" :class="{ 'animate-spin': retrying }" aria-hidden="true" />
+            <span>{{ retrying ? '重排中…' : '重试失败/存疑项' }}</span>
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- 低频维护工具条（收敛原多张运维卡，避免首屏视觉拥挤） -->
+    <div class="card px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="text-slate-400 font-medium flex items-center gap-1.5 mr-1">
+          <Layers class="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+          <span>低频维护</span>
+        </span>
+        <button
+          type="button"
+          @click="handleBackfill"
+          :disabled="backfilling"
+          title="为已刮削作品补齐语言、评分人数、时长与播出平台等扩展信息"
+          class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
+        >
+          <Sparkles class="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+          <span>{{ backfilling ? '加入队列中…' : '补齐 TMDB 扩展信息' }}</span>
+          <span v-if="metadataStats" class="font-mono text-[10px] text-cyan-300/90 tabular-nums">
+            ({{ metadataPercent }}%)
+          </span>
+        </button>
+        <button
+          type="button"
+          @click="handleCleanupOrphan"
+          :disabled="cleaningOrphan"
+          title="删除无目录、无缓存与无播放记录引用的孤立作品缓存（需二次确认）"
+          class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
+        >
+          <Trash2 class="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+          <span>{{ cleaningOrphan ? '清理中…' : '清理孤立缓存' }}</span>
+        </button>
+        <span v-if="orphanResult" class="text-[11px] font-mono text-emerald-300 tabular-nums">
+          已清理 {{ orphanResult }} 条
+        </span>
+      </div>
+
+      <button
+        type="button"
+        @click="loadAll"
+        class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
+      >
+        <RefreshCw class="w-3.5 h-3.5 text-slate-300" aria-hidden="true" />
+        <span>刷新状态</span>
+      </button>
     </div>
 
     <!-- 任务执行记录切换区 -->
@@ -387,7 +398,9 @@ import {
   Pause,
   Play,
   X,
-  Layers
+  Layers,
+  ScanSearch,
+  Trash2
 } from 'lucide-vue-next'
 import { adminApi } from '../api/admin'
 import { useToast, useConfirm } from '../composables/useToast'
@@ -419,6 +432,9 @@ const syncing = ref(false)
 const retrying = ref(false)
 const backfilling = ref(false)
 const busyScrapeAction = ref(null)
+const reparsing = ref(false)
+const cleaningOrphan = ref(false)
+const orphanResult = ref(null)
 let pollTimer = null
 
 const isSyncActive = computed(() => {
@@ -630,6 +646,53 @@ async function handleBackfill() {
     toast.error('补齐失败：' + err.message)
   } finally {
     backfilling.value = false
+  }
+}
+
+async function handleFullReparse() {
+  if (reparsing.value) return
+  const ok = await confirmModal({
+    title: '全量原地重解析',
+    message: '将按当前识别词与路径规则重算全部已入库条目的季集与版本（离线、零 TMDB 调用），处理期间无法并行同步。确认开始？',
+    confirmText: '开始重解析'
+  })
+  if (!ok) return
+  reparsing.value = true
+  try {
+    const res = await adminApi.triggerFullReparse()
+    if (res.status === 'triggered') {
+      toast.success(res.message || '已启动后台全量重解析任务')
+      ensurePolling()
+    } else {
+      toast.info(res.message || '重解析任务已在运行')
+    }
+    await loadAll(true)
+  } catch (err) {
+    toast.error('全量重解析失败：' + err.message)
+  } finally {
+    reparsing.value = false
+  }
+}
+
+async function handleCleanupOrphan() {
+  if (cleaningOrphan.value) return
+  const ok = await confirmModal({
+    title: '清理孤立 TMDB 缓存',
+    message: '将永久删除无任何目录、缓存与播放记录引用的孤立作品（不可撤销）。确认执行？',
+    confirmText: '确认清理',
+    danger: true
+  })
+  if (!ok) return
+  cleaningOrphan.value = true
+  try {
+    const res = await adminApi.cleanupOrphanCache()
+    orphanResult.value = res.deleted_count ?? 0
+    toast.success(`已清理 ${orphanResult.value} 个孤立作品`)
+    await loadAll(true)
+  } catch (err) {
+    toast.error('清理失败：' + err.message)
+  } finally {
+    cleaningOrphan.value = false
   }
 }
 

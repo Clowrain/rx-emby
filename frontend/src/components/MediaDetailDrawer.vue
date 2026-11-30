@@ -379,17 +379,141 @@
                 <HardDrive class="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
                 <span>视频源明细 (共 {{ episodes.length }} 个文件 · 已按画质优先级排序)</span>
               </div>
-              <button
-                v-if="episodes.length > 0"
-                type="button"
-                :disabled="reparseLoading"
-                @click="handlePreviewReparseStrm"
-                class="cursor-pointer disabled:opacity-50 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 text-[11px] flex items-center gap-1.5 transition-colors"
-                title="使用增强规则重新解析当前作品的 STRM 文件，先预览差异再确认实施"
-              >
-                <RefreshCw class="w-3 h-3" :class="reparseLoading ? 'animate-spin' : ''" aria-hidden="true" />
-                <span>{{ reparseLoading ? '解析预览中...' : '重解析 STRM (预览)' }}</span>
-              </button>
+              <div class="flex items-center gap-2 flex-wrap">
+                <button
+                  v-if="episodes.length > 0"
+                  type="button"
+                  @click="toggleBatchAdjust"
+                  class="cursor-pointer px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[11px] flex items-center gap-1.5 transition-colors"
+                  :aria-expanded="batchAdjustVisible"
+                  title="批量统一季号并按偏移量平移集号，可先预览 Diff"
+                >
+                  <SlidersHorizontal class="w-3 h-3" aria-hidden="true" />
+                  <span>批量季号 / 集数偏移</span>
+                </button>
+                <button
+                  v-if="episodes.length > 0"
+                  type="button"
+                  :disabled="reparseLoading"
+                  @click="handlePreviewReparseStrm"
+                  class="cursor-pointer disabled:opacity-50 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 text-[11px] flex items-center gap-1.5 transition-colors"
+                  title="使用增强规则重新解析当前作品的 STRM 文件，先预览差异再确认实施"
+                >
+                  <RefreshCw class="w-3 h-3" :class="reparseLoading ? 'animate-spin' : ''" aria-hidden="true" />
+                  <span>{{ reparseLoading ? '解析预览中...' : '重解析 STRM (预览)' }}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 批量季号 + 集数偏移工具条 -->
+            <div
+              v-if="batchAdjustVisible"
+              class="card rounded-2xl p-4 space-y-3 border border-amber-500/40 bg-amber-950/15"
+            >
+              <div class="flex flex-wrap items-end gap-2.5">
+                <div class="w-24">
+                  <label for="batch-season" class="block text-[11px] text-slate-400 mb-1">统一季号</label>
+                  <input
+                    id="batch-season"
+                    v-model.number="batchAdjust.seasonOverride"
+                    type="number"
+                    min="0"
+                    max="999"
+                    placeholder="不变"
+                    class="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-lg px-2 py-1.5 text-xs font-mono text-slate-100"
+                  />
+                </div>
+                <div class="w-24">
+                  <label for="batch-offset" class="block text-[11px] text-slate-400 mb-1">集数偏移</label>
+                  <input
+                    id="batch-offset"
+                    v-model.number="batchAdjust.episodeOffset"
+                    type="number"
+                    min="-999"
+                    max="999"
+                    class="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-lg px-2 py-1.5 text-xs font-mono text-slate-100"
+                  />
+                </div>
+                <div class="min-w-[12rem] flex-1">
+                  <label for="batch-folder" class="block text-[11px] text-slate-400 mb-1">限定目录（可选）</label>
+                  <select
+                    id="batch-folder"
+                    v-model="batchAdjust.folderId"
+                    class="w-full bg-slate-900 border border-slate-700 focus:border-amber-500 rounded-lg px-2 py-1.5 text-xs cursor-pointer"
+                  >
+                    <option :value="null">全部目录</option>
+                    <option v-for="dir in batchFolderOptions" :key="dir.folder_id" :value="dir.folder_id">
+                      {{ dir.folder_id }} · {{ dir.alist_path }}
+                    </option>
+                  </select>
+                </div>
+                <label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer pb-1.5">
+                  <input
+                    v-model="batchAdjust.rememberRule"
+                    type="checkbox"
+                    class="rounded border-slate-600 bg-slate-900 text-amber-500"
+                  />
+                  <span>记住规则</span>
+                </label>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  :disabled="batchAdjustLoading"
+                  @click="previewBatchAdjust"
+                  class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5"
+                >
+                  <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': batchAdjustLoading }" aria-hidden="true" />
+                  <span>{{ batchAdjustLoading ? '预览中…' : '刷新 Diff 预览' }}</span>
+                </button>
+                <button
+                  type="button"
+                  :disabled="batchAdjustApplying || !batchAdjustPreview || batchAdjustPreview.changed_count === 0"
+                  @click="applyBatchAdjust"
+                  class="cursor-pointer disabled:opacity-50 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Check class="w-3 h-3" aria-hidden="true" />
+                  <span>{{ batchAdjustApplying ? '应用中…' : '确认应用' }}</span>
+                </button>
+                <button
+                  type="button"
+                  @click="batchAdjustVisible = false; batchAdjustPreview = null"
+                  class="cursor-pointer px-3 py-1.5 rounded-lg text-slate-400 hover:text-slate-200 text-xs"
+                >
+                  收起
+                </button>
+                <span v-if="batchAdjustPreview" class="ml-auto text-[11px] font-mono text-amber-200 tabular-nums">
+                  预计变更 {{ batchAdjustPreview.changed_count }} / {{ batchAdjustPreview.items.length }} 个文件
+                </span>
+              </div>
+
+              <div v-if="batchAdjustPreview?.items?.length" class="max-h-64 overflow-y-auto space-y-1 pr-1">
+                <div
+                  v-for="item in batchAdjustPreview.items"
+                  :key="item.file_id"
+                  class="rounded-lg px-2.5 py-1.5 border text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                  :class="
+                    item.changed
+                      ? 'bg-amber-950/25 border-amber-500/35'
+                      : 'bg-slate-950/60 border-slate-800/80'
+                  "
+                >
+                  <span class="font-mono text-slate-300 break-all min-w-0 flex-1">{{ item.file_name }}</span>
+                  <span class="flex items-center gap-1.5 font-mono tabular-nums shrink-0">
+                    <span class="text-slate-400">
+                      S{{ String(item.old_season).padStart(2, '0') }}E{{ String(item.old_episode).padStart(2, '0') }}
+                    </span>
+                    <span class="text-slate-600" aria-hidden="true">→</span>
+                    <span :class="item.changed ? 'text-amber-300' : 'text-slate-500'">
+                      S{{ String(item.new_season).padStart(2, '0') }}E{{ String(item.new_episode).padStart(2, '0') }}
+                    </span>
+                  </span>
+                </div>
+              </div>
+              <p v-else-if="batchAdjustPreview" class="text-[11px] text-slate-400">
+                当前参数不会产生任何变化，请调整季号或偏移量。
+              </p>
             </div>
 
             <!-- STRM 重解析预览与确认面板 -->
@@ -697,7 +821,7 @@
 
 <script setup>
 import { ref, reactive, computed, watch } from 'vue'
-import { Zap, X, Star, FolderGit2, HardDrive, Pencil, Unlink, Scissors, ListOrdered, RefreshCw } from 'lucide-vue-next'
+import { Zap, X, Star, FolderGit2, HardDrive, Pencil, Unlink, Scissors, ListOrdered, RefreshCw, SlidersHorizontal, Check } from 'lucide-vue-next'
 import { adminApi, embyImageUrl } from '../api/admin'
 import { useToast } from '../composables/useToast'
 
@@ -729,6 +853,27 @@ const reparseConvertToTv = ref(false)
 const lastEditedFolderId = ref(null)
 const lastEditedFileId = ref(null)
 const selectedFolderId = ref(null)
+
+const batchAdjustVisible = ref(false)
+const batchAdjustLoading = ref(false)
+const batchAdjustApplying = ref(false)
+const batchAdjustPreview = ref(null)
+const batchAdjust = reactive({
+  seasonOverride: null,
+  episodeOffset: 0,
+  folderId: null,
+  rememberRule: false
+})
+
+const batchFolderOptions = computed(() => {
+  const seen = new Map()
+  for (const ep of episodes.value) {
+    if (ep.folder_id != null && !seen.has(ep.folder_id)) {
+      seen.set(ep.folder_id, { folder_id: ep.folder_id, alist_path: ep.alist_path || ep.file_name })
+    }
+  }
+  return Array.from(seen.values())
+})
 
 const fileEpForm = reactive({
   season_number: 1,
@@ -1041,6 +1186,60 @@ async function handleApplyReparseStrm() {
   }
 }
 
+function toggleBatchAdjust() {
+  batchAdjustVisible.value = !batchAdjustVisible.value
+  if (batchAdjustVisible.value) previewBatchAdjust()
+}
+
+async function previewBatchAdjust() {
+  if (!props.mediaId || batchAdjustLoading.value) return
+  const season = batchAdjust.seasonOverride
+  const offset = Number(batchAdjust.episodeOffset) || 0
+  if ((season === null || season === '' || Number.isNaN(Number(season))) && offset === 0) {
+    toast.warn('请至少填写统一季号或非零集数偏移')
+    return
+  }
+  batchAdjustLoading.value = true
+  try {
+    const payload = {
+      season_override: season === null || season === '' ? null : Number(season),
+      episode_offset: offset,
+      preview: true
+    }
+    if (batchAdjust.folderId != null) payload.folder_id = batchAdjust.folderId
+    const res = await adminApi.batchAdjustEpisodes(props.mediaId, payload)
+    batchAdjustPreview.value = res
+  } catch (err) {
+    toast.error('批量预览失败：' + err.message)
+  } finally {
+    batchAdjustLoading.value = false
+  }
+}
+
+async function applyBatchAdjust() {
+  if (!props.mediaId || batchAdjustApplying.value) return
+  const season = batchAdjust.seasonOverride
+  const offset = Number(batchAdjust.episodeOffset) || 0
+  batchAdjustApplying.value = true
+  try {
+    const payload = {
+      season_override: season === null || season === '' ? null : Number(season),
+      episode_offset: offset,
+      remember_rule: batchAdjust.rememberRule === true,
+      preview: false
+    }
+    if (batchAdjust.folderId != null) payload.folder_id = batchAdjust.folderId
+    const res = await adminApi.batchAdjustEpisodes(props.mediaId, payload)
+    toast.success(res.message || '批量季/集校正已应用')
+    batchAdjustPreview.value = null
+    await fetchDetail(props.mediaId, { silent: true })
+  } catch (err) {
+    toast.error('批量应用失败：' + err.message)
+  } finally {
+    batchAdjustApplying.value = false
+  }
+}
+
 async function handlePrewarmDirs() {
   if (!props.mediaId) return
   prewarming.value = true
@@ -1065,6 +1264,12 @@ watch(
     selectedFolderId.value = null
     reparsePreview.value = null
     editingFileId.value = null
+    batchAdjustVisible.value = false
+    batchAdjustPreview.value = null
+    batchAdjust.seasonOverride = null
+    batchAdjust.episodeOffset = 0
+    batchAdjust.folderId = null
+    batchAdjust.rememberRule = false
     if (newId) {
       fetchDetail(newId)
     } else {

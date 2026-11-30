@@ -1,3 +1,6 @@
+pub mod bangumi;
+pub mod douban;
+pub mod resolver;
 pub mod tmdb;
 
 async fn invalidate_admin_stats(state: &AppState) {
@@ -68,6 +71,8 @@ struct PendingFolderRow {
     inferred_media_type: String,
     category: String,
     parsed_tmdb_id: Option<i32>,
+    parsed_imdb_id: Option<String>,
+    en_title: Option<String>,
     clean_title: String,
     year: Option<i32>,
     retry_count: i16,
@@ -82,10 +87,8 @@ struct WorkSummaryRow {
     media_type: String,
     tmdb_id: Option<i32>,
     title: String,
-    original_title: Option<String>,
     year: Option<i32>,
     is_locked: bool,
-    metadata_version: i16,
     metadata_refresh_requested: bool,
     metadata_retry_count: i16,
 }
@@ -456,11 +459,10 @@ impl ScrapeRuntime {
 
 /// 将缺少 TMDB 扩展元数据的正式作品加入既有持久化刷新队列，并唤醒目录扫描。
 pub async fn request_scheduled_scrape(state: &AppState) -> Result<()> {
-    let cfg = state.config.load();
-    anyhow::ensure!(
-        !cfg.tmdb_api_key.is_empty() && cfg.tmdb_api_key != "your_tmdb_api_key",
-        "尚未配置 TMDB API Key"
-    );
+    if !tmdb_configured(state) {
+        state.scraper.runtime.request_sweep();
+        return Ok(());
+    }
     let res = sqlx::query(
         r#"
         UPDATE media_works
@@ -593,18 +595,16 @@ async fn fetch_next_pending_task_with_mode(
     manual_sweep: bool,
 ) -> Result<Option<ScrapeTask>> {
     let cfg = state.config.load();
-    if cfg.tmdb_api_key.is_empty() || cfg.tmdb_api_key == "your_tmdb_api_key" {
-        return Ok(None);
-    }
     if state.scraper.runtime.is_auto_suppressed() && !manual_sweep {
         return Ok(None);
     }
 
+    let has_tmdb = tmdb_configured(state);
     // 1. 显式触发的正式作品元数据补齐任务
     let explicit_refresh: Option<i64> = sqlx::query_scalar(
         r#"
         SELECT id FROM media_works
-        WHERE NOT is_locked
+        WHERE $1 AND NOT is_locked AND tmdb_id IS NOT NULL
           AND metadata_refresh_requested = TRUE
           AND (metadata_retry_at IS NULL OR metadata_retry_at <= NOW())
           AND metadata_retry_count < 3
@@ -612,6 +612,7 @@ async fn fetch_next_pending_task_with_mode(
         LIMIT 1
         "#,
     )
+    .bind(has_tmdb)
     .fetch_optional(&state.db)
     .await?;
     if let Some(wid) = explicit_refresh {
@@ -656,6 +657,8 @@ async fn fetch_next_pending_task_with_mode(
         return Ok(Some(ScrapeTask::Folder(fid)));
     }
 
+    if !has_tmdb { return Ok(None); }
+
     // 3. 正式剧集作品存在未刮削季 / 增量新集 / 连载残缺集
     let cooldown_cutoff = Utc::now() - ChronoDuration::hours(24);
     let tv_wid: Option<i64> = sqlx::query_scalar(
@@ -675,7 +678,7 @@ async fn fetch_next_pending_task_with_mode(
                   WHERE f.work_id = w.id AND f.is_ignored = FALSE
                     AND NOT EXISTS (
                         SELECT 1 FROM work_seasons ws
-                        WHERE ws.work_id = w.id AND ws.season_number = sf.season_number
+                        WHERE ws.work_id = w.id AND ws.season_number = CASE WHEN sf.is_special AND NOT sf.manual_override THEN 0 ELSE sf.season_number END
                     )
               )
               OR EXISTS (
@@ -702,33 +705,7 @@ async fn fetch_next_pending_task_with_mode(
         return Ok(Some(ScrapeTask::WorkSeasons(wid)));
     }
 
-    // 4. 被动刷新过期作品元数据（仅限仍有有效未忽略物理目录的在库作品）
-    let stale_wid: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT w.id FROM media_works w
-        WHERE NOT w.is_locked
-          AND w.tmdb_id IS NOT NULL
-          AND EXISTS (
-              SELECT 1 FROM sync_folders f
-              WHERE f.work_id = w.id AND f.is_ignored = FALSE
-          )
-          AND (w.metadata_retry_at IS NULL OR w.metadata_retry_at <= NOW())
-          AND w.metadata_retry_count < 3
-          AND (
-              w.metadata_version < 2
-              OR w.metadata_fetched_at < NOW() - CASE
-                  WHEN w.tmdb_metadata->>'status' = 'Returning Series' THEN INTERVAL '1 day'
-                  ELSE INTERVAL '7 days'
-              END
-          )
-        ORDER BY w.id ASC
-        LIMIT 1
-        "#,
-    )
-    .fetch_optional(&state.db)
-    .await?;
-
-    Ok(stale_wid.map(ScrapeTask::WorkSeasons))
+    Ok(None)
 }
 
 fn normalize_for_match(s: &str) -> String {
@@ -912,7 +889,8 @@ async fn upsert_media_work(
 }
 
 pub async fn scrape_single_folder(state: &AppState, folder_id: i64) -> Result<()> {
-    scrape_single_folder_with_mode(state, folder_id, true).await
+    // 管理端显式触发（调用前已把 scrape_state 置回 pending），视为强制重试：跳过 no_match 缓存。
+    scrape_single_folder_inner(state, folder_id, true, false).await
 }
 
 pub async fn scrape_single_folder_with_mode(
@@ -920,9 +898,18 @@ pub async fn scrape_single_folder_with_mode(
     folder_id: i64,
     is_p0: bool,
 ) -> Result<()> {
+    scrape_single_folder_inner(state, folder_id, is_p0, true).await
+}
+
+async fn scrape_single_folder_inner(
+    state: &AppState,
+    folder_id: i64,
+    is_p0: bool,
+    reuse_no_match: bool,
+) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
     let row: Option<PendingFolderRow> = sqlx::query_as(
-        "SELECT id, root_dir, inferred_media_type, category, parsed_tmdb_id, clean_title, year, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
+        "SELECT id, root_dir, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, en_title, clean_title, year, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
     )
     .bind(folder_id)
     .fetch_optional(&state.db)
@@ -935,6 +922,10 @@ pub async fn scrape_single_folder_with_mode(
         .scraper
         .runtime
         .set_current_item(Some(folder.clean_title.clone()));
+
+    if matches!(folder.scrape_state.as_str(), "no_match" | "local_verified") {
+        return Ok(());
+    }
 
     if folder.is_locked {
         if let Some(wid) = folder.work_id {
@@ -997,7 +988,7 @@ pub async fn scrape_single_folder_with_mode(
     // 0. 泛词/结构目录名安全拦截：禁止将 Specials / 国语版 / 第一季 / 剧场版 等非片名目录送往 TMDB 关键词搜索，
     // 防止跨作品“黑洞归并”。若无有效 parsed_tmdb_id 则直接标记 conflict。
     let is_generic_title = crate::sync::parser::is_generic_non_title(&folder.clean_title);
-    if is_generic_title && folder.parsed_tmdb_id.is_none() {
+    if is_generic_title && folder.parsed_tmdb_id.is_none() && folder.parsed_imdb_id.is_none() {
         let conflict_reason = format!(
             "泛词/结构目录名「{}」无法直接刮削，请检查目录归属或重新同步",
             folder.clean_title
@@ -1024,220 +1015,93 @@ pub async fn scrape_single_folder_with_mode(
         return Ok(());
     }
 
-    // 1. 若自带 parsed_tmdb_id 且库中已有新鲜且同类型的正式作品，先本地交叉校验后零开销复用
-    if let Some(tid) = folder.parsed_tmdb_id {
-        let cached_work: Option<WorkSummaryRow> = sqlx::query_as(
-            r#"
-            SELECT id, media_type, tmdb_id, title, original_title, year, is_locked,
-                   metadata_version, metadata_refresh_requested, metadata_retry_count
-            FROM media_works
-            WHERE tmdb_id = $1 AND media_type = $2
-              AND metadata_version >= 2
-              AND metadata_fetched_at > NOW() - INTERVAL '1 day'
-                LIMIT 1
-            "#,
+    let effective_type = if is_tv { "tv" } else { "movie" };
+
+    // 外部请求前置缓存：命中 recognition_cache(cache_kind='no_match') 时不再请求 TMDB / Bangumi / 豆瓣。
+    // 键与写入完全一致（lookup_key + media_type），已包含片名/英文名/年份/已解析 ID/分类，故无新识别证据即复用。
+    // 显式强制重试（reuse_no_match=false）以及自带新 parsed_tmdb_id / parsed_imdb_id 的目录一律跳过缓存。
+    if reuse_no_match && folder.parsed_tmdb_id.is_none() && folder.parsed_imdb_id.is_none() {
+        let cached: Option<(Option<i32>,)> = sqlx::query_as(
+            "SELECT year FROM recognition_cache WHERE cache_kind='no_match' AND lookup_key=$1 AND media_type=$2",
         )
-        .bind(tid)
-        .bind(&folder.inferred_media_type)
+        .bind(no_match_key(&folder))
+        .bind(effective_type)
         .fetch_optional(&state.db)
         .await?;
-
-        if let Some(work) = cached_work {
-            if verify_tmdb_match(TmdbMatch {
-                clean_title: &folder.clean_title,
-                local_year: folder.year,
-                ep_count,
-                max_season,
-                strict_title_check: true,
-                media_type: &work.media_type,
-                title: &work.title,
-                original_title: work.original_title.as_deref(),
-                year: work.year,
-            })
-            .is_ok()
-            {
+        if let Some((cached_year,)) = cached {
+            let cfg = state.config.load();
+            let auto_local = cfg.scraper_no_match_policy == "auto_local"
+                || cfg
+                    .scraper_auto_local_categories
+                    .split(',')
+                    .any(|cat| cat.trim() == folder.category.as_str());
+            if auto_local {
+                resolver::convert_local(state, folder.id, false).await?;
+            } else {
                 sqlx::query(
-                    "UPDATE sync_folders SET work_id = $1, scrape_state = 'verified', conflict_reason = NULL, retry_count = 0, next_retry_at = NULL, updated_at = NOW() WHERE id = $2",
+                    "UPDATE sync_folders SET scrape_state='no_match', conflict_reason=NULL,
+                     retry_count=0, next_retry_at=NULL, updated_at=NOW()
+                     WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
                 )
-                .bind(work.id)
                 .bind(folder.id)
                 .execute(&state.db)
                 .await?;
-                sqlx::query("UPDATE media_works SET updated_at = NOW() WHERE id = $1")
-                    .bind(work.id)
-                    .execute(&state.db)
-                    .await?;
-
                 invalidate_admin_stats(state).await;
-                broadcast_verified_work(state, work.id, &folder.category);
-                if work.media_type == "tv" {
-                    scrape_tv_seasons(state, work.id, tid, work.year.or(folder.year), is_p0)
-                        .await?;
-                }
-                return Ok(());
             }
+            debug!(
+                "命中 no_match 缓存，跳过外部请求 folder_id={} cached_year={cached_year:?}",
+                folder.id
+            );
+            return Ok(());
         }
     }
 
-    // 2. 请求 TMDB 刮削并做多重交叉校验
-    let effective_type = if ep_count > 1 || max_season > 0 {
-        "tv"
-    } else {
-        folder.inferred_media_type.as_str()
-    };
-
-    let fetch_res = if let Some(tid) = folder.parsed_tmdb_id {
-        match state
-            .scrape_tmdb_metadata(Some(tid), effective_type, &folder.clean_title, folder.year)
-            .await
-        {
-            Ok(meta) => {
-                match verify_tmdb_match(TmdbMatch {
-                    clean_title: &folder.clean_title,
-                    local_year: folder.year,
-                    ep_count,
-                    max_season,
-                    strict_title_check: true,
-                    media_type: &meta.media_type,
-                    title: &meta.title,
-                    original_title: meta.original_title.as_deref(),
-                    year: meta.year,
-                }) {
-                    Ok(()) => Ok(Ok(meta)),
-                    Err(reason) => {
-                        if is_generic_title {
-                            debug!(
-                                "⚠️ [Scraper] folder_id={} parsed_tmdb_id={} 校验未通过({}) 且目录名为泛词「{}」，禁止降级搜索",
-                                folder.id, tid, reason, folder.clean_title
-                            );
-                            Ok(Err(format!(
-                                "泛词/结构目录名「{}」与 TMDB({}) 校验冲突，禁止降级搜索：{}",
-                                folder.clean_title, tid, reason
-                            )))
-                        } else {
-                            debug!(
-                                "⚠️ [Scraper] folder_id={} parsed_tmdb_id={} 校验未通过({}), 降级用片名搜索兜底",
-                                folder.id, tid, reason
-                            );
-                            match state
-                                .scrape_tmdb_metadata(
-                                    None,
-                                    effective_type,
-                                    &folder.clean_title,
-                                    folder.year,
-                                )
-                                .await
-                            {
-                                Ok(fb) => {
-                                    match verify_tmdb_match(TmdbMatch {
-                                        clean_title: &folder.clean_title,
-                                        local_year: folder.year,
-                                        ep_count,
-                                        max_season,
-                                        strict_title_check: false,
-                                        media_type: &fb.media_type,
-                                        title: &fb.title,
-                                        original_title: fb.original_title.as_deref(),
-                                        year: fb.year,
-                                    }) {
-                                        Ok(()) => Ok(Ok(fb)),
-                                        Err(fb_reason) => Ok(Err(fb_reason)),
-                                    }
-                                }
-                                Err(_) => Ok(Err(reason)),
-                            }
-                        }
-                    }
-                }
+    match resolve_folder(state, &folder, effective_type, is_generic_title, ep_count, max_season).await {
+        Ok(ResolvedFolder::Work(work_id, source, category)) => {
+            let mut tx = state.db.begin().await?;
+            resolver::attach(&mut tx, folder.id, work_id,
+                if source == "local" { "local_verified" } else { "verified" }, false, None).await?;
+            if source != "tmdb" && effective_type == "tv" {
+                resolver::seed_local_episodes(&mut tx, work_id, folder.id).await?;
             }
-            Err(e) => Err(e),
-        }
-    } else {
-        match state
-            .scrape_tmdb_metadata(None, effective_type, &folder.clean_title, folder.year)
-            .await
-        {
-            Ok(meta) => {
-                match verify_tmdb_match(TmdbMatch {
-                    clean_title: &folder.clean_title,
-                    local_year: folder.year,
-                    ep_count,
-                    max_season,
-                    strict_title_check: false,
-                    media_type: &meta.media_type,
-                    title: &meta.title,
-                    original_title: meta.original_title.as_deref(),
-                    year: meta.year,
-                }) {
-                    Ok(()) => Ok(Ok(meta)),
-                    Err(reason) => Ok(Err(reason)),
-                }
-            }
-            Err(e) => Err(e),
-        }
-    };
-
-    match fetch_res {
-        Ok(Ok(meta)) => {
-            let work_id = upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?;
-            sqlx::query(
-                r#"
-                UPDATE sync_folders SET
-                    work_id = $1,
-                    scrape_state = 'verified',
-                    conflict_reason = NULL,
-                    retry_count = 0,
-                    next_retry_at = NULL,
-                    updated_at = NOW()
-                WHERE id = $2
-                "#,
-            )
-            .bind(work_id)
-            .bind(folder.id)
-            .execute(&state.db)
-            .await?;
-
+            sqlx::query("UPDATE media_works SET updated_at=NOW() WHERE id=$1")
+                .bind(work_id).execute(&mut *tx).await?;
+            tx.commit().await?;
             invalidate_admin_stats(state).await;
-            broadcast_verified_work(state, work_id, &meta.category);
-            info!(
-                "✅ [Scraper] 目录刮削并校验通过 folder_id={} -> work_id={} tmdb_id={} type={} title={:?}",
-                folder.id, work_id, meta.tmdb_id, meta.media_type, meta.title
-            );
-
-            if meta.media_type == "tv" {
-                if let Err(e) = scrape_tv_seasons(
-                    state,
-                    work_id,
-                    meta.tmdb_id,
-                    meta.year.or(folder.year),
-                    is_p0,
-                )
-                .await
-                {
-                    debug!("作品 work_id={} 分集刮削部分异常: {:#}", work_id, e);
+            broadcast_verified_work(state, work_id, &category);
+            if source == "tmdb" {
+                if let Err(e) = scrape_work_seasons_by_id(state, work_id, is_p0).await {
+                    debug!("作品 work_id={work_id} 分集或刷新异常: {e:#}");
                 }
             }
         }
-        Ok(Err(conflict_reason)) => {
-            sqlx::query(
-                r#"
-                UPDATE sync_folders SET
-                    scrape_state = 'conflict',
-                    conflict_reason = $1,
-                    work_id = NULL,
-                    updated_at = NOW()
-                WHERE id = $2
-                "#,
-            )
-            .bind(&conflict_reason)
-            .bind(folder.id)
-            .execute(&state.db)
-            .await?;
+        Ok(ResolvedFolder::External(detail)) => {
+            let id = resolver::store_detail(state, folder.id, &folder.category, detail, false, false).await?;
             invalidate_admin_stats(state).await;
-            info!(
-                "⚠️ [Scraper] 目录校验存疑 folder_id={}: {}",
-                folder.id, conflict_reason
-            );
+            broadcast_verified_work(state, id, &folder.category);
+        }
+        Ok(ResolvedFolder::NoMatch) => {
+            let mut tx = state.db.begin().await?;
+            sqlx::query(
+                "INSERT INTO recognition_cache (cache_kind,lookup_key,media_type,year)
+                 VALUES ('no_match',$1,$2,$3)
+                 ON CONFLICT (cache_kind,lookup_key,media_type) DO UPDATE SET updated_at=NOW()",
+            ).bind(no_match_key(&folder)).bind(effective_type).bind(folder.year).execute(&mut *tx).await?;
+            let cfg = state.config.load();
+            let auto_local = cfg.scraper_no_match_policy == "auto_local"
+                || cfg.scraper_auto_local_categories.split(',').any(|cat| cat.trim() == folder.category.as_str());
+            if auto_local {
+                tx.commit().await?;
+                resolver::convert_local(state, folder.id, false).await?;
+            } else {
+                sqlx::query(
+                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',conflict_reason=NULL,
+                     retry_count=0,next_retry_at=NULL,updated_at=NOW()
+                     WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
+                ).bind(folder.id).execute(&mut *tx).await?;
+                tx.commit().await?;
+                invalidate_admin_stats(state).await;
+            }
         }
         Err(e) => {
             let next_retry = folder.retry_count + 1;
@@ -1250,7 +1114,7 @@ pub async fn scrape_single_folder_with_mode(
             let fail_reason: String = format!("{:#}", e).chars().take(500).collect();
 
             sqlx::query(
-                "UPDATE sync_folders SET scrape_state = 'failed', conflict_reason = $1, retry_count = $2, next_retry_at = $3, updated_at = NOW() WHERE id = $4",
+                "UPDATE sync_folders SET scrape_state = 'failed', conflict_reason = $1, retry_count = $2, next_retry_at = $3, updated_at = NOW() WHERE id = $4 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
             )
             .bind(&fail_reason)
             .bind(next_retry)
@@ -1266,11 +1130,157 @@ pub async fn scrape_single_folder_with_mode(
     Ok(())
 }
 
+fn tmdb_configured(state: &AppState) -> bool {
+    let cfg = state.config.load();
+    !cfg.tmdb_api_key.is_empty() && cfg.tmdb_api_key != "your_tmdb_api_key"
+}
+
+fn no_match_key(folder: &PendingFolderRow) -> String {
+    serde_json::json!([normalize_for_match(&folder.clean_title),
+        folder.en_title.as_deref().map(normalize_for_match), folder.year,
+        folder.parsed_tmdb_id, folder.parsed_imdb_id, folder.category]).to_string()
+}
+
+enum ResolvedFolder {
+    Work(i64, String, String),
+    External(resolver::ExternalDetail),
+    NoMatch,
+}
+
+type ReusableWork = (i64, String, String);
+
+async fn resolve_folder(
+    state: &AppState, folder: &PendingFolderRow, kind: &str, generic: bool,
+    ep_count: i64, max_season: i32,
+) -> Result<ResolvedFolder> {
+    let local: Vec<ReusableWork> = sqlx::query_as(
+        "SELECT id,metadata_source,category FROM media_works
+         WHERE media_type=$1
+         AND (id=$2 OR ($3::int IS NOT NULL AND tmdb_id=$3
+                 AND ($4::int IS NULL OR year IS NULL OR abs(year::bigint-$4) <= 2))
+              OR ($3::int IS NULL AND NOT $7 AND year IS NOT DISTINCT FROM $4
+                 AND metadata_source <> 'local'
+                 AND (lower(title) IN (lower($5),lower($6)) OR lower(original_title) IN (lower($5),lower($6)))))
+         ORDER BY CASE WHEN id=$2 THEN 0 WHEN tmdb_id=$3 THEN 1 ELSE 2 END, id LIMIT 2",
+    ).bind(kind).bind(folder.work_id).bind(folder.parsed_tmdb_id).bind(folder.year)
+        .bind(&folder.clean_title).bind(folder.en_title.as_deref().filter(|s| !s.is_empty())).bind(generic)
+        .fetch_all(&state.db).await?;
+    let unambiguous = local.len() == 1 || local.first().is_some_and(|work| {
+        folder.work_id == Some(work.0) || folder.parsed_tmdb_id.is_some()
+    });
+    if unambiguous {
+        if let Some((id, source, category)) = local.into_iter().next() {
+            return Ok(ResolvedFolder::Work(id, source, category));
+        }
+    }
+
+    let mut titles = vec![folder.clean_title.as_str()];
+    if let Some(en) = folder.en_title.as_deref().filter(|t| !t.is_empty() && *t != folder.clean_title.as_str()) {
+        titles.push(en);
+    }
+    let has_tmdb = tmdb_configured(state);
+    if has_tmdb {
+        if let Some(id) = folder.parsed_tmdb_id {
+            for try_kind in [kind, if kind == "tv" { "movie" } else { "tv" }] {
+                if try_kind == "movie" && (ep_count > 1 || max_season > 0) { continue; }
+                match state.fetch_tmdb_by_id(id, try_kind).await {
+                    Ok(meta) => {
+                        let matched = generic || titles.iter().any(|title| verify_tmdb_match(TmdbMatch {
+                            clean_title: title, local_year: folder.year, ep_count, max_season,
+                            strict_title_check: true, media_type: &meta.media_type, title: &meta.title,
+                            original_title: meta.original_title.as_deref(), year: meta.year,
+                        }).is_ok());
+                        if matched && !folder.year.zip(meta.year).is_some_and(|(a,b)| a.abs_diff(b) > 2) {
+                            return persist_tmdb(state, meta).await;
+                        }
+                    }
+                    Err(e) if tmdb_not_found(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if let Some(candidate) = find_imdb(state, folder.parsed_imdb_id.as_deref(), kind).await? {
+            if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? { return Ok(work); }
+        }
+        if !generic {
+            if let Some(work) = search_tmdb_titles(state, &titles, folder.year, kind).await? { return Ok(work); }
+        }
+    }
+    if generic { return Ok(ResolvedFolder::NoMatch); }
+
+    let source = if folder.category == "动漫" { Some("bangumi") }
+        else if state.config.load().scraper_enable_douban_fallback
+            && matches!(folder.category.as_str(), "电影" | "电视剧" | "纪录片" | "综艺") { Some("douban") }
+        else { None };
+    if let Some(source) = source {
+        for title in titles {
+            let candidates = resolver::search_external_candidates(state, source, title, folder.year, Some(kind)).await?;
+            if let Some(best) = candidates.into_iter().next().filter(|c| resolver::score(c, title, folder.year, Some(kind)) > 0) {
+                let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
+                if has_tmdb {
+                    if let Some(hit) = find_imdb(state, detail.imdb_id.as_deref(), kind).await? {
+                        if let Some(work) = resolve_tmdb_candidate(state, &hit).await? { return Ok(work); }
+                    }
+                    let aliases: Vec<&str> = detail.candidate.original_title.as_deref().into_iter()
+                        .chain(detail.aliases.iter().map(String::as_str)).filter(|s| !s.is_empty() && *s != title).collect();
+                    if let Some(work) = search_tmdb_titles(state, &aliases, detail.candidate.year.or(folder.year), kind).await? {
+                        return Ok(work);
+                    }
+                }
+                return Ok(ResolvedFolder::External(detail));
+            }
+        }
+    }
+    Ok(ResolvedFolder::NoMatch)
+}
+
+fn tmdb_not_found(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND)
+}
+
+async fn find_imdb(state: &AppState, id: Option<&str>, kind: &str) -> Result<Option<resolver::ExternalSearchCandidate>> {
+    let Some(id) = id else { return Ok(None); };
+    Ok(state.find_tmdb_by_imdb_id(id).await?.into_iter().find(|hit| hit.media_type == kind))
+}
+
+async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>, kind: &str) -> Result<Option<ResolvedFolder>> {
+    for search_year in std::iter::once(None).chain(year.into_iter().flat_map(|y| [Some(y), y.checked_sub(1), y.checked_add(1)]).flatten().map(Some)) {
+        for title in titles {
+            let mut hits = state.search_tmdb_candidates(title, search_year, Some(kind)).await?;
+            hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, title, year, Some(kind))));
+            for hit in hits.iter().take_while(|hit| resolver::score(hit, title, year, Some(kind)) > 0) {
+                if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(Some(work)); }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::ExternalSearchCandidate) -> Result<Option<ResolvedFolder>> {
+    let Some(id) = candidate.tmdb_id else { return Ok(None); };
+    if let Some((id, source, category)) = sqlx::query_as::<_, ReusableWork>(
+        "SELECT id,metadata_source,category FROM media_works WHERE tmdb_id=$1 AND media_type=$2",
+    ).bind(id).bind(&candidate.media_type).fetch_optional(&state.db).await? {
+        return Ok(Some(ResolvedFolder::Work(id, source, category)));
+    }
+    match state.fetch_tmdb_by_id(id, &candidate.media_type).await {
+        Ok(meta) => Ok(Some(persist_tmdb(state, meta).await?)),
+        Err(e) if tmdb_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn persist_tmdb(state: &AppState, meta: ScrapedMetadata) -> Result<ResolvedFolder> {
+    let id = upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?;
+    Ok(ResolvedFolder::Work(id, "tmdb".into(), meta.category))
+}
+
 /// 刷新正式作品（扩展元数据 + 剧集季/分集）
 pub async fn scrape_work_seasons_by_id(state: &AppState, work_id: i64, is_p0: bool) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
     let row: Option<WorkSummaryRow> = sqlx::query_as(
-        "SELECT id, media_type, tmdb_id, title, original_title, year, is_locked, metadata_version, metadata_refresh_requested, metadata_retry_count FROM media_works WHERE id = $1",
+        "SELECT id, media_type, tmdb_id, title, year, is_locked, metadata_refresh_requested, metadata_retry_count FROM media_works WHERE id = $1",
     )
     .bind(work_id)
     .fetch_optional(&state.db)
@@ -1288,16 +1298,11 @@ pub async fn scrape_work_seasons_by_id(state: &AppState, work_id: i64, is_p0: bo
         return Ok(());
     };
 
-    let stale: bool = sqlx::query_scalar(
-        "SELECT metadata_fetched_at IS NULL OR metadata_fetched_at < NOW() - CASE WHEN tmdb_metadata->>'status'='Returning Series' THEN INTERVAL '1 day' ELSE INTERVAL '7 days' END FROM media_works WHERE id = $1",
-    )
-    .bind(work.id)
-    .fetch_one(&state.db)
-    .await?;
+    if !tmdb_configured(state) { return Ok(()); }
 
-    if !work.is_locked && (work.metadata_version < 2 || work.metadata_refresh_requested || stale) {
+    if !work.is_locked && work.metadata_refresh_requested {
         match state
-            .scrape_tmdb_metadata(Some(tid), &work.media_type, &work.title, work.year)
+            .fetch_tmdb_by_id(tid, &work.media_type)
             .await
         {
             Ok(meta) if meta.media_type == work.media_type => {
@@ -1364,8 +1369,8 @@ pub async fn scrape_tv_seasons(
         INSERT INTO work_seasons (work_id, season_number, name, scrape_attempts)
         SELECT DISTINCT
             $1,
-            sf.season_number,
-            CASE WHEN sf.season_number = 0 THEN '特别篇' ELSE '第 ' || sf.season_number || ' 季' END,
+            CASE WHEN sf.is_special AND NOT sf.manual_override THEN 0 ELSE sf.season_number END,
+            CASE WHEN sf.season_number = 0 OR (sf.is_special AND NOT sf.manual_override) THEN '特别篇' ELSE '第 ' || sf.season_number || ' 季' END,
             0
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
@@ -1385,6 +1390,8 @@ pub async fn scrape_tv_seasons(
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         WHERE f.work_id = $1 AND f.is_ignored = FALSE
+          AND (sf.air_date IS NULL OR sf.manual_override)
+          AND (NOT sf.is_special OR sf.manual_override OR sf.season_number=0)
         ON CONFLICT (work_id, season_number, episode_number) DO NOTHING
         "#,
     )
@@ -1430,14 +1437,11 @@ pub async fn scrape_tv_seasons(
     .fetch_all(&state.db)
     .await?;
 
-    if pending_seasons.is_empty() {
-        return Ok(());
-    }
-
     let current_year = Utc::now().year();
     let mut season_image_changed = false;
     let mut updated_season_posters = HashSet::new();
     let mut updated_still_episodes = HashSet::new();
+    let mut specials_available = true;
 
     for (season_num, attempts) in pending_seasons {
         let next_attempt = (attempts.max(0) + 1).min(5);
@@ -1577,6 +1581,7 @@ pub async fn scrape_tv_seasons(
                     WHERE work_id = $2
                       AND season_number = $3
                       AND NOT (episode_number = ANY($4))
+                      AND (season_number <> 0 OR air_date IS NULL OR title IS NULL OR title NOT LIKE air_date || ' · %')
                     "#,
                 )
                 .bind(unindexed_incomplete)
@@ -1613,6 +1618,7 @@ pub async fn scrape_tv_seasons(
                 .await?;
             }
             Err(e) => {
+                if season_num == 0 { specials_available = false; }
                 debug!(
                     "拉取 TMDB 剧集季失败 (tmdb_id={}, S{:02}): {:#}",
                     tmdb_id, season_num, e
@@ -1636,6 +1642,8 @@ pub async fn scrape_tv_seasons(
         }
     }
 
+    align_dated_episodes(state, work_id, specials_available).await?;
+
     for season_num in updated_season_posters {
         state
             .caches
@@ -1654,6 +1662,89 @@ pub async fn scrape_tv_seasons(
     if season_image_changed || !updated_still_episodes.is_empty() {
         invalidate_work_image_meta(&state.caches.image_meta_cache, work_id).await;
     }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct DatedFile {
+    id: i64,
+    season_number: i32,
+    episode_number: i32,
+    air_date: String,
+    sub_title: Option<String>,
+    is_special: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct DatedEpisode {
+    season_number: i32,
+    episode_number: i32,
+    title: Option<String>,
+    air_date: Option<String>,
+}
+
+async fn align_dated_episodes(state: &AppState, work_id: i64, specials_available: bool) -> Result<()> {
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT id FROM media_works WHERE id=$1 FOR UPDATE")
+        .bind(work_id).execute(&mut *tx).await?;
+    let files: Vec<DatedFile> = sqlx::query_as(
+        "SELECT sf.id,sf.season_number,sf.episode_number,sf.air_date,sf.sub_title,sf.is_special
+         FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
+         WHERE f.work_id=$1 AND NOT f.is_ignored AND NOT sf.manual_override AND sf.air_date IS NOT NULL
+         ORDER BY sf.air_date,sf.id FOR UPDATE OF sf",
+    ).bind(work_id).fetch_all(&mut *tx).await?;
+    if files.is_empty() { return Ok(()); }
+    let mut episodes: Vec<DatedEpisode> = sqlx::query_as(
+        "SELECT season_number,episode_number,title,air_date FROM work_episodes
+         WHERE work_id=$1 AND (season_number=0 OR air_date IS NOT NULL)",
+    ).bind(work_id).fetch_all(&mut *tx).await?;
+    let mut last_special = episodes.iter().filter(|e| e.season_number == 0)
+        .map(|e| e.episode_number).max().unwrap_or(0);
+    for file in files {
+        if file.is_special && !specials_available { continue; }
+        let Ok(date) = NaiveDate::parse_from_str(&file.air_date, "%Y-%m-%d") else { continue; };
+        let season = if file.is_special { 0 } else { file.season_number };
+        if !file.is_special && season == 0 { continue; }
+        let official = episodes.iter().filter(|e| e.season_number == season).filter_map(|episode| {
+            let air_date = episode.air_date.as_deref()?;
+            let episode_date = NaiveDate::parse_from_str(air_date, "%Y-%m-%d").ok()?;
+            let days = (episode_date - date).num_days().abs();
+            if days > 1 { return None; }
+            let title = episode.title.as_deref().unwrap_or("");
+            if file.is_special && title.strip_prefix(air_date).is_some_and(|suffix| suffix.starts_with(" · ")) {
+                return None;
+            }
+            let similarity = file.sub_title.as_deref().map_or(0, |sub| resolver::similarity(sub,title));
+            if file.is_special && similarity < 70 { return None; }
+            let rank = if file.is_special { (similarity, -days) } else { (0, -days) };
+            Some((rank, episode.episode_number))
+        }).collect::<Vec<_>>();
+        let best = official.iter().max_by_key(|(rank,_)| rank);
+        let target = if let Some((_, episode)) = best.filter(|(rank,_)| official.iter().filter(|(r,_)| r == rank).count() == 1) {
+            *episode
+        } else if file.is_special {
+            let local_title: String = format!("{} · {}", file.air_date, file.sub_title.as_deref()
+                .filter(|s| !s.trim().is_empty()).unwrap_or("特别篇")).chars().take(255).collect();
+            if let Some(existing) = episodes.iter().find(|e| e.season_number == 0
+                && e.air_date.as_deref() == Some(file.air_date.as_str()) && e.title.as_deref() == Some(local_title.as_str())) {
+                existing.episode_number
+            } else {
+                last_special = last_special.checked_add(1).ok_or_else(|| anyhow::anyhow!("特别篇集号超出范围"))?;
+                sqlx::query(
+                    "INSERT INTO work_episodes (work_id,season_number,episode_number,title,air_date)
+                     VALUES ($1,0,$2,$3,$4)",
+                ).bind(work_id).bind(last_special).bind(&local_title).bind(&file.air_date).execute(&mut *tx).await?;
+                episodes.push(DatedEpisode { season_number: 0, episode_number: last_special,
+                    title: Some(local_title), air_date: Some(file.air_date.clone()) });
+                last_special
+            }
+        } else { continue; };
+        if (file.season_number, file.episode_number) != (season, target) {
+            sqlx::query("UPDATE sync_files SET season_number=$1,episode_number=$2,updated_at=NOW() WHERE id=$3 AND NOT manual_override")
+                .bind(season).bind(target).bind(file.id).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1704,38 +1795,7 @@ pub async fn promote_folder_manually(
         }
         Ok(work_id)
     } else {
-        // 无 TMDB 强行发布：创建自定义 media_works 记录
-        let folder_row: (String, String, Option<i32>, String) = sqlx::query_as(
-            "SELECT inferred_media_type, clean_title, year, category FROM sync_folders WHERE id = $1",
-        )
-        .bind(folder_id)
-        .fetch_one(&state.db)
-        .await?;
-
-        let work_id: i64 = sqlx::query_scalar(
-            r#"
-            INSERT INTO media_works (media_type, tmdb_id, title, year, category, is_locked, metadata_version)
-            VALUES ($1, NULL, $2, $3, $4, TRUE, 2)
-            RETURNING id
-            "#,
-        )
-        .bind(&folder_row.0)
-        .bind(&folder_row.1)
-        .bind(folder_row.2)
-        .bind(&folder_row.3)
-        .fetch_one(&state.db)
-        .await?;
-
-        sqlx::query(
-            "UPDATE sync_folders SET work_id = $1, scrape_state = 'verified', conflict_reason = NULL, is_locked = TRUE, updated_at = NOW() WHERE id = $2",
-        )
-        .bind(work_id)
-        .bind(folder_id)
-        .execute(&state.db)
-        .await?;
-
-        invalidate_admin_stats(state).await;
-        Ok(work_id)
+        resolver::convert_folder_to_local_work(state, folder_id).await
     }
 }
 

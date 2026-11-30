@@ -40,6 +40,7 @@ import BaseCoversTab from './components/BaseCoversTab.vue'
 import ActiveSessionsTab from './components/ActiveSessionsTab.vue'
 import UsersAndSessionsTab from './components/UsersAndSessionsTab.vue'
 import TaskCenterTab from './components/TaskCenterTab.vue'
+import SyncAndScrapeTab from './components/SyncAndScrapeTab.vue'
 import ImageCacheTab from './components/ImageCacheTab.vue'
 import HotConfigTab from './components/HotConfigTab.vue'
 import ResourceMonitorTab from './components/ResourceMonitorTab.vue'
@@ -82,7 +83,11 @@ const tabMetas = {
   },
   tasks: {
     title: '任务中心',
-    subtitle: '统一管理 TMDB 刮削调度、扩展元数据补齐、媒体库同步进度及历史执行记录'
+    subtitle: '执行增量同步、全量原地重解析与增量刮削，实时跟踪后台任务进度与日志'
+  },
+  sync: {
+    title: '识别与过滤',
+    subtitle: '逐级浏览网盘目录并一键排除、维护 MoviePilot 识别词，支持实时沙盒与变更预演'
   },
   cache: {
     title: '图片缓存',
@@ -94,7 +99,7 @@ const tabMetas = {
   },
   config: {
     title: '系统设置',
-    subtitle: '配置同步策略与过滤、小雅 / AList 网关连接与 TMDB 刮削代理等全局核心服务，保存后立即生效'
+    subtitle: '配置小雅 / AList 网关、TMDB 密钥与网络代理，以及全库资产数据备份与迁移'
   }
 }
 
@@ -112,12 +117,12 @@ watch(
 
 const navGroups = computed(() => [
   {
-    title: '媒体内容',
+    title: '媒体库',
     items: [
       { key: 'overview', label: '数据总览', icon: LayoutDashboard },
       {
         key: 'poster',
-        label: '媒体库海报墙',
+        label: '海报墙',
         icon: Film,
         badge: overview.value?.media?.total_media ?? null
       },
@@ -127,11 +132,18 @@ const navGroups = computed(() => [
         icon: Sparkles,
         badge: overview.value?.system?.vlib_count ?? null
       },
-      { key: 'covers', label: '基础库封面', icon: ImageIcon }
+      { key: 'covers', label: '库封面', icon: ImageIcon }
     ]
   },
   {
-    title: '用户与会话',
+    title: '入库与识别',
+    items: [
+      { key: 'tasks', label: '任务中心', icon: ListTodo },
+      { key: 'sync', label: '识别与过滤', icon: SlidersHorizontal }
+    ]
+  },
+  {
+    title: '用户与播放',
     items: [
       {
         key: 'sessions',
@@ -144,12 +156,11 @@ const navGroups = computed(() => [
     ]
   },
   {
-    title: '运维与设置',
+    title: '系统运维',
     items: [
-      { key: 'tasks', label: '任务中心', icon: ListTodo },
       { key: 'cache', label: '图片缓存', icon: HardDrive },
       { key: 'resources', label: '资源监控', icon: Cpu },
-      { key: 'config', label: '系统设置', icon: SlidersHorizontal }
+      { key: 'config', label: '系统设置', icon: Server }
     ]
   }
 ])
@@ -394,6 +405,7 @@ onUnmounted(() => {
         <ActiveSessionsTab v-else-if="activeTab === 'sessions'" />
         <UsersAndSessionsTab v-else-if="activeTab === 'users'" />
         <TaskCenterTab v-else-if="activeTab === 'tasks'" />
+        <SyncAndScrapeTab v-else-if="activeTab === 'sync'" @saved="fetchOverview" />
         <ImageCacheTab v-else-if="activeTab === 'cache'" @saved="fetchOverview" />
         <ResourceMonitorTab v-else-if="activeTab === 'resources'" />
         <HotConfigTab v-else-if="activeTab === 'config'" @saved="fetchOverview" />
