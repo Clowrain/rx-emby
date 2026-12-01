@@ -22,9 +22,28 @@
             </span>
             <span
               v-if="media && (media.is_locked || !media.tmdb_id)"
-              class="shrink-0 text-[11px] sm:text-xs px-2 py-0.5 rounded-md bg-amber-950/80 text-amber-300 border border-amber-500/35"
+              class="shrink-0 text-[11px] sm:text-xs px-2 py-0.5 rounded-md border"
+              :class="
+                media.metadata_source === 'douban'
+                  ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/35'
+                  : media.metadata_source === 'bangumi'
+                    ? 'bg-sky-950/80 text-sky-300 border-sky-500/35'
+                    : media.metadata_source === 'local'
+                      ? 'bg-indigo-950/80 text-indigo-300 border-indigo-500/35'
+                      : 'bg-amber-950/80 text-amber-300 border-amber-500/35'
+              "
             >
-              {{ media.tmdb_id ? '已锁定' : '手动维护' }}
+              {{
+                media.tmdb_id
+                  ? '已锁定'
+                  : media.metadata_source === 'douban'
+                    ? '豆瓣源'
+                    : media.metadata_source === 'bangumi'
+                      ? 'Bangumi 源'
+                      : media.metadata_source === 'local'
+                        ? '本地作品'
+                        : '手动维护'
+              }}
             </span>
           </div>
           <button
@@ -104,6 +123,12 @@
                   class="px-2 py-0.5 rounded-md bg-slate-800 text-xs font-mono text-emerald-400"
                 >
                   TMDB #{{ media.tmdb_id }}
+                </span>
+                <span
+                  v-else-if="media.external_id"
+                  class="px-2 py-0.5 rounded-md bg-slate-800 text-xs font-mono text-sky-300"
+                >
+                  {{ media.external_id }}
                 </span>
                 <span v-if="media.original_title" class="text-xs text-slate-400">
                   {{ media.original_title }}

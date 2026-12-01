@@ -168,7 +168,9 @@ impl Recognizer {
             || file.episode.is_some()
             || file.season.is_some()
             || parent_season.is_some()
-            || file.date.is_some();
+            || file.date.is_some()
+            || folder.series_hint
+            || file.series_hint;
         let names_match = [
             &folder.title,
             folder.english.as_ref().unwrap_or(&folder.title),

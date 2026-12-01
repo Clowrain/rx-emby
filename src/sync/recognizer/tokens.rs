@@ -13,7 +13,15 @@ pattern!(
 );
 pattern!(
     DATE,
-    r"(?-u:\b)((?:19|20)\d{2})-?(0[1-9]|1[0-2])-?(0[1-9]|[12]\d|3[01])(?-u:\b)"
+    r"(?-u:\b)((?:19|20)\d{2})[-./]?(0[1-9]|1[0-2])[-./]?(0[1-9]|[12]\d|3[01])(?-u:\b)"
+);
+pattern!(
+    SERIES_HINT,
+    r"(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*[集话期]全"
+);
+pattern!(
+    HAN_TRAILING_EP,
+    r"\p{Han}(\d{1,3})(?:$|[\s._\-－—《【（(])"
 );
 pattern!(
     PAIR,
@@ -84,7 +92,17 @@ pub(super) fn bare(s: &str) -> Option<i32> {
 }
 
 pub(super) fn loose(s: &str) -> Option<i32> {
-    bare(s).or_else(|| LEADING_NUMBER.captures(trim(s)).and_then(|c| number(&c[1])))
+    let cleaned = DATE.replace_all(s, " ");
+    let cleaned = SERIES_HINT.replace_all(&cleaned, " ");
+    let trimmed = trim(&cleaned);
+    bare(trimmed)
+        .or_else(|| LEADING_NUMBER.captures(trimmed).and_then(|c| number(&c[1])))
+        .or_else(|| {
+            HAN_TRAILING_EP
+                .captures(trimmed)
+                .and_then(|c| number(&c[1]))
+                .filter(|&n| (1..=999).contains(&n))
+        })
 }
 
 pub(super) fn range(s: &str) -> bool {
@@ -101,6 +119,7 @@ pub(super) struct Tokens {
     pub special: Option<String>,
     pub tmdb: Option<i32>,
     pub imdb: Option<String>,
+    pub series_hint: bool,
 }
 
 pub(super) fn scan(s: &str) -> Tokens {
@@ -115,6 +134,8 @@ pub(super) fn scan(s: &str) -> Tokens {
             .map(|date| date.to_string())
     });
     let s = DATE.replace_all(&s, " ");
+    let series_hint = SERIES_HINT.is_match(&s);
+    let s = SERIES_HINT.replace_all(&s, " ");
     let s = TECH.replace_all(&s, " ");
     let mut season = PAIR.captures(&s).and_then(|c| {
         c.get(1)
@@ -186,6 +207,7 @@ pub(super) fn scan(s: &str) -> Tokens {
         special,
         tmdb,
         imdb,
+        series_hint,
     }
 }
 

@@ -116,7 +116,21 @@ function statusBadgeClass(item) {
         class="cursor-pointer min-w-0 flex-1 min-h-[38px] lg:min-h-0 lg:h-7 px-2 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-slate-800/90 hover:border-slate-700 text-[11px] text-slate-300 hover:text-white font-mono transition-colors flex items-center gap-1.5 tabular-nums whitespace-nowrap overflow-hidden active:scale-[0.98]"
       >
         <Link2 class="w-3 h-3 text-emerald-400 shrink-0" aria-hidden="true" />
-        <span class="truncate">{{ item.tmdb_id ? `#${item.tmdb_id}` : '绑定 TMDB' }}</span>
+        <span class="truncate">
+          {{
+            item.tmdb_id
+              ? `TMDB #${item.tmdb_id}`
+              : item.metadata_source === 'douban'
+                ? '豆瓣'
+                : item.metadata_source === 'bangumi'
+                  ? 'Bangumi'
+                  : item.metadata_source === 'local'
+                    ? '本地作品'
+                    : item.is_locked
+                      ? '手动维护'
+                      : '绑定元数据'
+          }}
+        </span>
       </button>
 
       <div class="flex items-center gap-1.5 sm:gap-1 shrink-0">

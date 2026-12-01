@@ -117,6 +117,8 @@ struct AdminWorkRow {
     id: i64,
     media_type: String,
     tmdb_id: Option<i32>,
+    metadata_source: String,
+    external_id: Option<String>,
     title: String,
     year: Option<i32>,
     rating: f32,
@@ -178,7 +180,7 @@ pub(super) async fn list_admin_media(
     let sql = format!(
         r#"
         SELECT
-            w.id, w.media_type, w.tmdb_id, w.title, w.year, w.rating, w.category,
+            w.id, w.media_type, w.tmdb_id, w.metadata_source, w.external_id, w.title, w.year, w.rating, w.category,
             w.is_locked, w.poster_path, w.updated_at,
             (SELECT COUNT(*) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = w.id AND f.is_ignored = FALSE) AS episode_count,
             (SELECT COUNT(*) FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE) AS folder_count
@@ -211,6 +213,8 @@ struct AdminWorkFullRow {
     id: i64,
     media_type: String,
     tmdb_id: Option<i32>,
+    metadata_source: String,
+    external_id: Option<String>,
     title: String,
     original_title: Option<String>,
     year: Option<i32>,
@@ -269,7 +273,7 @@ pub(super) async fn get_admin_media_detail(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let media: Option<AdminWorkFullRow> = sqlx::query_as(
         r#"
-        SELECT id, media_type, tmdb_id, title, original_title, year, premiered_at,
+        SELECT id, media_type, tmdb_id, metadata_source, external_id, title, original_title, year, premiered_at,
                overview, rating, poster_path, backdrop_path, countries, networks,
                genres, category, is_locked
         FROM media_works
