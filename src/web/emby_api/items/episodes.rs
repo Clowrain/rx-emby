@@ -593,12 +593,25 @@ pub async fn get_show_episodes(
 
     ensure_media_accessible(&state, &user_id, wid).await?;
 
-    // 兼容 VidHub 传入 SeasonId="season_123_1" 或 Season=1
-    let target_season: Option<i32> = q.season.or_else(|| {
-        q.season_id
-            .as_deref()
-            .and_then(|sid| parse_season_id(sid).map(|(_, snum)| snum))
-    });
+    // 兼容 VidHub / SenPlayer 传入 SeasonId="season_123_1" 或 Season=1；
+    // 若 SeasonId 解析出的 work_id 与路径 series_id 不一致，直接返回空集防止串剧误查
+    let target_season: Option<i32> = if let Some(season) = q.season {
+        Some(season)
+    } else if let Some(sid) = q.season_id.as_deref() {
+        match parse_season_id(sid) {
+            Some((season_wid, snum)) if season_wid == wid => Some(snum),
+            Some(_) => {
+                return Ok(Json(json!({
+                    "Items": [],
+                    "StartIndex": q.start_index.max(0),
+                    "TotalRecordCount": 0
+                })));
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // 零转存浪费：展开某季分集列表时，确保该季小雅父目录寻址与文件体积已预热
     state.spawn_prewarm_media_dirs(wid, target_season);

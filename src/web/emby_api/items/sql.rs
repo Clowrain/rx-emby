@@ -608,6 +608,8 @@ mod tests {
 pub(in crate::web::emby_api) struct ItemsQuery {
     #[serde(rename = "ParentId", alias = "parentId")]
     pub(in crate::web) parent_id: Option<String>,
+    #[serde(rename = "SeriesId", alias = "seriesId")]
+    pub(in crate::web) series_id: Option<String>,
     #[serde(rename = "SearchTerm", alias = "searchTerm")]
     pub(in crate::web) search_term: Option<String>,
     #[serde(rename = "Filters", alias = "filters")]

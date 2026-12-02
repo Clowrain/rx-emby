@@ -177,6 +177,24 @@ pub async fn get_next_up_items(
     let cfg = state.config.load();
     let access_scope = user_access_scope(&state, &user_id).await?;
 
+    let target_series_work_id = if let Some(raw_series_id) = q
+        .series_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(wid) = parse_work_id(raw_series_id) else {
+            return Ok(Json(json!({
+                "Items": [],
+                "StartIndex": q.start_index.max(0),
+                "TotalRecordCount": 0
+            })));
+        };
+        Some(wid)
+    } else {
+        None
+    };
+
     // 先按当前库可访问性与非忽略来源筛选，再按剧集选最新历史并分页。
     let mut history_sql = DynSql::new(
         r#"
@@ -205,6 +223,10 @@ pub async fn get_next_up_items(
         "#,
     );
     history_sql.bind(user_id.clone())?;
+    if let Some(series_wid) = target_series_work_id {
+        let series_param = history_sql.bind(series_wid)?;
+        history_sql.push(&format!(" AND m.id = {series_param}"));
+    }
     access_scope.push_sql_predicate(&mut history_sql)?;
     push_metadata_query_filters(&state, &user_id, &q, &mut history_sql).await?;
     history_sql.push(" ORDER BY COALESCE('t:' || ph.tmdb_id::text, 'w:' || ph.work_id::text), ph.last_played_at DESC) t WHERE hidden_from_resume = FALSE ORDER BY last_played_at DESC");
