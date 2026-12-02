@@ -87,8 +87,7 @@ static PTCP154_REV: Lazy<HashMap<char, u8>> = Lazy::new(|| {
 /// （如 `郤ｪ蠖慕援` -> `纪录片`、`ућхУДєтЅД` -> `电视剧`、`ТИ»тЈ░` -> `港台`、`蜉ｨ貍ｫ` -> `动漫`）
 /// 执行高置信度只读还原。
 ///
-/// 重要：仅用于提取片名、分类与展示提示，绝不修改物理 `alist_path` 与 `path_hash`，
-/// 以确保 AList 302 播放直链不发生 404。
+/// 同步解析也会用此函数逐段还原上游乱码路径；仅在候选通过严格校验时还原，否则保留原段。
 pub fn repair_if_mojibake(input: &str) -> String {
     if input.is_ascii() || input.is_empty() {
         return input.to_owned();

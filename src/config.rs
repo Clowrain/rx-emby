@@ -95,7 +95,7 @@ impl Default for ScraperSection {
             douban_cookie: String::new(),
             douban_min_interval_ms: 2000,
             no_match_policy: "archive".to_string(),
-            auto_local_categories: String::new(),
+            auto_local_categories: "纪录片,综艺".to_string(),
         }
     }
 }

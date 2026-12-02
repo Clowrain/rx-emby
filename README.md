@@ -13,6 +13,92 @@
 
 ---
 
+## 播放链路与开发红线（AI Agent / 维护必读）
+
+> 本章描述的是**当前代码的真实链路**（`src/web/emby_api/*`、`src/alist/mod.rs`、`src/sync/*`）。修改播放、鉴权、换链、同步/刮削相关代码前必须先读本章；绕过本章契约的改动，结果基本都是「改完又不能播」。
+
+### 1. 端到端播放链路总览
+
+```mermaid
+flowchart TD
+    A["客户端进入详情页 / 分集列表"] -->|"spawn_prewarm_media_dirs"| B["AList /api/fs/list 目录寻址预热<br/>顺带回填 file_size_bytes"]
+    A --> C["GET/POST /Items/{id}/PlaybackInfo<br/>或 /Users/{uid}/Items/{id}/PlaybackInfo"]
+    C --> D["鉴权 resolve_valid_user_id_with_query<br/>EmbyQuery 归一化全部参数"]
+    D --> E["组装 MediaSources<br/>src_{id} + 外挂字幕 Index=offset+2"]
+    E --> F["Soft-Await ≤3.5s<br/>同时 tokio::spawn resolve_playback_url 抢跑"]
+    F --> G["返回 PlaybackInfo<br/>MediaSources + PlaySessionId"]
+    G --> H["播放器 HEAD /Videos/{id}/stream<br/>或 /Videos/{id}/{file}、/d/*alist_path"]
+    H --> I["HEAD 快速路径：立刻 200 + Content-Length<br/>后台继续 prewarm 换链"]
+    I --> J["播放器紧接着发 GET 同一路径"]
+    J --> K["resolve_playback_url<br/>精确 UA 缓存 → 跨 UA 缓存 → path_hash 单飞锁"]
+    K --> L["AList /d/ 多跳换链 + 内网熔断<br/>失败回退 /api/fs/get"]
+    L --> M["302 Found + Cache-Control: no-store"]
+    M --> N["播放器直连网盘 CDN 拉流（服务端不转发视频字节）"]
+    N --> O["POST /Sessions/Playing/Progress"]
+    O -->|"进度 ≥ 85%"| P["后台预热下一集 S{n}E{n+1}"]
+    N --> Q["字幕 GET /Videos/{id}/src_{sid}/Subtitles/{index}/Stream.srt"]
+    Q --> R["resolve_playback_url + 服务端代理<br/>srt 可按请求转 vtt"]
+```
+
+一句话概括：**详情页预热目录 → PlaybackInfo 软等 3.5s 抢跑换链 → HEAD 探测期间继续预热 → GET 直接吃锁后的缓存 → 302 交给播放器**。服务端**永不代理视频字节**，只代理字幕。
+
+### 2. 核心路由与模块入口
+
+| 路由 | 方法 | 位置（关键函数） | 说明 |
+| :--- | :--- | :--- | :--- |
+| `/emby/*` **与** `/*` 双前缀 | — | `src/web/emby_api/mod.rs` `router()` | `nest("/emby", core.clone()).merge(core)`，同一套路由挂两份 |
+| `/Items/:item_id/PlaybackInfo`、`/Users/:user_id/Items/:item_id/PlaybackInfo` | GET / POST | `playback::get_playback_info` / `get_user_playback_info` | 组装 `MediaSources`，触发 3.5s Soft-Await 预热 |
+| `/Videos/:item_id/stream`、`/Videos/:item_id/:file_name` | GET / HEAD | `playback::stream_video` / `stream_video_with_file` | HEAD 走快速响应，GET 走 302 |
+| `/d/*alist_path` | GET / HEAD | `playback::stream_by_d_path` | 兼容 AList 逻辑路径直接播放，复算 `path_hash` 后换链 |
+| `/Videos/:item_id/:media_source_id/Subtitles/:index/:stream_file`、`/Items/.../Subtitles/...`（含 `:start_position_ticks` 变体） | GET / HEAD | `subtitles::get_subtitle_stream` / `get_subtitle_stream_at` | 服务端代理字幕，支持 SRT→VTT |
+| `/Sessions/Playing`、`/Sessions/Playing/Progress`、`/Sessions/Playing/Stopped` | POST | `sessions::session_playing/progress/stopped` | 进度落库、85% 预热下一集、90% 自动标记已看 |
+| 参数提取 / 令牌提取 | — | `query::EmbyQuery`、`auth::extract_emby_token` | 大小写不敏感、token 别名去重、鉴权优先级 |
+
+### 3. 开发与修改红线（改代码前逐条确认）
+
+**红线 1｜双前缀与 URL 契约**
+所有 Emby 路由只能挂进 `router()` 里的 `core`，由 `nest("/emby", core.clone()).merge(core)` 同时暴露 `/emby/...` 与 `/...`。播放/字幕的 `DeliveryUrl` 一律写相对路径 `/Videos/...`，禁止硬编码 `/emby` 前缀或绝对域名，也不要再加第二层 `nest` / `strip_prefix` 中间件。
+*为什么*：Infuse/VidHub 常打 `/emby`，SenPlayer 等打根路径。*破坏后果*：只改一侧 → 一半客户端 404、播放地址 404。
+
+**红线 2｜统一 `EmbyQuery` + 固定鉴权顺序**
+Emby 侧一律用 `query::EmbyQuery<T>`（`use super::query::EmbyQuery as Query;`），不要换成 axum 原生 `Query<T>`。令牌提取顺序固定为：`x-emby-token` / `x-mediabrowser-token` → `authorization` / `x-emby-authorization`（`Token=` 字段或 `Bearer`）→ query `api_key`。播放与字幕必须走 `resolve_valid_user_id_with_query` + `ensure_media_accessible`。
+*为什么*：客户端常同时带 `api_key=` 与 `X-Emby-Token=`，原生 `Query` 会 `duplicate field` 直接 400；空 `api_key` 会盖掉真实令牌。*破坏后果*：间歇性 400/401，表现为「有的客户端能播、有的不能」。
+
+**红线 3｜`PlaybackInfo` 字段与字幕索引的对称性**
+`playback::media_streams` 固定 Video `Index=0`、Audio `Index=1`，字幕从 `offset + 2` 起编号；`subtitles::subtitle_path` 必须保持 `index.checked_sub(2)` 反查。`DeliveryUrl` 必须是 `/Videos/{item_id}/src_{source_id}/Subtitles/{index}/Stream.{ext}?api_key=...`。
+*为什么*：Emby 协议里字幕索引含前两条内置轨。*破坏后果*：字幕错位到别的集、字幕轨全空、切字幕 404。
+
+**红线 4｜HEAD 快速路径 / `Content-Length` / Soft-Await / 单飞锁 / 跨 UA 缓存边界**
+HEAD 必须**立即**返回 200 且（`file_size_bytes` 存在时）带 `Content-Length`，换链只能 `tokio::spawn` 到后台，绝不能在 HEAD 里同步 `await`。PlaybackInfo 的 `timeout(3500ms)` 软等待不得改成同步阻塞、也不得删掉后台 task。`resolve_playback_url` 的「精确 UA 缓存 → 跨 UA 缓存 → `alist_path_locks` 路径锁 → 锁后二次查缓存 → singleflight」顺序不可省略；精确缓存 key 必须是 `{path_hash}:{effective_ua}`，只有非 UA 绑定的 CDN 才允许写入 `alist_ua_agnostic_urls`（115 / 百度系强校验 UA，`is_ua_bound_cdn_url` 已排除）。
+*为什么*：播放器内核普遍 10s 打不开就放弃；小雅冷资源首次转存要 8~15s。*破坏后果*：HEAD 阻塞导致流打开超时、115 直链跨 UA 播放 403、PlaybackInfo 与 stream 两个 UA 并发转存撞锁卡死。
+
+**红线 5｜AList `/d/` 多跳熔断与 UA 透传**
+`call_alist_d_redirect` 最多 5 跳；首试 10s、超时后服务端自动二次重试 12s；首跳 401/403 才降级为 HMAC 签名 `/d/`（`build_signed_d_url`，`expire=14400`）；`/d/` 内网跳建连失败必须写入 `alist_unreachable_hosts`（5 分钟熔断）并快速回退 `/api/fs/get`。所有 AList 请求都要透传播放器真实 `User-Agent`（并带 `Range: bytes=0-0`），`/api/fs/get` 同理。
+*为什么*：小雅内网 `302` 会跳到 Docker 私有网段，跨网桥必然不可达；网盘 CDN 认 UA。*破坏后果*：每次播放死等 35s、CDN 403、跨网桥场景反复重试拖死播放器。
+
+**红线 6｜数据面契约：`work_id` / 默认本地分类 / 截断禁删 / 物理路径一致性**
+可播记录的唯一条件是 `f.work_id IS NOT NULL AND f.is_ignored = FALSE`；`/d/` 路由的 `canonicalize_alist_path` 必须与同步侧 `extract_clean_alist_path` 保持同一套归一化（`lossy_url_decode` → 剥离 `/d/` `/p/` → 逐段 `repair_if_mojibake` → 拒绝 `.`/`..`），并用同一个 `xxh3_64(alist_path)` 得到 `path_hash`。`SYNC_MAX_LINES_LIMIT` 触发截断时，`apply_sync_diff_mode` 必须跳过失效片源删除对账（`to_delete` 为空）。`scraper.auto_local_categories` 默认 `纪录片,综艺`，勿随意改默认值。
+*为什么*：`path_hash` 是缓存与锁的唯一键，同步侧与播放侧算法不一致会永久 miss；截断后的索引不完整。*破坏后果*：换链 404 / 缓存永不命中、截断同步误删全库、纪录片与综艺刮削整体落空。
+
+### 4. 播放故障快速排查对照表
+
+| 症状 | 日志关键字 | 首要检查项 | 代码定位 |
+| :--- | :--- | :--- | :--- |
+| 详情页能打开，点播放一直转圈 | `[PlaybackInfo] item_id=... 返回 N 个源`、`[EMBY RESP] ... 耗时=` | PlaybackInfo 是否 200、耗时是否远超 3.5s | `playback.rs` `get_playback_info_inner` |
+| 播放器报「无法连接 / 流打开超时」 | `[EMBY REQ] HEAD`、响应头是否有 `Content-Length` | HEAD 是否 200 且带长度；`sync_files.file_size_bytes` 是否为 NULL | `playback.rs` `head_stream_response_with_size` |
+| 302 之后 CDN 返回 403/401 | `[DirectURL FETCH] source=`、`target_host=` | `source` 是 `d_302` 还是 `fs_get_raw_url`；UA 是否透传 | `alist/mod.rs` `resolve_playback_url` |
+| 每次播放都重新换链、明显变慢 | `[DirectURL HIT]` / `[DirectURL UA-Agnostic HIT]` / `[DirectURL Post-Lock HIT]` 全部缺失 | 缓存 TTL（默认 600s）、每次请求 UA 是否都不同 | `alist/mod.rs` 缓存查找段 |
+| 首次拉起卡死 10s 以上 | `[AList /d/ 冷启动首次 10s 超时]`、`[AList /d/ 超过最大跳转次数]` | `/d/` 跳数、转存耗时、熔断是否已写入 | `alist/mod.rs` `call_alist_d_redirect` |
+| 局域网可播，外网/远程不行；直链是 192.168.x | `[DirectURL Internal]` | 最终直链 host 是否内网地址 | `alist/mod.rs` 内网直链检测 |
+| `/d/` 链路整体失败 | `[AList /d/ 内网跳建连失败]`、`[AList /d/ 熔断跳过]`、`[AList /d/ 失败]` | Docker 是否 `network_mode: host`；是否已回退 `/api/fs/get` | `alist/mod.rs` 熔断段 |
+| 字幕不显示 / 串到别的集 | 字幕路由 404、`[EMBY RESP] .../Subtitles/...` | `Index` 与 `offset+2` 是否对称、`stream_file` 扩展名是否匹配 | `playback.rs` `media_streams`、`subtitles.rs` `subtitle_path` |
+| 全部接口 401 | 请求有 `[EMBY REQ]` 但响应 401 | 令牌头/参数、`EmbyQuery` 去重是否生效 | `auth.rs` `extract_emby_token`、`query.rs` `parse_emby_query` |
+| 切下一集仍需重新等待 | 无 `[NextEpPrewarm]` | 进度是否真的 ≥85%、`RunTimeTicks` 是否为 0 | `sessions.rs` `session_progress` |
+| 同步后片源大面积消失 | `安全熔断`、`SYNC_MAX_LINES_LIMIT` | 是否截断、待删比例是否 >15% | `sync/batch_db.rs` `apply_sync_diff_mode` |
+| 片名/目录乱码导致匹配与换链失败 | `repair_if_mojibake` 相关路径 | 上游 `strm.txt` 编码是否为已知乱码族 | `sync/parser.rs` `extract_clean_alist_path`、`sync/recognizer/mojibake.rs` |
+
+---
+
 ## Docker Compose 一键部署（推荐）
 
 镜像由 GitHub Actions 自动构建并发布至 GHCR（支持 `linux/amd64` 与 `linux/arm64`）：

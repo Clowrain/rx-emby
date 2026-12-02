@@ -183,7 +183,10 @@ pub fn router() -> Router<Arc<AppState>> {
             "/Items/:item_id/:media_source_id/Subtitles/:index/:start_position_ticks/:stream_file",
             get(subtitles::get_subtitle_stream_at).head(subtitles::get_subtitle_stream_at),
         )
-        .route("/d/*alist_path", get(playback::stream_by_d_path))
+        .route(
+            "/d/*alist_path",
+            get(playback::stream_by_d_path).head(playback::stream_by_d_path),
+        )
         .route(
             "/Users/:user_id/Images/:image_type",
             get(images::get_user_image).head(images::get_user_image),

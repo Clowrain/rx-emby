@@ -907,11 +907,13 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
 
         let mut lines = tokio::io::BufReader::new(txt_bytes.as_slice()).lines();
         let mut total_lines = 0_i32;
+        let mut truncated = false;
         let mut parsed_records = Vec::with_capacity(8_192);
         let mut subtitle_index = scanner::SubtitleIndex::default();
 
         while let Some(line) = lines.next_line().await? {
             if max_lines > 0 && (total_lines as usize) >= max_lines {
+                truncated = true;
                 break;
             }
             total_lines += 1;
@@ -993,9 +995,10 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
         )
         .await;
 
-        let stats =
-            apply_sync_diff_mode(&state.db, deduped, total_lines, batch_size, force, reparse)
-                .await?;
+        let stats = apply_sync_diff_mode(
+            &state.db, deduped, total_lines, batch_size, force, reparse, truncated,
+        )
+        .await?;
         if stats.deleted_episodes > 0 {
             state.caches.collage_cache.invalidate_all();
         }

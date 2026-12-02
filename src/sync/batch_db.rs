@@ -3,7 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Default, Clone)]
 pub struct SyncDiffStats {
@@ -831,7 +831,7 @@ pub async fn apply_sync_diff(
     batch_size: usize,
     force: bool,
 ) -> Result<SyncDiffStats> {
-    apply_sync_diff_mode(db, records, total_lines, batch_size, force, false).await
+    apply_sync_diff_mode(db, records, total_lines, batch_size, force, false, false).await
 }
 
 pub(super) async fn apply_sync_diff_mode(
@@ -841,7 +841,11 @@ pub(super) async fn apply_sync_diff_mode(
     batch_size: usize,
     force: bool,
     reparse: bool,
+    truncated: bool,
 ) -> Result<SyncDiffStats> {
+    if truncated {
+        warn!(total_lines, "索引因 SYNC_MAX_LINES_LIMIT 行数上限截断，已跳过失效片源删除对账");
+    }
     let mut tx = db.begin().await.context("开启同步事务失败")?;
     let existing_rows: Vec<(i64, i64, bool)> = sqlx::query_as(
         r#"
@@ -889,11 +893,15 @@ pub(super) async fn apply_sync_diff_mode(
         }
     }
 
-    let to_delete: Vec<i64> = existing_sub_digests
-        .keys()
-        .filter(|hash| !current_set.contains(hash) && (!reparse || !protected.contains(hash)))
-        .copied()
-        .collect();
+    let to_delete: Vec<i64> = if truncated {
+        Vec::new()
+    } else {
+        existing_sub_digests
+            .keys()
+            .filter(|hash| !current_set.contains(hash) && (!reparse || !protected.contains(hash)))
+            .copied()
+            .collect()
+    };
     drop(current_set);
 
     let added_episodes = records

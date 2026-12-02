@@ -521,6 +521,19 @@ fn head_stream_response(path: &str) -> Result<Response, (StatusCode, String)> {
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
 }
 
+fn head_stream_response_with_size(
+    path: &str,
+    file_size: Option<i64>,
+) -> Result<Response, (StatusCode, String)> {
+    let mut response = head_stream_response(path)?;
+    if let Some(size) = file_size.filter(|size| *size > 0) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, axum::http::HeaderValue::from(size));
+    }
+    Ok(response)
+}
+
 pub(super) async fn stream_video_with_file(
     state: State<Arc<AppState>>,
     Path((item_id, _file_name)): Path<(String, String)>,
@@ -619,15 +632,15 @@ pub(super) async fn stream_video(
         return Err((StatusCode::BAD_REQUEST, "无效的媒体或源 ID".to_string()));
     };
 
-    let row: Option<(i64, String, i64)> = sqlx::query_as(
-        "SELECT f.work_id, sf.alist_path, sf.path_hash FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
+    let row: Option<(i64, String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT f.work_id, sf.alist_path, sf.path_hash, sf.file_size_bytes FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
     )
     .bind(target_src_id)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let Some((wid, alist_path, path_hash)) = row else {
+    let Some((wid, alist_path, path_hash, file_size)) = row else {
         return Err((
             StatusCode::NOT_FOUND,
             "未找到对应的视频播放源或条目已被屏蔽".to_string(),
@@ -645,7 +658,7 @@ pub(super) async fn stream_video(
                 .resolve_playback_url(path_hash, &alist_path_clone, &ua_clone)
                 .await;
         });
-        return head_stream_response(&alist_path);
+        return head_stream_response_with_size(&alist_path, file_size);
     }
 
     let resolved = state
@@ -720,6 +733,7 @@ pub(super) async fn stream_by_d_path(
     Path(raw_path): Path<String>,
     Query(q): Query<PlaybackQuery>,
     headers: HeaderMap,
+    method: Method,
 ) -> Result<Response, (StatusCode, String)> {
     let user_id =
         resolve_valid_user_id_with_query(&state, None, &headers, q.api_key.as_deref()).await?;
@@ -733,16 +747,27 @@ pub(super) async fn stream_by_d_path(
     let alist_path = canonicalize_alist_path(&raw_path)?;
     let path_hash = xxhash_rust::xxh3::xxh3_64(alist_path.as_bytes()) as i64;
 
-    let path_row = sqlx::query_as::<_, (Option<i64>, bool)>(
-        "SELECT f.work_id, f.is_ignored FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.path_hash = $1 AND sf.alist_path = $2 LIMIT 1",
+    let path_row = sqlx::query_as::<_, (Option<i64>, bool, Option<i64>)>(
+        "SELECT f.work_id, f.is_ignored, sf.file_size_bytes FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.path_hash = $1 AND sf.alist_path = $2 LIMIT 1",
     )
     .bind(path_hash)
     .bind(&alist_path)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let wid = indexed_path_work_id(path_row)?;
+    let wid = indexed_path_work_id(path_row.map(|(work_id, is_ignored, _)| (work_id, is_ignored)))?;
     ensure_media_accessible(&state, &user_id, wid).await?;
+    if method == Method::HEAD {
+        let file_size = path_row.and_then(|(_, _, size)| size);
+        let alist_path_clone = alist_path.clone();
+        let ua = client_ua.to_owned();
+        tokio::spawn(async move {
+            let _ = state
+                .resolve_playback_url(path_hash, &alist_path_clone, &ua)
+                .await;
+        });
+        return head_stream_response_with_size(&alist_path, file_size);
+    }
 
     let resolved = state
         .resolve_playback_url(path_hash, &alist_path, client_ua)
