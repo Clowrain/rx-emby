@@ -212,7 +212,7 @@ pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool
     let id = sqlx::query_scalar(
         "INSERT INTO media_works (media_type,title,year,category,metadata_source,external_id,metadata_version,metadata_fetched_at)
          VALUES ($1,$2,$3,$4,'local',$5,2,NOW())
-         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id
+         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id, updated_at=NOW()
          RETURNING id",
     ).bind(&kind).bind(title).bind(year).bind(&category).bind(local_external_id(&root_dir))
         .fetch_one(&mut *tx).await?;
@@ -240,7 +240,7 @@ pub(super) async fn store_detail(
     let id = sqlx::query_scalar(
         "INSERT INTO media_works (metadata_source,external_id,media_type,title,original_title,year,overview,poster_path,rating,countries,genres,category,metadata_version,metadata_fetched_at)
          VALUES ($1,$2,$3,LEFT($4,255),LEFT($5,255),$6,$7,$8,$9,$10,$11,$12,2,NOW())
-         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id
+         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id, updated_at=NOW()
          RETURNING id",
     ).bind(c.source).bind(c.external_id).bind(&c.media_type).bind(c.title).bind(c.original_title).bind(c.year)
         .bind(c.overview).bind(c.poster_path.filter(|p| p.chars().count() <= 255)).bind(c.rating.unwrap_or_default())

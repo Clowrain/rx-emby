@@ -15,7 +15,7 @@ pub async fn get_latest_items(
         latest_query.limit = Some(20);
     }
     if latest_query.sort_by.is_none() {
-        latest_query.sort_by = Some("DateCreated".to_string());
+        latest_query.sort_by = Some("DateLastContentAdded".to_string());
     }
     if latest_query.sort_order.is_none() {
         latest_query.sort_order = Some("Descending".to_string());

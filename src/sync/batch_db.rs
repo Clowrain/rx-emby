@@ -1039,6 +1039,10 @@ pub(super) async fn apply_sync_diff_mode(
             for (id, root, inserted, work_id) in rows {
                 if inserted {
                     new_folders_count += 1;
+                    // 新目录经本地识别缓存直接归并到已有作品时，同样需要推进作品 updated_at 并补齐新分集元数据
+                    if work_id.is_some() {
+                        touched_folder_ids.insert(id);
+                    }
                 } else {
                     touched_folder_ids.insert(id);
                 }
