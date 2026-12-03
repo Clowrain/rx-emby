@@ -28,6 +28,10 @@ pattern!(
     r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|音轨|dts|truehd|atmos|hevc|uhd|bluray|bd|remux|1080p|2160p|4k|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb)[^\]】]*[\]】]"
 );
 pattern!(
+    LANG_VERSION_TAIL,
+    r"(?:[\s._\-\(\[（【]+(?:国粤双语|国粤|国语版?|粤语版?|台配|中字|简繁中字|中日双语|中英双语|双语|原声|无字幕|未删减版?|导演剪辑版?|加长版?|修复版?|台版|港版|日版|高清版?|蓝光版?)[\)\]）】]*)+$"
+);
+pattern!(
     DATE,
     r"(?-u:\b)((?:19|20)\d{2})[-./]?(0[1-9]|1[0-2])[-./]?(0[1-9]|[12]\d|3[01])(?-u:\b)"
 );
@@ -217,6 +221,7 @@ pub(super) fn scan(s: &str) -> Tokens {
     }
     let normalized = trim(title).replace(['.', '_'], " ");
     let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = LANG_VERSION_TAIL.replace(&normalized, "").trim().to_owned();
     let (title, english) = if let Some(c) = TITLES.captures(&normalized) {
         (trim(&c[1]).to_owned(), Some(trim(&c[2]).to_owned()))
     } else if let Some(c) = REVERSE_TITLES.captures(&normalized) {

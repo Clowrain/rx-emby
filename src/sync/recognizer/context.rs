@@ -11,6 +11,31 @@ pub(super) fn movie_key(parent: &str, title: &str, year: Option<i32>) -> String 
     }
 }
 
+/// 向上剥离末尾的语言/附属/季/集数区间子目录（如 `/轻功/粤语` -> `/轻功`），
+/// 防止将 `粤语` / `国语` / `Season 1` / `1-161` 误当作作品根目录或片名。
+fn effective_series_root(mut path: &str) -> &str {
+    loop {
+        let Some((above, leaf)) = path.rsplit_once('/') else {
+            break;
+        };
+        if above.is_empty() {
+            break;
+        }
+        let parsed = tokens::scan(leaf);
+        let is_skip = leaf.is_empty()
+            || parser::is_auxiliary_subdir(leaf)
+            || parser::is_special_season_dir(leaf)
+            || tokens::range(leaf)
+            || (parsed.title.is_empty() && parsed.season.is_some());
+        if is_skip {
+            path = above;
+            continue;
+        }
+        break;
+    }
+    path
+}
+
 pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     static INDEX: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"^[A-Z]\s+([\u{4e00}-\u{9fa5}].*)").expect("固定索引表达式"));
@@ -80,17 +105,32 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                 }
                 rec.season_number = 1;
                 rec.episode_number = ep.saturating_add(offset).max(1);
-                if rec.root_dir.contains("::") {
-                    rec.root_dir = parent.trim_start_matches('/').to_owned();
+                let eff_root = effective_series_root(parent);
+                if rec.root_dir.contains("::") || parser::is_generic_non_title(&rec.clean_title) {
+                    rec.root_dir = eff_root.trim_start_matches('/').to_owned();
+                }
+                if parser::is_generic_non_title(&rec.clean_title) {
+                    if let Some(leaf) = eff_root.rsplit('/').find(|s| !s.is_empty()) {
+                        let (cleaned, _) = words::apply(rules, leaf, &mut Vec::new());
+                        let parsed = tokens::scan(&cleaned);
+                        if !parsed.title.is_empty() && !parser::is_generic_non_title(&parsed.title) {
+                            rec.raw_folder_name = leaf.to_owned();
+                            rec.clean_title = parsed.title;
+                            rec.en_title = parsed.english;
+                            rec.year = parsed.year.or(rec.year);
+                        }
+                    }
                 }
             }
         } else if rec.inferred_media_type == "movie" && rec.root_dir.contains("::") {
             let (stem, _) = parser::video_stem_container(&rec.file_name)
                 .unwrap_or((&rec.file_name, String::new()));
             let (stem, offset) = words::apply(rules, stem, &mut Vec::new());
-            let parent_leaf = parent.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
+            let eff_root = effective_series_root(parent);
+            let parent_leaf = eff_root.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
             let is_non_collection_leaf = !parent_leaf.is_empty()
                 && !parser::is_collection_or_category_folder(parent_leaf)
+                && !parser::is_generic_non_title(parent_leaf)
                 && !matches!(
                     parent_leaf,
                     "电影" | "电视剧" | "动漫" | "综艺" | "纪录片" | "儿童" | "刮削失败" | "每日更新"
@@ -117,7 +157,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                 }
                 rec.season_number = 1;
                 rec.episode_number = ep.saturating_add(offset).max(1);
-                rec.root_dir = parent.trim_start_matches('/').to_owned();
+                rec.root_dir = eff_root.trim_start_matches('/').to_owned();
                 if is_non_collection_leaf {
                     let (cleaned_parent, _) = words::apply(rules, parent_leaf, &mut Vec::new());
                     let parsed_parent = tokens::scan(&cleaned_parent);
