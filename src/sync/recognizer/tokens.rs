@@ -9,7 +9,11 @@ macro_rules! pattern {
 
 pattern!(
     TECH,
-    r"(?i)\b(?:\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10\+?|hdr|sdr|dv|dolby[ ._-]?vision|(?:ddp?|aac|eac3|ac3|dts(?:[ ._-]?hd)?|flac|truehd)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux)\b|(?i:\[[\da-f]{8}\])"
+    r"(?i)(?:^|[^a-z])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10\+?|hdr|sdr|dv|dolby[ ._-]?vision|(?:ddp?|aac|eac3|ac3|dts(?:[ ._-]?hd)?|flac|truehd)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux)(?:$|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
+);
+pattern!(
+    PROMO_TAIL,
+    r"(?i)@by@.*|(?:線上看|在线看|高清帝国|52hdking).*|(?:\s*[｜|]\s*.+)"
 );
 pattern!(
     DATE,
@@ -17,7 +21,7 @@ pattern!(
 );
 pattern!(
     SERIES_HINT,
-    r"(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*[集话期]全"
+    r"(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*[集话期]全|(?:^|[\s._\-\(\[（【])\d{1,4}\s*[-~～–]\s*\d{1,4}\s*[集季全](?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])[一二两三四五六七八九十]+季全(?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])\d{2,4}\s*[集话期](?:$|[\s._\-\)\]）】])"
 );
 pattern!(
     HAN_TRAILING_EP,
@@ -25,7 +29,7 @@ pattern!(
 );
 pattern!(
     PAIR,
-    r"(?i)\b(?:S(\d{1,4})E|(\d{1,4})x)(\d{1,4})(?:[ ._-]*E\d{1,4})?\b"
+    r"(?i)\b(?:S(\d{1,4})E|(\d{1,2})x)(\d{1,4})(?:[ ._-]*E\d{1,4})?\b"
 );
 pattern!(
     EP,
@@ -36,7 +40,7 @@ pattern!(
     SEASON,
     r"(?i)\b(?:season[ ._-]*|s)(\d{1,4})\b|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*季"
 );
-pattern!(YEAR, r"\b((?:19|20)\d{2})\b");
+pattern!(YEAR, r"(?:^|[^\d])((?:19|20)\d{2})(?:$|[^\d])");
 pattern!(TMDB, r"(?i)\{tmdb-(\d+)\}");
 pattern!(IMDB, r"(?i)\btt\d{7,9}\b");
 pattern!(
@@ -134,6 +138,15 @@ pub(super) fn scan(s: &str) -> Tokens {
             .map(|date| date.to_string())
     });
     let s = DATE.replace_all(&s, " ");
+    let s = if let Some(m) = PROMO_TAIL.find(&s) {
+        if !trim(&s[..m.start()]).is_empty() {
+            s[..m.start()].to_owned()
+        } else {
+            s.into_owned()
+        }
+    } else {
+        s.into_owned()
+    };
     let series_hint = SERIES_HINT.is_match(&s);
     let s = SERIES_HINT.replace_all(&s, " ");
     let s = TECH.replace_all(&s, " ");
