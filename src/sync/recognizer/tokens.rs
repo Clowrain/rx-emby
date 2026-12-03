@@ -9,11 +9,19 @@ macro_rules! pattern {
 
 pattern!(
     TECH,
-    r"(?i)(?:^|[^a-z])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10\+?|hdr|sdr|dv|dolby[ ._-]?vision|(?:ddp?|aac|eac3|ac3|dts(?:[ ._-]?hd)?|flac|truehd)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux)(?:$|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
+    r"(?i)(^|[^a-z])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10\+?|hdr|sdr|dv|dolby[ ._-]?vision|(?:ddp?|aac|eac3|ac3|dts(?:[ ._-]?hd)?|flac|truehd)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
 );
 pattern!(
     PROMO_TAIL,
-    r"(?i)@by@.*|(?:線上看|在线看|高清帝国|52hdking).*|(?:\s*[｜|]\s*.+)|\]\[.*"
+    r"(?i)@by@.*|(?:線上看|在线看|高清帝国|52hdking).*|\]\[.*"
+);
+pattern!(
+    PIPE_INDEX_PREFIX,
+    r"^[A-Z]\s*[｜|]\s*"
+);
+pattern!(
+    PIPE_TAIL,
+    r"\s*[｜|]\s*.+"
 );
 pattern!(
     BRACKET_NOISE,
@@ -142,19 +150,32 @@ pub(super) fn scan(s: &str) -> Tokens {
             .map(|date| date.to_string())
     });
     let s = DATE.replace_all(&s, " ");
+    let s = PIPE_INDEX_PREFIX.replace(&s, "").into_owned();
     let s = if let Some(m) = PROMO_TAIL.find(&s) {
         if !trim(&s[..m.start()]).is_empty() {
             s[..m.start()].to_owned()
         } else {
-            s.into_owned()
+            s
         }
     } else {
-        s.into_owned()
+        s
+    };
+    let s = if let Some(m) = PIPE_TAIL.find(&s) {
+        let head = trim(&s[..m.start()]);
+        if head.chars().count() >= 2 {
+            head.to_owned()
+        } else {
+            s
+        }
+    } else {
+        s
     };
     let s = BRACKET_NOISE.replace_all(&s, " ");
     let series_hint = SERIES_HINT.is_match(&s);
     let s = SERIES_HINT.replace_all(&s, " ");
-    let s = TECH.replace_all(&s, " ");
+    // 保留前后边界字符（$1 / $2），避免吃掉紧邻的年份末位数字（如 `倚天屠龙记1994H265` 中的 `4`）
+    let s = TECH.replace_all(&s, "$1 $2");
+    let s = TECH.replace_all(&s, "$1 $2");
     let mut season = PAIR.captures(&s).and_then(|c| {
         c.get(1)
             .or_else(|| c.get(2))
