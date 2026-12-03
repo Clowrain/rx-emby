@@ -13,7 +13,11 @@ pattern!(
 );
 pattern!(
     PROMO_TAIL,
-    r"(?i)@by@.*|(?:線上看|在线看|高清帝国|52hdking).*|(?:\s*[｜|]\s*.+)"
+    r"(?i)@by@.*|(?:線上看|在线看|高清帝国|52hdking).*|(?:\s*[｜|]\s*.+)|\]\[.*"
+);
+pattern!(
+    BRACKET_NOISE,
+    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|音轨|dts|truehd|atmos|hevc|uhd|bluray|bd|remux|1080p|2160p|4k|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb)[^\]】]*[\]】]"
 );
 pattern!(
     DATE,
@@ -29,7 +33,7 @@ pattern!(
 );
 pattern!(
     PAIR,
-    r"(?i)\b(?:S(\d{1,4})E|(\d{1,2})x)(\d{1,4})(?:[ ._-]*E\d{1,4})?\b"
+    r"(?i)\b(?:S(\d{1,4})E|(\d{1,2})x)(\d{1,4})(?:[ ._-]*E\d{1,4})*\b"
 );
 pattern!(
     EP,
@@ -147,6 +151,7 @@ pub(super) fn scan(s: &str) -> Tokens {
     } else {
         s.into_owned()
     };
+    let s = BRACKET_NOISE.replace_all(&s, " ");
     let series_hint = SERIES_HINT.is_match(&s);
     let s = SERIES_HINT.replace_all(&s, " ");
     let s = TECH.replace_all(&s, " ");
