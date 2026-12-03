@@ -198,7 +198,7 @@ function addGroup() {
             class="w-full px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
           />
           <p v-if="hasAnyEmptySource" class="text-[11px] text-amber-300/80 px-0.5">
-            提示：标有「暂无本地数据」的条件需先补齐 TMDB 扩展元数据（可点击上方「立即补齐扩展信息」或在任务中心执行）。
+            提示：部分条件暂无本地热门数据，可直接在条件内输入名称实时检索全库；也可先补齐 TMDB 扩展元数据。
           </p>
 
           <div class="max-h-60 overflow-y-auto space-y-3 pr-1">
@@ -230,7 +230,7 @@ function addGroup() {
                     v-else-if="isSourceEmpty(field)"
                     class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300/80 shrink-0"
                   >
-                    暂无本地数据
+                    可实时检索
                   </span>
                 </button>
               </div>

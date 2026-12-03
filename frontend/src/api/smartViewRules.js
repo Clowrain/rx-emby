@@ -10,7 +10,7 @@ export function validateSmartRule(rule, depth = 0) {
   ]) {
     if (rule[min] != null && rule[max] != null && rule[min] > rule[max]) throw new Error(`${name}下限不能大于上限`)
   }
-  for (const key of ['year_min','year_max','min_votes','runtime_min','runtime_max','seasons_min','seasons_max','episodes_min','episodes_max','premiered_within_days','added_within_days','digital_within_days','airing_within_days','aired_within_days']) {
+  for (const key of ['year_min','year_max','min_votes','runtime_min','runtime_max','seasons_min','seasons_max','episodes_min','episodes_max','premiered_within_days','added_within_days','updated_within_days','digital_within_days','airing_within_days','aired_within_days']) {
     const n = rule[key]
     const minVal = key === 'airing_within_days' ? 0 : (key.endsWith('_days') ? 1 : 0)
     if (n != null && (!Number.isInteger(n) || n < minVal)) throw new Error('年份、人数、时长、季集数和天数须填写有效整数')

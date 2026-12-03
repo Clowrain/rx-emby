@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
-import { X } from 'lucide-vue-next'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { X, Search, Loader2 } from 'lucide-vue-next'
+import { adminApi } from '../../api/admin.js'
+import { facetOptionName, rememberFacetNames, mergeFacetOptions } from '../../utils/smartViewLabels.js'
 
 const props = defineProps<{
   field: any
@@ -18,6 +20,7 @@ const emit = defineEmits<{
 
 const filterQuery = ref('')
 const customInput = ref('')
+const nameBump = ref(0)
 
 const inputId = computed(() => `rule-${props.depth}-${props.field.key}`)
 
@@ -85,23 +88,139 @@ function writeCheckbox(checked: boolean) {
   else delete props.rule[props.field.key]
 }
 
+const source = computed(() => props.field.source || '')
+
+// ---- Facet：热门 Top + 防抖实时检索 + 已选 ID 名称回显 ----
+const remoteItems = ref<any[]>([])
+const searching = ref(false)
+const remoteActive = ref(false)
+let debounceTimer: ReturnType<typeof setTimeout> | null = null
+const requestedIds = new Set<number>()
+const requestedSig = ref('')
+
+watch(
+  () => props.options?.[source.value],
+  items => {
+    rememberFacetNames(source.value, items)
+    nameBump.value++
+    backfillSelectedNames()
+  },
+  { immediate: true }
+)
+
+function runSearch(q: string) {
+  if (!source.value) return
+  const requestId = `${source.value}:${q}`
+  requestedSig.value = requestId
+  searching.value = true
+  remoteActive.value = true
+  adminApi
+    .searchSmartViewFacets({ kind: source.value, q, limit: 50 })
+    .then(res => {
+      if (requestedSig.value !== requestId) return
+      remoteItems.value = res.items || []
+      rememberFacetNames(source.value, remoteItems.value)
+      nameBump.value++
+    })
+    .catch(() => {
+      if (requestedSig.value === requestId) remoteItems.value = []
+    })
+    .finally(() => {
+      if (requestedSig.value === requestId) searching.value = false
+    })
+}
+
+watch(filterQuery, q => {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  const query = q.trim()
+  if (!query) {
+    remoteItems.value = []
+    remoteActive.value = false
+    searching.value = false
+    requestedSig.value = ''
+    return
+  }
+  debounceTimer = setTimeout(() => runSearch(query), 250)
+})
+
+async function backfillSelectedNames() {
+  if (!source.value) return
+  const selected = (props.rule[props.field.key] || []).map(Number)
+  const localIds = new Set((props.options?.[source.value] || []).map((o: any) => o.id))
+  const missing = selected.filter(
+    id => !localIds.has(id) && !facetOptionName(source.value, id) && !requestedIds.has(id)
+  )
+  if (!missing.length) return
+  missing.forEach(id => requestedIds.add(id))
+  try {
+    const res = await adminApi.searchSmartViewFacets({
+      kind: source.value,
+      ids: missing.join(','),
+      limit: 100
+    })
+    rememberFacetNames(source.value, res.items || [])
+    nameBump.value++
+  } catch {
+    // 名称回显失败时保留原始 ID 展示
+  }
+}
+
 const mergedOptions = computed(() => {
-  const source = props.field.source
-  if (!source) return []
-  const values = [...(props.options?.[source] || [])]
+  nameBump.value
+  const src = source.value
+  if (!src) return []
+  const local = (props.options?.[src] || []).map((o: any) => ({ ...o }))
+  const remote = remoteActive.value ? mergeFacetOptions(src, remoteItems.value) : []
+  const values = [...local]
+  const seen = new Set(values.map((v: any) => Number(v.id)))
+  for (const item of remote) {
+    if (!seen.has(item.id)) {
+      values.push(item)
+      seen.add(item.id)
+    }
+  }
   for (const id of props.rule[props.field.key] || []) {
-    if (!values.some(v => v.id === id)) values.push({ id, name: `TMDB #${id}` })
+    const nid = Number(id)
+    if (seen.has(nid)) continue
+    const name = facetOptionName(src, nid)
+    values.push({ id: nid, name: name || `TMDB #${nid}` })
+    seen.add(nid)
   }
   return values
 })
 
 const filteredOptions = computed(() => {
+  nameBump.value
   const query = filterQuery.value.trim().toLowerCase()
   const selected = new Set(props.rule[props.field.key] || [])
   const list = mergedOptions.value
-  const filtered = query ? list.filter(o => String(o.name).toLowerCase().includes(query)) : list
+  const filtered = query
+    ? list.filter(o => String(o.name).toLowerCase().includes(query))
+    : list
   return [...filtered].sort((a, b) => Number(selected.has(b.id)) - Number(selected.has(a.id)))
 })
+
+const selectedOptions = computed(() => {
+  nameBump.value
+  const list = mergedOptions.value
+  return (props.rule[props.field.key] || [])
+    .map(id => list.find((o: any) => Number(o.id) === Number(id)) || { id, name: `TMDB #${id}` })
+})
+
+const coveragePercent = computed(() => {
+  const key = props.field.coverageKey
+  if (!key) return null
+  const meta = props.options?.metadata || {}
+  const total = Number(meta.total || 0)
+  const hit = Number(meta.coverage?.[key] || 0)
+  if (total <= 0) return null
+  return { percent: Math.min(100, Math.round((hit / total) * 100)), hit, total }
+})
+
+const hasLocalSource = computed(() => (props.options?.[source.value] || []).length > 0)
+const showBackfillHint = computed(
+  () => !hasLocalSource.value && !(props.rule[props.field.key] || []).length
+)
 
 function isIdSelected(id: number) {
   return (props.rule[props.field.key] || []).includes(id)
@@ -115,6 +234,19 @@ function toggleId(id: number) {
   else current.push(id)
   props.rule[key] = current
 }
+
+function formatCount(count: any) {
+  return count == null ? '' : Number(count).toLocaleString()
+}
+
+onMounted(backfillSelectedNames)
+watch(
+  () => (props.rule[props.field.key] || []).join(','),
+  () => backfillSelectedNames()
+)
+onUnmounted(() => {
+  if (debounceTimer) clearTimeout(debounceTimer)
+})
 </script>
 
 <template>
@@ -206,13 +338,13 @@ function toggleId(id: number) {
         </div>
       </div>
 
-      <!-- 4. 动态 TMDB 数据源多选 -->
+      <!-- 4. 动态 TMDB 数据源多选（热门 Top + 服务端实时检索） -->
       <div v-else-if="field.source">
         <div
-          v-if="mergedOptions.length === 0"
+          v-if="showBackfillHint"
           class="rounded-lg border border-amber-500/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-200/90 leading-relaxed flex flex-wrap items-center justify-between gap-2"
         >
-          <span>当前暂无本地可选数据，需先补齐 TMDB 扩展信息后才可在此勾选。</span>
+          <span>当前暂无可选热门数据，可直接输入名称实时检索全库，或先补齐 TMDB 扩展信息。</span>
           <div class="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -231,16 +363,45 @@ function toggleId(id: number) {
             </button>
           </div>
         </div>
-        <div v-else class="rounded-xl border border-slate-700/90 bg-slate-950 p-2 space-y-2">
-          <input
-            v-if="mergedOptions.length > 6"
-            v-model="filterQuery"
-            type="search"
-            :aria-label="`筛选${field.label}`"
-            placeholder="输入名称筛选…"
-            class="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
-          />
-          <div v-if="filteredOptions.length" class="max-h-36 overflow-y-auto space-y-1 pr-1">
+
+        <div class="rounded-xl border border-slate-700/90 bg-slate-950 p-2 space-y-2">
+          <!-- 已选项 -->
+          <div v-if="selectedOptions.length" class="flex flex-wrap gap-1.5">
+            <span
+              v-for="opt in selectedOptions"
+              :key="opt.id"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-950/50 border border-emerald-500/35 text-xs text-emerald-200"
+            >
+              <span class="truncate max-w-[14rem]" :title="opt.name">{{ opt.name }}</span>
+              <button
+                type="button"
+                :aria-label="`移除 ${opt.name}`"
+                @click="toggleId(opt.id)"
+                class="cursor-pointer text-emerald-300/70 hover:text-rose-300 leading-none"
+              >
+                <X class="w-3 h-3" aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+
+          <!-- 搜索框 -->
+          <div class="relative">
+            <Search class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+            <input
+              v-model="filterQuery"
+              type="search"
+              :aria-label="`检索${field.label}`"
+              placeholder="搜索名称（全库实时检索，中英文皆可）…"
+              class="w-full pl-8 pr-8 py-1.5 rounded-lg bg-slate-900 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+            <Loader2
+              v-if="searching"
+              class="w-3.5 h-3.5 text-emerald-400 animate-spin absolute right-2.5 top-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            />
+          </div>
+
+          <div class="max-h-40 overflow-y-auto space-y-1 pr-1">
             <label
               v-for="option in filteredOptions"
               :key="option.id"
@@ -252,10 +413,18 @@ function toggleId(id: number) {
                 @change="toggleId(option.id)"
                 class="rounded bg-slate-900 border-slate-700 cursor-pointer"
               />
-              <span class="truncate">{{ option.name }}</span>
+              <span class="truncate flex-1" :title="option.name">{{ option.name }}</span>
+              <span
+                v-if="option.count != null"
+                class="text-[10px] text-slate-500 tabular-nums shrink-0"
+              >
+                {{ formatCount(option.count) }} 部
+              </span>
             </label>
+            <p v-if="!filteredOptions.length && !searching" class="text-xs text-slate-500 px-1 py-2 text-center">
+              {{ filterQuery.trim() ? `未找到匹配「${filterQuery}」的选项` : '暂无可选项' }}
+            </p>
           </div>
-          <p v-else class="text-xs text-slate-500 px-1 py-2 text-center">未找到匹配「{{ filterQuery }}」的选项</p>
         </div>
       </div>
 
@@ -275,6 +444,14 @@ function toggleId(id: number) {
 
       <span v-if="field.help" class="block text-[11px] leading-relaxed text-slate-400">
         {{ field.help }}
+      </span>
+      <span
+        v-if="coveragePercent"
+        class="block text-[11px] leading-relaxed"
+        :class="coveragePercent.percent < 50 ? 'text-amber-300/85' : 'text-slate-400'"
+      >
+        当前库覆盖率 {{ coveragePercent.percent }}%（{{ coveragePercent.hit.toLocaleString() }} / {{ coveragePercent.total.toLocaleString() }} 部），
+        无此字段的作品不会被命中。
       </span>
     </div>
 

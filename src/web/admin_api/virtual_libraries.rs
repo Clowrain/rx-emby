@@ -1,5 +1,7 @@
+use super::users::lock_view_permissions;
 use super::smart_view_bundle::{
-    build_smart_view_export_zip, dynamic_cover_label, is_custom_cover_key,
+    build_smart_view_export_zip, default_audience, dynamic_cover_label, is_custom_cover_key,
+    normalize_audience,
     parse_and_validate_import_bundle, ExportableView,
 };
 use crate::{
@@ -20,32 +22,135 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, path::Path as FsPath, sync::Arc};
 
-type EnabledVlibsCache = moka::future::Cache<String, Vec<(i32, String, Value)>>;
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FacetKind {
+    Networks,
+    Companies,
+    Collections,
+    Keywords,
+    Directors,
+    Cast,
+    WatchProviders,
+}
 
-async fn load_smart_view_facet(db: &sqlx::PgPool, expression: &str) -> Result<Value, String> {
+impl FacetKind {
+    fn expression(&self) -> &'static str {
+        match self {
+            Self::Networks => "m.tmdb_metadata->'networks'",
+            Self::Companies => "m.tmdb_metadata->'production_companies'",
+            Self::Collections => "jsonb_build_array(m.tmdb_metadata->'collection')",
+            Self::Keywords => "m.tmdb_metadata->'keyword_items'",
+            Self::Directors => "m.tmdb_metadata->'directors'",
+            Self::Cast => "m.tmdb_metadata->'cast'",
+            Self::WatchProviders => "m.tmdb_metadata->'watch_providers'",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct FacetSearchQuery {
+    kind: FacetKind,
+    q: Option<String>,
+    ids: Option<String>,
+    limit: Option<i64>,
+}
+
+pub(super) async fn search_smart_view_facets(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FacetSearchQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let ids = query
+        .ids
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            value
+                .split(',')
+                .map(|id| id.trim().parse::<i32>())
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "ids 必须为逗号分隔的整数".to_string()))?;
+    let pattern = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+    let items = load_smart_view_facet(
+        &state.db,
+        query.kind,
+        pattern.as_deref(),
+        ids.as_deref(),
+        query.limit.unwrap_or(50).clamp(1, 100),
+    )
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok(Json(json!({"items": items})))
+}
+
+async fn load_smart_view_facet(
+    db: &sqlx::PgPool,
+    kind: FacetKind,
+    pattern: Option<&str>,
+    ids: Option<&[i32]>,
+    limit: i64,
+) -> Result<Value, String> {
+    let expression = kind.expression();
     let sql = format!(
-        "SELECT DISTINCT (v->>'id')::int AS id, v->>'name' AS name FROM media_works m CROSS JOIN LATERAL jsonb_array_elements(COALESCE({},'[]')) v WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE) AND m.metadata_version >= 2 AND v->>'id' IS NOT NULL ORDER BY name,id LIMIT 500",
-        expression
+        r#"
+        SELECT (v->>'id')::int AS id, MIN(v->>'name') AS name, COUNT(DISTINCT m.id) AS count
+        FROM media_works m
+        CROSS JOIN LATERAL jsonb_array_elements(COALESCE({expression}, '[]')) v
+        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+          AND NULLIF(BTRIM(v->>'id'), '') IS NOT NULL
+          AND NULLIF(BTRIM(v->>'name'), '') IS NOT NULL
+          AND ($2::int[] IS NULL OR NULLIF(BTRIM(v->>'id'), '')::int = ANY($2))
+        GROUP BY (v->>'id')::int
+        HAVING $1::text IS NULL OR bool_or(v->>'name' ILIKE $1)
+        ORDER BY count DESC, name ASC, id ASC
+        LIMIT $3
+        "#
     );
-    let rows: Vec<(i32, String)> = sqlx::query_as(&sql)
+    let rows: Vec<(i32, String, i64)> = sqlx::query_as(&sql)
+        .bind(pattern)
+        .bind(ids)
+        .bind(limit)
         .fetch_all(db)
         .await
         .map_err(|error| error.to_string())?;
     Ok(json!(rows
         .into_iter()
-        .map(|(id, name)| json!({"id": id, "name": name}))
+        .map(|(id, name, count)| json!({"id": id, "name": name, "count": count}))
         .collect::<Vec<_>>()))
 }
 
 async fn load_smart_view_metadata_stats(db: &sqlx::PgPool) -> Result<Value, String> {
-    let stats: (i64, i64, i64, i64) = sqlx::query_as("SELECT COUNT(*), COUNT(*) FILTER(WHERE m.metadata_version>=2), COUNT(*) FILTER(WHERE m.metadata_refresh_requested), COUNT(*) FILTER(WHERE m.metadata_refresh_requested AND m.metadata_retry_count>=3) FROM media_works m WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)")
-        .fetch_one(db)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(json!({"total": stats.0, "enriched": stats.1, "queued": stats.2, "failed": stats.3}))
+    sqlx::query_scalar(
+        r#"
+        SELECT jsonb_build_object(
+            'total', COUNT(*),
+            'enriched', COUNT(*) FILTER (WHERE m.metadata_version >= 2),
+            'queued', COUNT(*) FILTER (WHERE m.metadata_refresh_requested),
+            'failed', COUNT(*) FILTER (WHERE m.metadata_refresh_requested AND m.metadata_retry_count >= 3),
+            'coverage', jsonb_build_object(
+                'watch_providers', COUNT(*) FILTER (WHERE m.tmdb_metadata->'watch_providers'->0 IS NOT NULL),
+                'keywords', COUNT(*) FILTER (WHERE m.tmdb_metadata->'keyword_items'->0 IS NOT NULL),
+                'certifications', COUNT(*) FILTER (WHERE m.tmdb_metadata->'certifications'->0 IS NOT NULL),
+                'release_stages', COUNT(*) FILTER (WHERE m.tmdb_metadata->'release_stages'->0 IS NOT NULL)
+            )
+        )
+        FROM media_works m
+        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+        "#,
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|error| error.to_string())
 }
 
-fn invalidate_enabled_vlibs_cache(cache: &EnabledVlibsCache) {
+fn invalidate_enabled_vlibs_cache<T: Clone + Send + Sync + 'static>(cache: &moka::future::Cache<String, T>) {
     cache.invalidate_all();
 }
 
@@ -75,14 +180,21 @@ struct VirtualLibDbRow {
     filter_rules: Value,
     is_enabled: bool,
     cover_image: Option<String>,
+    audience: Vec<String>,
+    hidden_user_ids: Vec<String>,
 }
+
+const VIRTUAL_LIBRARY_FIELDS: &str =
+    "id, name, icon_type, sort_order, filter_rules, is_enabled, cover_image, audience,
+     ARRAY(SELECT h.user_id::text FROM user_hidden_views h
+           WHERE h.view_id = 'lib_vlib_' || v.id ORDER BY h.user_id) AS hidden_user_ids";
 
 pub(super) async fn list_virtual_libraries(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let rows: Vec<VirtualLibDbRow> = sqlx::query_as(
-        "SELECT id, name, icon_type, sort_order, filter_rules, is_enabled, cover_image FROM virtual_libraries ORDER BY sort_order ASC, id ASC",
-    )
+    let rows: Vec<VirtualLibDbRow> = sqlx::query_as(&format!(
+        "SELECT {VIRTUAL_LIBRARY_FIELDS} FROM virtual_libraries v ORDER BY sort_order, id",
+    ))
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -91,27 +203,7 @@ pub(super) async fn list_virtual_libraries(
     for (index, r) in rows.into_iter().enumerate() {
         let state = state.clone();
         tasks.spawn(async move {
-            let rule: VirtualLibraryRule =
-                serde_json::from_value(r.filter_rules.clone()).map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("视图 {} 规则损坏：{}", r.id, e),
-                    )
-                })?;
-            let matched_count = count_virtual_library_matches(&state, &rule)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let resolved_cover =
-                resolve_virtual_library_cover_key(r.cover_image.as_deref(), &r.name, &r.icon_type);
-            Ok::<(usize, Value), (StatusCode, String)>((
-                index,
-                json!({
-                    "id": r.id, "view_id": format!("lib_vlib_{}", r.id), "name": r.name,
-                    "icon_type": r.icon_type, "sort_order": r.sort_order, "filter_rules": rule,
-                    "is_enabled": r.is_enabled, "cover_image": r.cover_image,
-                    "resolved_cover": resolved_cover, "matched_count": matched_count
-                }),
-            ))
+            render_virtual_library(&state, r).await.map(|row| (index, row))
         });
     }
     let mut ordered = Vec::new();
@@ -125,6 +217,70 @@ pub(super) async fn list_virtual_libraries(
     Ok(Json(json!({ "libraries": libraries })))
 }
 
+async fn render_virtual_library(
+    state: &AppState,
+    r: VirtualLibDbRow,
+) -> Result<Value, (StatusCode, String)> {
+    let rule: VirtualLibraryRule =
+        serde_json::from_value(r.filter_rules.clone()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("视图 {} 规则损坏：{}", r.id, e),
+            )
+        })?;
+    let matched_count = count_virtual_library_matches(state, &rule)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let resolved_cover =
+        resolve_virtual_library_cover_key(r.cover_image.as_deref(), &r.name, &r.icon_type);
+    Ok(json!({
+        "id": r.id, "view_id": format!("lib_vlib_{}", r.id), "name": r.name,
+        "icon_type": r.icon_type, "sort_order": r.sort_order, "filter_rules": rule,
+        "is_enabled": r.is_enabled, "cover_image": r.cover_image,
+        "audience": r.audience, "hidden_user_ids": r.hidden_user_ids,
+        "resolved_cover": resolved_cover, "matched_count": matched_count
+    }))
+}
+
+pub(super) async fn get_virtual_library(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let row = sqlx::query_as(&format!(
+        "SELECT {VIRTUAL_LIBRARY_FIELDS} FROM virtual_libraries v WHERE id = $1",
+    ))
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .ok_or((StatusCode::NOT_FOUND, "智能视图不存在".to_string()))?;
+    render_virtual_library(&state, row).await.map(Json)
+}
+
+async fn update_audience(
+    db: &mut sqlx::PgConnection,
+    id: i32,
+    audience: &[String],
+) -> Result<(), sqlx::Error> {
+    let all_users = audience.iter().any(|id| id == "*");
+    sqlx::query(
+        "DELETE FROM user_hidden_views WHERE view_id = 'lib_vlib_' || $1::integer
+         AND (NOT $2 OR EXISTS (
+             SELECT 1 FROM virtual_libraries WHERE id = $1 AND NOT ('*' = ANY(audience))
+         ))",
+    )
+    .bind(id)
+    .bind(all_users)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("UPDATE virtual_libraries SET audience = $2 WHERE id = $1")
+        .bind(id)
+        .bind(audience)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub(super) struct SaveVirtualLibReq {
     id: Option<i32>,
@@ -133,6 +289,7 @@ pub(super) struct SaveVirtualLibReq {
     #[serde(default)]
     sort_order: i32,
     filter_rules: VirtualLibraryRule,
+    audience: Option<Vec<String>>,
     #[serde(default = "default_true")]
     is_enabled: bool,
     #[serde(default)]
@@ -173,6 +330,10 @@ pub(super) async fn save_virtual_library(
     validate_cover_image_value(cover_image.as_deref(), &custom_covers_dir)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+    let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    lock_view_permissions(&mut tx).await.map_err(db_error)?;
+    let audience = payload.audience.map(normalize_audience);
     let vlib_id = if let Some(vid) = payload.id {
         let result = sqlx::query(
             r#"
@@ -188,18 +349,21 @@ pub(super) async fn save_virtual_library(
         .bind(payload.is_enabled)
         .bind(&cover_image)
         .bind(vid)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         if result.rows_affected() == 0 {
             return Err((StatusCode::NOT_FOUND, "智能视图已被删除，请刷新列表".into()));
         }
+        if let Some(audience) = audience {
+            update_audience(&mut tx, vid, &audience).await.map_err(db_error)?;
+        }
         vid
     } else {
         sqlx::query_scalar(
             r#"
-            INSERT INTO virtual_libraries (name, icon_type, sort_order, filter_rules, is_enabled, cover_image)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO virtual_libraries (name, icon_type, sort_order, filter_rules, is_enabled, cover_image, audience)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id
             "#,
         )
@@ -209,14 +373,17 @@ pub(super) async fn save_virtual_library(
         .bind(&rules_json)
         .bind(payload.is_enabled)
         .bind(&cover_image)
-        .fetch_one(&state.db)
+        .bind(audience.unwrap_or_else(default_audience))
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
 
-    cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
+    tx.commit().await.map_err(db_error)?;
+    state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
     state.caches.admin_stats_cache.invalidate_all();
+    cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
     invalidate_vlib_image_meta(&state, vlib_id).await;
 
     Ok(Json(
@@ -275,7 +442,7 @@ pub(super) async fn export_virtual_libraries(
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, (StatusCode, String)> {
     let rows: Vec<VirtualLibDbRow> = sqlx::query_as(
-        "SELECT id, name, icon_type, sort_order, filter_rules, is_enabled, cover_image FROM virtual_libraries ORDER BY sort_order ASC, id ASC",
+        &format!("SELECT {VIRTUAL_LIBRARY_FIELDS} FROM virtual_libraries v ORDER BY sort_order, id"),
     )
     .fetch_all(&state.db)
     .await
@@ -289,6 +456,7 @@ pub(super) async fn export_virtual_libraries(
             icon_type: r.icon_type,
             sort_order: r.sort_order,
             is_enabled: r.is_enabled,
+            audience: r.audience,
             cover_image: r.cover_image,
             filter_rules: rule,
         });
@@ -353,6 +521,7 @@ pub(super) async fn preview_import_virtual_libraries(
             "icon_type": v.icon_type,
             "sort_order": v.sort_order,
             "is_enabled": v.is_enabled,
+            "audience": v.audience,
             "cover_image": v.cover_image,
             "cover_type": v.cover_type,
             "cover_label": v.cover_label,
@@ -431,8 +600,7 @@ pub(super) async fn apply_import_virtual_libraries(
         .begin()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    sqlx::query("SELECT pg_advisory_xact_lock(728314)")
-        .execute(&mut *tx)
+    lock_view_permissions(&mut tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -472,13 +640,16 @@ pub(super) async fn apply_import_virtual_libraries(
             .execute(&mut *tx)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            update_audience(&mut tx, existing_id, &v.audience)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             updated += 1;
             touched_ids.push(existing_id);
         } else {
             let new_id: i32 = sqlx::query_scalar(
                 r#"
-                INSERT INTO virtual_libraries (name, icon_type, sort_order, filter_rules, is_enabled, cover_image)
-                VALUES ($1, $2, $3, $4, $5, $6)
+                INSERT INTO virtual_libraries (name, icon_type, sort_order, filter_rules, is_enabled, cover_image, audience)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 RETURNING id
                 "#,
             )
@@ -488,6 +659,7 @@ pub(super) async fn apply_import_virtual_libraries(
             .bind(&rules_json)
             .bind(v.is_enabled)
             .bind(&v.cover_image)
+            .bind(&v.audience)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -505,11 +677,11 @@ pub(super) async fn apply_import_virtual_libraries(
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let grant_key = format!("lib_vlib_{}", old_id);
+                let view_id = format!("lib_vlib_{}", old_id);
                 sqlx::query(
-                    "UPDATE users SET allowed_categories = array_remove(allowed_categories, $1) WHERE $1 = ANY(allowed_categories)",
+                    "DELETE FROM user_hidden_views WHERE view_id = $1",
                 )
-                .bind(&grant_key)
+                .bind(&view_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -523,12 +695,10 @@ pub(super) async fn apply_import_virtual_libraries(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    if deleted > 0 {
-        state.caches.user_categories_cache.invalidate_all();
-    }
-    cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
+    state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
     state.caches.admin_stats_cache.invalidate_all();
+    cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
     for id in touched_ids {
         invalidate_vlib_image_meta(&state, id).await;
     }
@@ -560,28 +730,31 @@ pub(super) async fn delete_virtual_library(
         .begin()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    lock_view_permissions(&mut tx)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     sqlx::query("DELETE FROM virtual_libraries WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let grant_key = format!("lib_vlib_{}", id);
+    let view_id = format!("lib_vlib_{}", id);
     sqlx::query(
         r#"
-        UPDATE users
-        SET allowed_categories = array_remove(allowed_categories, $1)
-        WHERE $1 = ANY(allowed_categories)
+        DELETE FROM user_hidden_views WHERE view_id = $1
         "#,
     )
-    .bind(&grant_key)
+    .bind(&view_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    state.caches.user_categories_cache.invalidate_all();
+    state.caches.user_hidden_views_cache.invalidate_all();
+    invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.admin_stats_cache.invalidate_all();
 
     let cfg = state.config.load();
     let covers_dir = cfg.image_cache_dir.join("covers");
@@ -598,8 +771,6 @@ pub(super) async fn delete_virtual_library(
     }
 
     cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
-    invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
-    state.caches.admin_stats_cache.invalidate_all();
     invalidate_vlib_image_meta(&state, id).await;
 
     Ok(Json(json!({ "status": "ok", "message": "智能视图已删除" })))
@@ -721,13 +892,13 @@ pub(super) async fn smart_view_options(
         .try_get_with("smart_view_options".to_string(), async move {
             let (networks, companies, collections, keywords, directors, cast, watch_providers, metadata) =
                 tokio::try_join!(
-                    load_smart_view_facet(&db, "m.tmdb_metadata->'networks'"),
-                    load_smart_view_facet(&db, "m.tmdb_metadata->'production_companies'"),
-                    load_smart_view_facet(&db, "CASE WHEN m.tmdb_metadata->'collection'->>'id' IS NOT NULL THEN jsonb_build_array(m.tmdb_metadata->'collection') ELSE '[]'::jsonb END"),
-                    load_smart_view_facet(&db, "m.tmdb_metadata->'keyword_items'"),
-                    load_smart_view_facet(&db, "m.tmdb_metadata->'directors'"),
-                    load_smart_view_facet(&db, "m.tmdb_metadata->'cast'"),
-                    load_smart_view_facet(&db, "m.tmdb_metadata->'watch_providers'"),
+                    load_smart_view_facet(&db, FacetKind::Networks, None, None, 100),
+                    load_smart_view_facet(&db, FacetKind::Companies, None, None, 100),
+                    load_smart_view_facet(&db, FacetKind::Collections, None, None, 100),
+                    load_smart_view_facet(&db, FacetKind::Keywords, None, None, 100),
+                    load_smart_view_facet(&db, FacetKind::Directors, None, None, 100),
+                    load_smart_view_facet(&db, FacetKind::Cast, None, None, 100),
+                    load_smart_view_facet(&db, FacetKind::WatchProviders, None, None, 100),
                     load_smart_view_metadata_stats(&db),
                 )?;
             Ok::<_, String>(json!({

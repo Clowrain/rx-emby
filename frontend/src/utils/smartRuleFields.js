@@ -30,12 +30,19 @@ export const SMART_RULE_SECTIONS = [
     title: '语言、口碑与时长',
     fields: [
       { key: 'languages', label: '原始语言', shortLabel: '原始语言', presetOptions: LANGUAGE_OPTIONS, allowCustom: true, customPlaceholder: 'ISO代码如 pl', help: '作品原作语言（按 TMDB original_language 匹配）；本地配音请使用「资源标签」。' },
+      { key: 'exclude_languages', label: '排除原始语言', shortLabel: '排除语言', presetOptions: LANGUAGE_OPTIONS, allowCustom: true, customPlaceholder: 'ISO代码如 pl', help: '命中这些原始语言的作品将被排除。' },
       { key: 'spoken_languages', label: '对白语言', shortLabel: '对白语言', presetOptions: LANGUAGE_OPTIONS, allowCustom: true, customPlaceholder: 'ISO代码如 pl' },
       { key: 'min_votes', label: '最低投票人数', type: 'number', min: 0 },
       { key: 'runtime_min', label: '最短时长（分钟）', type: 'number', min: 0 },
       { key: 'runtime_max', label: '最长时长（分钟）', type: 'number', min: 0, help: '剧集按 TMDB 提供的单集常用时长筛选。' },
       { key: 'min_popularity', label: '最低热度', type: 'number', step: 0.1, min: 0 },
-      { key: 'sort_by', label: '默认结果排序（降序）', options: choices([['PremiereDate', '发行年份'], ['CommunityRating', '评分'], ['Popularity', '热度'], ['DateCreated', '入库时间'], ['SortName', '片名']]) }
+      { key: 'sort_by', label: '默认结果排序（降序）', options: choices([['PremiereDate', '发行年份'], ['CommunityRating', '评分'], ['Popularity', '热度'], ['DateCreated', '入库时间'], ['DateLastContentAdded', '最近更新（追更）'], ['SortName', '片名']]) }
+    ]
+  },
+  {
+    title: '更新与追更',
+    fields: [
+      { key: 'updated_within_days', label: '最近多少天有更新', shortLabel: '最近更新', type: 'number', min: 1, max: 36500, help: '按作品最近一次内容更新（追更 / 新集入库）时间筛选，适合做「近期追更」栏目。' }
     ]
   },
   {
@@ -59,7 +66,9 @@ export const SMART_RULE_SECTIONS = [
       { key: 'company_ids', label: '制作公司', source: 'companies' },
       { key: 'collection_ids', label: '电影合集', source: 'collections' },
       { key: 'has_collection', label: '是否属于电影合集', boolean: true, options: choices([['true', '属于某个合集'], ['false', '未归入合集']]) },
-      { key: 'keyword_ids', label: '题材关键词', source: 'keywords' },
+      { key: 'keyword_ids', label: '题材关键词', source: 'keywords', coverageKey: 'keywords' },
+      { key: 'keywords_all', label: '关键词全匹配', type: 'checkbox', checkboxLabel: '所选题材关键词必须全部满足' },
+      { key: 'exclude_keyword_ids', label: '排除题材关键词', source: 'keywords', coverageKey: 'keywords', help: '命中这些题材关键词的作品将被排除。' },
       { key: 'director_ids', label: '导演 / 创作者', source: 'directors' },
       { key: 'person_ids', label: '演员 / 导演 / 创作者', source: 'cast' }
     ]
@@ -69,10 +78,10 @@ export const SMART_RULE_SECTIONS = [
     fields: [
       { key: 'watch_region', label: '播放平台地区', options: COUNTRY_OPTIONS },
       { key: 'watch_types', label: '观看方式', singleList: true, options: choices([['flatrate', '订阅流媒体'], ['rent', '租赁'], ['buy', '购买']]) },
-      { key: 'watch_provider_ids', label: '可观看平台', source: 'watch_providers', help: '平台数据源自 JustWatch（TMDB Watch Providers）。' },
+      { key: 'watch_provider_ids', label: '可观看平台', source: 'watch_providers', coverageKey: 'watch_providers', help: '平台数据源自 JustWatch（TMDB Watch Providers）。' },
       { key: 'cert_region', label: '分级 / 发行地区', options: COUNTRY_OPTIONS },
-      { key: 'certifications', label: '内容分级', shortLabel: '分级', presetOptions: CERTIFICATION_OPTIONS, allowCustom: true, customPlaceholder: '其他分级如 18' },
-      { key: 'digital_within_days', label: '最近多少天数字发行（电影）', type: 'number', min: 1, max: 36500 }
+      { key: 'certifications', label: '内容分级', shortLabel: '分级', presetOptions: CERTIFICATION_OPTIONS, allowCustom: true, customPlaceholder: '其他分级如 18', coverageKey: 'certifications' },
+      { key: 'digital_within_days', label: '最近多少天数字发行（电影）', type: 'number', min: 1, max: 36500, coverageKey: 'release_stages' }
     ]
   },
   {

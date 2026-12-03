@@ -21,6 +21,8 @@ pub struct ExportableView {
     pub icon_type: String,
     pub sort_order: i32,
     pub is_enabled: bool,
+    #[serde(default = "default_audience")]
+    pub audience: Vec<String>,
     pub cover_image: Option<String>,
     pub filter_rules: VirtualLibraryRule,
 }
@@ -31,6 +33,7 @@ pub struct ValidatedImportView {
     pub icon_type: String,
     pub sort_order: i32,
     pub is_enabled: bool,
+    pub audience: Vec<String>,
     pub cover_image: Option<String>,
     pub cover_type: &'static str,
     pub cover_label: String,
@@ -53,6 +56,8 @@ struct RawImportView {
     sort_order: Option<i32>,
     #[serde(default = "default_true")]
     is_enabled: bool,
+    #[serde(default = "default_audience")]
+    audience: Vec<String>,
     #[serde(default)]
     cover_image: Option<String>,
     #[serde(default)]
@@ -68,6 +73,25 @@ struct RawImportManifest {
     #[serde(default)]
     exported_at: Option<String>,
     views: Vec<RawImportView>,
+}
+
+pub(super) fn default_audience() -> Vec<String> {
+    vec!["*".to_owned()]
+}
+
+pub(super) fn normalize_audience(audience: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for member in &audience {
+        let member = member.trim();
+        if member == "*" {
+            return default_audience();
+        }
+        if !member.is_empty() && seen.insert(member) {
+            normalized.push(member.to_owned());
+        }
+    }
+    normalized
 }
 
 fn default_true() -> bool {
@@ -376,6 +400,7 @@ pub fn parse_and_validate_import_bundle(
             icon_type,
             sort_order,
             is_enabled: item.is_enabled,
+            audience: normalize_audience(item.audience),
             cover_image,
             cover_type,
             cover_label,
@@ -524,7 +549,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 | | `categories` | string[] | 5 大推导分类：`["电影", "电视剧", "动漫", "纪录片", "综艺"]` |
 | | `keyword` | string | 匹配片名、原名或目录名关键词 |
 | | `search_overview` | bool | 配合 `keyword` 使用，`true` 时同时检索剧情简介 |
-| | `sort_by` | string | 默认降序排序：`"PremiereDate"`（发行年份）、`"CommunityRating"`（评分）、`"Popularity"`（热度）、`"DateCreated"`（入库时间）、`"SortName"`（片名） |
+| | `sort_by` | string | 默认降序排序：`"PremiereDate"`（发行年份）、`"CommunityRating"`（评分）、`"Popularity"`（热度）、`"DateCreated"`（入库时间）、`"DateLastContentAdded"`（内容更新时间）、`"SortName"`（片名） |
 | **2. 地区与流派** | `countries` | string[] | 制片国家/地区 ISO 代码，如 `["CN", "HK", "TW", "US", "JP", "KR", "GB", "FR"]` |
 | | `genres` | string[] | 流派中文名，如 `["剧情", "喜剧", "动作", "科幻", "悬疑", "犯罪", "动画", "奇幻", "爱情", "惊悚", "冒险", "家庭", "战争", "历史", "恐怖", "纪录"]` |
 | | `genre_ids` | int[] | TMDB 流派 ID 数组 |
@@ -536,6 +561,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 | | `min_votes` | int | 最低投票人数（如 `500` 或 `1000`，过滤冷门虚高片） |
 | | `min_popularity` | float | 最低 TMDB 热度值 |
 | | `languages` | string[] | 作品原作语言 ISO 639-1 代码，如 `["zh", "cn", "en", "ja", "ko", "fr", "de", "es", "th", "hi"]` |
+| | `exclude_languages` | string[] | 排除指定原作语言；缺少原作语言的作品保留 |
 | | `spoken_languages` | string[] | 对白语言 ISO 639-1 代码 |
 | **4. 时长与发行日期** | `runtime_min` / `runtime_max` | int | 最短 / 最长时长（分钟，非负整数） |
 | | `year_min` / `year_max` | int | 最早 / 最晚发行年份（如 `2024`） |
@@ -555,6 +581,8 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 | | `collection_ids` | int[] | 电影系列合集 TMDB ID（见第四节本地字典） |
 | | `has_collection` | bool | `true` 仅属于系列电影合集的作品；`false` 仅单部非合集电影 |
 | **7. 题材、主创与分级** | `keyword_ids` | int[] | 题材关键词 TMDB ID（见第四节本地字典） |
+| | `exclude_keyword_ids` | int[] | 排除命中任一指定题材关键词 ID 的作品 |
+| | `keywords_all` | bool | 为 `true` 时要求命中 `keyword_ids` 中的全部 ID，默认匹配任一 |
 | | `director_ids` | int[] | 导演 / 创作者 TMDB ID（见第四节本地字典） |
 | | `person_ids` | int[] | 演员 / 导演 / 创作者 TMDB ID（见第四节本地字典） |
 | | `watch_region` | string | 播放平台地区代码（如 `"US"`, `"HK"`, `"JP"`） |
@@ -564,6 +592,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 | | `certifications` | string[] | 内容分级，如 `["G", "PG", "PG-13", "R", "TV-G", "TV-14", "TV-MA", "IIA", "IIB", "III"]` |
 | **8. 本地版本与嵌套分组** | `version_tags` | string[] | 同一物理文件同时满足的版本标签：`["4K", "1080p", "REMUX", "HDR", "杜比视界", "Atmos", "国语", "粤语", "中字"]` |
 | | `added_within_days` | int | 最近 N 天内入库（`1` ～ `36500`） |
+| | `updated_within_days` | int | 最近 N 天有内容更新或追更（`1` ～ `36500`，按北京时间） |
 | | `any` | object[] | OR 条件子组数组（最多 3 层，每层最多 8 组），满足主条件后再满足 `any` 中任意一组 |
 
 ---

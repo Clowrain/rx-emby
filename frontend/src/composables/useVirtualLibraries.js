@@ -25,6 +25,7 @@ export function useVirtualLibraries(deps = {}) {
   const optionsLoaded = ref(false)
   const ruleOptions = ref({ networks: [], companies: [], collections: [], metadata: {} })
   const libraries = ref([])
+  const users = ref([])
   const coverBust = ref(Date.now())
 
   const modal = reactive({
@@ -37,6 +38,8 @@ export function useVirtualLibraries(deps = {}) {
     coverImage: '',
     sortOrder: 10,
     isEnabled: true,
+    audienceAll: true,
+    audienceUsers: [],
     rules: {}
   })
 
@@ -117,6 +120,14 @@ export function useVirtualLibraries(deps = {}) {
     }
   }
 
+  async function loadUsers() {
+    try {
+      users.value = (await api.listUsers()) || []
+    } catch (err) {
+      toast.error('加载用户列表失败：' + err.message)
+    }
+  }
+
   async function handleRefreshDynamicCovers() {
     if (refreshingCovers.value) return
     refreshingCovers.value = true
@@ -141,6 +152,9 @@ export function useVirtualLibraries(deps = {}) {
     modal.coverImage = item ? (item.cover_image || '') : ''
     modal.sortOrder = item ? item.sort_order : 10
     modal.isEnabled = item ? item.is_enabled : true
+    const audience = Array.isArray(item?.audience) ? item.audience : ['*']
+    modal.audienceAll = audience.includes('*')
+    modal.audienceUsers = modal.audienceAll ? [] : audience.map(String)
     modal.rules = JSON.parse(JSON.stringify(r))
     formError.value = ''
     previewCount.value = null
@@ -216,6 +230,7 @@ export function useVirtualLibraries(deps = {}) {
         cover_image: modal.coverImage || null,
         sort_order: Number(modal.sortOrder) || 0,
         is_enabled: modal.isEnabled,
+        audience: modal.audienceAll ? ['*'] : modal.audienceUsers.map(String),
         filter_rules: JSON.parse(JSON.stringify(modal.rules))
       })
       toast.success(res.message)
@@ -397,6 +412,7 @@ export function useVirtualLibraries(deps = {}) {
     optionsLoaded,
     ruleOptions,
     libraries,
+    users,
     coverBust,
     modal,
     importModal,
@@ -406,6 +422,7 @@ export function useVirtualLibraries(deps = {}) {
     needsMetadataBackfill,
     loadLibraries,
     loadRuleOptions,
+    loadUsers,
     handleRefreshDynamicCovers,
     openModal,
     openInfoModal,

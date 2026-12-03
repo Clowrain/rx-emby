@@ -17,6 +17,7 @@ pub struct VirtualLibraryRule {
     pub keyword: Option<String>,
     pub search_overview: bool,
     pub languages: Vec<String>,
+    pub exclude_languages: Vec<String>,
     pub min_votes: Option<i32>,
     pub runtime_min: Option<i32>,
     pub runtime_max: Option<i32>,
@@ -36,6 +37,7 @@ pub struct VirtualLibraryRule {
     pub premiered_before: Option<String>,
     pub premiered_within_days: Option<i32>,
     pub added_within_days: Option<i32>,
+    pub updated_within_days: Option<i32>,
     pub genres_all: bool,
     pub exclude_countries: Vec<String>,
     pub exclude_genres: Vec<String>,
@@ -45,6 +47,8 @@ pub struct VirtualLibraryRule {
     /// 第二阶段 TMDB 扩展字段与衍生条件
     pub spoken_languages: Vec<String>,
     pub keyword_ids: Vec<i32>,
+    pub exclude_keyword_ids: Vec<i32>,
+    pub keywords_all: bool,
     pub director_ids: Vec<i32>,
     pub person_ids: Vec<i32>,
     pub watch_region: Option<String>,
@@ -91,6 +95,11 @@ impl VirtualLibraryRule {
             if enabled {
                 add(format!("{column} = ANY(smart_texts({r}->'{field}'))"));
             }
+        }
+        if !self.exclude_languages.is_empty() {
+            add(format!(
+                "NOT (COALESCE(m.tmdb_metadata->>'original_language', '') = ANY(smart_texts({r}->'exclude_languages')))"
+            ));
         }
         for (field, enabled, column, helper, negated) in [
             (
@@ -290,6 +299,11 @@ impl VirtualLibraryRule {
                 "(m.created_at AT TIME ZONE 'Asia/Shanghai')::date BETWEEN {today}-(({r}->>'added_within_days')::int-1) AND {today}"
             ));
         }
+        if self.updated_within_days.is_some() {
+            add(format!(
+                "(m.updated_at AT TIME ZONE 'Asia/Shanghai')::date BETWEEN {today}-(({r}->>'updated_within_days')::int-1) AND {today}"
+            ));
+        }
         if !self.version_tags.is_empty() {
             add(format!(
                 "EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=m.id AND f.is_ignored=FALSE AND regexp_split_to_array(sf.version_tag, '\\s*·\\s*') @> smart_texts({r}->'version_tags'))"
@@ -300,8 +314,22 @@ impl VirtualLibraryRule {
                 "smart_texts(m.tmdb_metadata->'spoken_language_codes') && smart_texts({r}->'spoken_languages')"
             ));
         }
+        if self.keywords_all && !self.keyword_ids.is_empty() {
+            add(format!(
+                "m.tmdb_metadata->'keyword_items' @> (SELECT jsonb_agg(jsonb_build_object('id', id)) FROM jsonb_array_elements({r}->'keyword_ids') id)"
+            ));
+        }
+        if !self.exclude_keyword_ids.is_empty() {
+            add(format!(
+                "NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'keyword_items','[]')) v WHERE v->>'id'=ANY(smart_texts({r}->'exclude_keyword_ids')))"
+            ));
+        }
         for (field, column, enabled) in [
-            ("keyword_ids", "keyword_items", !self.keyword_ids.is_empty()),
+            (
+                "keyword_ids",
+                "keyword_items",
+                !self.keywords_all && !self.keyword_ids.is_empty(),
+            ),
             ("director_ids", "directors", !self.director_ids.is_empty()),
         ] {
             if enabled {
@@ -422,6 +450,7 @@ impl VirtualLibraryRule {
                 "CommunityRating",
                 "Popularity",
                 "DateCreated",
+                "DateLastContentAdded",
                 "SortName",
             ]
             .contains(&s)
@@ -463,6 +492,9 @@ impl VirtualLibraryRule {
                 .added_within_days
                 .is_some_and(|v| !(1..=36500).contains(&v))
             || self
+                .updated_within_days
+                .is_some_and(|v| !(1..=36500).contains(&v))
+            || self
                 .digital_within_days
                 .is_some_and(|v| !(1..=36500).contains(&v))
             || self
@@ -487,6 +519,7 @@ impl VirtualLibraryRule {
             &self.company_ids,
             &self.collection_ids,
             &self.keyword_ids,
+            &self.exclude_keyword_ids,
             &self.director_ids,
             &self.person_ids,
             &self.watch_provider_ids,
@@ -501,6 +534,7 @@ impl VirtualLibraryRule {
             &self.networks,
             &self.genres,
             &self.languages,
+            &self.exclude_languages,
             &self.statuses,
             &self.tv_types,
             &self.exclude_countries,
@@ -532,7 +566,8 @@ impl VirtualLibraryRule {
     }
 }
 
-pub fn can_access_view(cats: Option<&[String]>, id: &str, name: &str) -> bool {
+#[cfg(test)]
+fn can_access_view(cats: Option<&[String]>, id: &str, name: &str) -> bool {
     cats.is_none_or(|values| {
         values
             .iter()

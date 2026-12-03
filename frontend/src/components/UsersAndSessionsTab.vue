@@ -45,7 +45,7 @@
             <span>用户账号与访问权限</span>
           </h2>
           <p class="text-xs text-slate-400 mt-0.5">
-            支持为家庭成员或儿童账号配置独立密码与可见媒体库分类范围（如儿童账号仅勾选「动漫」「纪录片」）。
+            管理员与普通用户均可配置「不可见视图」：勾选后该用户登录客户端将不再看到对应媒体库或智能视图。
           </p>
         </div>
         <button
@@ -60,7 +60,7 @@
       <div tabindex="0" role="region" aria-labelledby="users-table-heading" class="table-wrapper">
         <table
           class="w-full text-sm text-left"
-          style="--label-2: '角色权限'; --label-3: '认证策略'; --label-4: '授权可见分类'; --label-5: '续播与收藏'; --label-6: '操作'"
+          style="--label-2: '角色权限'; --label-3: '认证策略'; --label-4: '隐藏的视图'; --label-5: '续播与收藏'; --label-6: '操作'"
         >
           <caption class="visually-hidden">用户账号与访问权限</caption>
           <thead class="bg-[#090d16] text-xs text-slate-400 border-b border-slate-800">
@@ -68,7 +68,7 @@
               <th scope="col" class="px-6 py-3.5 font-semibold whitespace-nowrap">账号名称</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">角色权限</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">认证策略</th>
-              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">授权可见的媒体分类</th>
+              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">隐藏的视图（该用户不可见）</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">续播历史 / 收藏</th>
               <th scope="col" class="px-6 py-3.5 font-semibold whitespace-nowrap text-right">操作</th>
             </tr>
@@ -114,12 +114,29 @@
               </td>
               <td class="px-4 py-3.5 text-xs">
                 <span
-                  v-for="c in u.allowed_categories || []"
-                  :key="c"
-                  class="inline-block mr-1.5 mb-1 px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700/80 text-slate-200 whitespace-nowrap"
+                  v-if="!(u.hidden_views || []).length"
+                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-950/40 border border-emerald-500/30 text-emerald-300 whitespace-nowrap"
                 >
-                  {{ c === '*' ? '全部媒体库' : c === 'vlib_*' ? '所有智能视图' : c }}
+                  <Eye class="w-3 h-3" aria-hidden="true" />
+                  <span>全部视图可见</span>
                 </span>
+                <template v-else>
+                  <span
+                    v-for="(v, idx) in (u.hidden_views || []).slice(0, 3)"
+                    :key="v"
+                    class="inline-block mr-1.5 mb-1 px-2 py-0.5 rounded-md bg-rose-950/40 border border-rose-500/30 text-rose-200 whitespace-nowrap"
+                    :title="`该用户看不到：${viewLabel(v)}`"
+                  >
+                    {{ viewLabel(v) }}
+                  </span>
+                  <span
+                    v-if="(u.hidden_views || []).length > 3"
+                    class="inline-block mr-1.5 mb-1 px-1.5 py-0.5 rounded-md bg-slate-900 border border-slate-700/80 text-slate-400 whitespace-nowrap tabular-nums"
+                    :title="(u.hidden_views || []).slice(3).map(viewLabel).join('、')"
+                  >
+                    +{{ (u.hidden_views || []).length - 3 }}
+                  </span>
+                </template>
               </td>
               <td class="px-4 py-3.5 text-xs font-mono text-slate-300 tabular-nums whitespace-nowrap">
                 {{ u.history_count }} 条进度 · {{ u.favorite_count }} 收藏
@@ -218,11 +235,11 @@
       class="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-4"
       @click.self="modal.visible = false"
     >
-      <div class="card p-6 rounded-2xl max-w-md w-full space-y-4">
+      <div class="card p-6 rounded-2xl max-w-lg w-full space-y-4 max-h-[90dvh] overflow-y-auto overscroll-contain">
         <div class="flex items-center justify-between border-b border-slate-800 pb-3">
           <h3 id="user-modal-title" class="text-base font-bold text-white flex items-center gap-2">
             <UserPlus class="w-4 h-4 text-emerald-400" aria-hidden="true" />
-            <span>{{ modal.id ? '编辑用户账号与分类权限' : '创建家庭成员账号' }}</span>
+            <span>{{ modal.id ? '编辑用户账号与视图可见性' : '创建家庭成员账号' }}</span>
           </h3>
           <button
             type="button"
@@ -270,26 +287,62 @@
               授予系统管理员权限（拥有全库访问权）
             </label>
           </div>
-          <fieldset class="space-y-1.5">
-            <legend class="block text-slate-300">
-              允许访问的媒体库分类（若勾选特定分类，将取消「全部不限」）
-            </legend>
-            <div class="grid grid-cols-2 gap-2 bg-slate-950/80 p-3.5 rounded-xl border border-slate-800 text-xs">
-              <label
-                v-for="opt in categoryOptions"
-                :key="opt.value"
-                class="flex items-center gap-2 cursor-pointer"
-                :class="opt.wide ? 'col-span-2' : ''"
+          <fieldset class="space-y-2">
+            <legend class="block text-slate-300">该用户不可见的视图（勾选即隐藏）</legend>
+            <p class="text-[11px] leading-relaxed text-slate-500">
+              未勾选的视图默认对{{ modal.isAdmin ? '该管理员' : '该用户' }}可见；管理员与普通用户均可配置隐藏范围。
+            </p>
+
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-semibold text-slate-400">基本视图（默认全部可见）</div>
+              <div class="grid grid-cols-2 gap-2 bg-slate-950/80 p-3 rounded-xl border border-slate-800">
+                <label
+                  v-for="opt in baseViewOptions"
+                  :key="opt.value"
+                  class="flex items-center gap-2 cursor-pointer"
+                >
+                  <input type="checkbox" :value="opt.value" v-model="modal.hiddenViews" />
+                  <component :is="opt.icon" class="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                  <span class="text-slate-200">{{ opt.label }}</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-semibold text-slate-400">智能视图</span>
+                <span v-if="!smartViewOptions.length" class="text-[11px] text-slate-500">暂无智能视图</span>
+              </div>
+              <div
+                v-if="smartViewOptions.length"
+                class="grid grid-cols-1 gap-2 bg-slate-950/80 p-3 rounded-xl border border-slate-800 max-h-56 overflow-y-auto"
               >
-                <input
-                  type="checkbox"
-                  :value="opt.value"
-                  v-model="modal.allowedCategories"
-                  @change="onCategoryChange(opt.value)"
-                />
-                <component :is="opt.icon" class="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-                <span class="text-slate-200">{{ opt.label }}</span>
-              </label>
+                <label
+                  v-for="opt in smartViewOptions"
+                  :key="opt.value"
+                  class="flex items-center gap-2 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    :value="opt.value"
+                    v-model="modal.hiddenViews"
+                  />
+                  <span class="text-slate-200 truncate">{{ opt.label }}</span>
+                  <span
+                    v-if="!opt.enabled"
+                    class="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-400 shrink-0"
+                  >
+                    已停用
+                  </span>
+                  <span
+                    v-if="opt.assigned"
+                    class="px-1.5 py-0.5 rounded bg-indigo-950/60 border border-indigo-500/30 text-[10px] text-indigo-300 shrink-0"
+                    title="该视图仅开放给指定用户，未在此列表中的用户默认不可见"
+                  >
+                    指定用户开放
+                  </span>
+                </label>
+              </div>
             </div>
           </fieldset>
         </div>
@@ -316,7 +369,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import {
   Activity,
   RefreshCw,
@@ -332,7 +385,7 @@ import {
   Trash2,
   KeyRound,
   X,
-  LayoutGrid,
+  Eye,
   Film,
   Tv,
   Sparkles,
@@ -347,16 +400,36 @@ const confirmModal = useConfirm()
 const activeTab = ref('users')
 const users = ref([])
 const tokens = ref([])
+const virtualLibraries = ref([])
 
-const categoryOptions = [
-  { value: '*', label: '全部媒体库（不限）', icon: LayoutGrid },
-  { value: '电影', label: '电影', icon: Film },
-  { value: '电视剧', label: '电视剧', icon: Tv },
-  { value: '动漫', label: '动漫', icon: Sparkles },
-  { value: '纪录片', label: '纪录片', icon: Globe },
-  { value: '综艺', label: '综艺', icon: Mic },
-  { value: 'vlib_*', label: '允许访问所有智能视图', icon: Sparkles, wide: true }
+const baseViewOptions = [
+  { value: 'lib_movie', label: '电影', icon: Film },
+  { value: 'lib_tv', label: '电视剧', icon: Tv },
+  { value: 'lib_anime', label: '动漫', icon: Sparkles },
+  { value: 'lib_doc', label: '纪录片', icon: Globe },
+  { value: 'lib_variety', label: '综艺', icon: Mic }
 ]
+
+const smartViewOptions = computed(() =>
+  virtualLibraries.value.map(v => ({
+    value: v.view_id || `lib_vlib_${v.id}`,
+    label: v.name,
+    enabled: !!v.is_enabled,
+    assigned: Array.isArray(v.audience) && !v.audience.includes('*')
+  }))
+)
+
+const viewLabelMap = computed(() => {
+  const map = new Map(baseViewOptions.map(o => [o.value, o.label]))
+  for (const v of virtualLibraries.value) {
+    map.set(v.view_id || `lib_vlib_${v.id}`, v.name)
+  }
+  return map
+})
+
+function viewLabel(viewId) {
+  return viewLabelMap.value.get(viewId) || viewId
+}
 
 const modal = reactive({
   visible: false,
@@ -364,6 +437,7 @@ const modal = reactive({
   username: '',
   password: '',
   isAdmin: false,
+  hiddenViews: [],
   allowedCategories: ['*']
 })
 
@@ -377,26 +451,25 @@ async function loadAll() {
   }
 }
 
+async function loadViews() {
+  try {
+    const data = await adminApi.listVirtualLibraries()
+    virtualLibraries.value = data.libraries || []
+  } catch (err) {
+    toast.error('加载智能视图失败：' + err.message)
+  }
+}
+
 function openModal(u = null) {
   modal.id = u ? u.id : null
   modal.username = u ? u.username : ''
   modal.password = ''
   modal.isAdmin = u ? u.is_admin : false
-  modal.allowedCategories = u ? [...(u.allowed_categories || ['*'])] : ['*']
+  modal.hiddenViews = u
+    ? [...(u.hidden_views || [])]
+    : smartViewOptions.value.filter(view => view.assigned).map(view => view.value)
+  modal.allowedCategories = u ? [...(u.allowed_categories || [])] : ['*']
   modal.visible = true
-}
-
-function onCategoryChange(changedVal) {
-  if (changedVal === '*') {
-    if (modal.allowedCategories.includes('*')) {
-      modal.allowedCategories = ['*']
-    } else if (modal.allowedCategories.length === 0) {
-      modal.allowedCategories = ['*']
-    }
-    return
-  }
-  const filtered = modal.allowedCategories.filter(v => v !== '*')
-  modal.allowedCategories = filtered.length > 0 ? filtered : ['*']
 }
 
 async function submitUser() {
@@ -409,11 +482,13 @@ async function submitUser() {
       username: modal.username.trim(),
       password: modal.password !== '' ? modal.password : null,
       is_admin: modal.isAdmin,
-      allowed_categories: modal.allowedCategories.length ? modal.allowedCategories : ['*']
+      allowed_categories: modal.allowedCategories.length ? modal.allowedCategories : ['*'],
+      hidden_views: [...modal.hiddenViews]
     })
     toast.success(res.message)
     modal.visible = false
     await loadAll()
+    await loadViews()
   } catch (err) {
     toast.error('保存账号失败：' + err.message)
   }
@@ -453,5 +528,8 @@ async function handleRevokeToken(t) {
   }
 }
 
-onMounted(loadAll)
+onMounted(() => {
+  loadAll()
+  loadViews()
+})
 </script>

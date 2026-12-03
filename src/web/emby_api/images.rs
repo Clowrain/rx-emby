@@ -183,11 +183,7 @@ async fn get_item_image_inner(
 
     // 基础分类封面（内嵌资源 / 自定义配置 / 动态自动封面 / 拼接封面）
     if let Some(base_cat) = base_library_category(&item_id) {
-        let auth = resolve_auth_context(&state, &headers, api_key).await?;
-        let allowed = super::views::get_user_allowed_categories(&state, &auth.user_id).await?;
-        if !crate::smart_views::can_access_view(allowed.as_deref(), &item_id, base_cat) {
-            return Err((StatusCode::FORBIDDEN, "无权访问该媒体库".into()));
-        }
+        resolve_auth_context(&state, &headers, api_key).await?;
         let custom_cover: Option<String> =
             sqlx::query_scalar("SELECT config_value FROM system_configs WHERE config_key = $1")
                 .bind(format!("base_lib_cover:{}", item_id))
@@ -233,7 +229,7 @@ async fn get_item_image_inner(
             .parse::<i32>()
             .map_err(|_| (StatusCode::BAD_REQUEST, "无效的智能视图 ID".to_string()))?;
 
-        let auth = resolve_auth_context(&state, &headers, api_key).await?;
+        resolve_auth_context(&state, &headers, api_key).await?;
 
         let row: Option<(String, String, Option<String>, serde_json::Value)> = sqlx::query_as(
             "SELECT name, icon_type, cover_image, filter_rules FROM virtual_libraries WHERE id = $1 AND is_enabled = TRUE",
@@ -246,16 +242,6 @@ async fn get_item_image_inner(
         let Some((vname, icon_type, cover_image, rules_val)) = row else {
             return Err((StatusCode::NOT_FOUND, "智能视图不存在".to_string()));
         };
-
-        if !crate::smart_views::can_access_view(
-            super::views::get_user_allowed_categories(&state, &auth.user_id)
-                .await?
-                .as_deref(),
-            &item_id,
-            &vname,
-        ) {
-            return Err((StatusCode::FORBIDDEN, "无权访问该智能视图".into()));
-        }
 
         let custom_cover = cover_image
             .as_deref()
@@ -752,6 +738,13 @@ pub(super) async fn fetch_virtual_library_top_media_images(
     rule: &VirtualLibraryRule,
     limit: i64,
 ) -> Vec<(Option<String>, Option<String>)> {
+    let order_by = if rule.sort_by.as_deref() == Some("DateLastContentAdded") {
+        "m.updated_at DESC"
+    } else {
+        "COALESCE(NULLIF(m.premiered_at, ''),
+            CASE WHEN m.year IS NOT NULL THEN m.year::text || '-01-01' ELSE NULL END
+        ) DESC NULLS LAST"
+    };
     match sqlx::query_as(&format!(
         r#"
         SELECT m.backdrop_path, m.poster_path
@@ -762,10 +755,7 @@ pub(super) async fn fetch_virtual_library_top_media_images(
         )
           AND (m.backdrop_path IS NOT NULL OR m.poster_path IS NOT NULL)
           AND $1::jsonb IS NOT NULL AND {}
-        ORDER BY COALESCE(
-            NULLIF(m.premiered_at, ''),
-            CASE WHEN m.year IS NOT NULL THEN m.year::text || '-01-01' ELSE NULL END
-        ) DESC NULLS LAST, m.rating DESC, m.id DESC
+        ORDER BY {order_by}, m.rating DESC, m.id DESC
         LIMIT $2
         "#,
         rule.sql_predicate("$1::jsonb")

@@ -350,7 +350,7 @@ async fn get_item_detail_inner(
     if crate::web::emby_api::views::base_library_category(item_id).is_some()
         || item_id.starts_with("lib_vlib_")
     {
-        return get_view_detail(state, user_id, &cfg.server_id, item_id).await;
+        return get_view_detail(state, &cfg.server_id, item_id).await;
     }
 
     Err((StatusCode::NOT_FOUND, "未知资源标识".to_string()))
@@ -446,6 +446,7 @@ async fn get_season_detail(
     Ok(obj)
 }
 
+#[cfg(test)]
 fn ensure_base_library_access(
     category: &str,
     allowed_categories: Option<&[String]>,
@@ -463,13 +464,10 @@ fn ensure_base_library_access(
 /// `lib_*` / `lib_vlib_*` 根条目详情（CollectionFolder）
 async fn get_view_detail(
     state: &AppState,
-    user_id: &str,
     server_id: &str,
     item_id: &str,
 ) -> Result<Value, (StatusCode, String)> {
     if let Some(cat) = crate::web::emby_api::views::base_library_category(item_id) {
-        let allowed_categories = get_user_allowed_categories(state, user_id).await?;
-        ensure_base_library_access(cat, allowed_categories.as_deref())?;
         let collection_type = match item_id {
             "lib_movie" | "lib_doc" => "movies",
             _ => "tvshows",
@@ -498,13 +496,6 @@ async fn get_view_detail(
     let Some((name, icon_type, rules)) = row else {
         return Err((StatusCode::NOT_FOUND, "智能视图不存在或已停用".to_string()));
     };
-    let allowed_cats = get_user_allowed_categories(state, user_id).await?;
-    if !can_access_view(allowed_cats.as_deref(), item_id, &name) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "没有该智能视图的访问权限".to_string(),
-        ));
-    }
     let rule: VirtualLibraryRule = serde_json::from_value(rules).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,

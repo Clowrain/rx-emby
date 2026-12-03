@@ -204,9 +204,7 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
         }
     }
 
-    // 视图授权独立于基础分类；获得某个视图权限即可访问其匹配内容。
     let access_scope = crate::web::emby_api::views::user_access_scope(state, user_id).await?;
-    let allowed_user_cats = access_scope.allowed_categories.as_deref();
     let mut vlib_rule: Option<VirtualLibraryRule> = None;
     if let Some(pid) = q
         .parent_id
@@ -218,19 +216,16 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
             .unwrap_or(pid)
             .parse::<i32>()
             .map_err(|_| (StatusCode::BAD_REQUEST, "无效的智能视图 ID".into()))?;
-        let row: Option<(String, Value)> = sqlx::query_as(
-            "SELECT name, filter_rules FROM virtual_libraries WHERE id=$1 AND is_enabled=TRUE",
+        let row: Option<Value> = sqlx::query_scalar(
+            "SELECT filter_rules FROM virtual_libraries WHERE id=$1 AND is_enabled=TRUE",
         )
         .bind(vid)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let Some((name, rules)) = row else {
+        let Some(rules) = row else {
             return Err((StatusCode::NOT_FOUND, "智能视图不存在或已停用".into()));
         };
-        if !can_access_view(allowed_user_cats, pid, &name) {
-            return Err((StatusCode::FORBIDDEN, "没有该智能视图的访问权限".into()));
-        }
         let rule: VirtualLibraryRule = serde_json::from_value(rules).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -241,18 +236,6 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         vlib_rule = Some(rule);
     }
-    if access_scope.has_no_access() {
-        return crate::web::emby_api::playlists::merge_discovery_page(
-            state,
-            user_id,
-            json!({"Items":[], "TotalRecordCount":0,"StartIndex":offset}),
-            type_set.contains("Playlist") && merge_discovery,
-            type_set.contains("BoxSet") && merge_discovery,
-            q,
-        )
-        .await;
-    }
-
     let rule_json = vlib_rule
         .as_ref()
         .map(serde_json::to_value)
@@ -313,11 +296,12 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
     let explicit_ids = parse_explicit_work_ids(q.ids.as_deref());
 
     // 4. 组装排序规则（完整支持逗号分隔多字段 SortBy 与 SortOrder）
-    let sort_key = q
+    let requested_sort = q
         .sort_by
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let sort_key = requested_sort
         .or_else(|| vlib_rule.as_ref().and_then(|r| r.sort_by.as_deref()))
         .unwrap_or("");
     let sort_by_popularity = sort_key
@@ -415,8 +399,12 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
 
     // DatePlayed / PlayCount 排序子查询需要 user_id：预占下一个参数编号
     let user_param = sql.next_param();
-    let (order_clause, user_uses) =
-        build_emby_order_clause(sort_key, q.sort_order.as_deref(), Some(&user_param));
+    let sort_order = if requested_sort.is_none() && sort_key == "DateLastContentAdded" {
+        None
+    } else {
+        q.sort_order.as_deref()
+    };
+    let (order_clause, user_uses) = build_emby_order_clause(sort_key, sort_order, Some(&user_param));
     sql.push(&order_clause);
     if user_uses > 0 {
         let _ = sql.bind(user_id.to_string())?;

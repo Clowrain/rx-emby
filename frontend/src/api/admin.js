@@ -337,6 +337,13 @@ export const adminApi = {
     return requestJson('/api/admin/virtual_libraries')
   },
   smartViewOptions() { return requestJson('/api/admin/virtual_libraries/options') },
+  searchSmartViewFacets(params = {}) {
+    const query = new URLSearchParams({ kind: params.kind })
+    if (params.q) query.set('q', params.q)
+    if (params.ids) query.set('ids', params.ids)
+    if (params.limit != null) query.set('limit', String(params.limit))
+    return requestJson(`/api/admin/virtual_libraries/facet_search?${query.toString()}`)
+  },
   previewSmartView(rules) {
     return requestJson('/api/admin/virtual_libraries/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rules) })
   },
@@ -409,6 +416,10 @@ export const adminApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     })
+  },
+  async listUsers() {
+    const data = await requestJson('/api/admin/users')
+    return data.users || []
   },
   deleteUser(uid) {
     return requestJson(`/api/admin/users/${encodeURIComponent(uid)}`, { method: 'DELETE' })

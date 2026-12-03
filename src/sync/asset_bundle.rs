@@ -12,6 +12,8 @@ pub struct AssetBundle {
     pub work_episodes: Vec<Value>,
     pub users: Vec<Value>,
     pub virtual_libraries: Vec<Value>,
+    #[serde(default)]
+    pub user_hidden_views: Option<Vec<Value>>,
     pub play_histories: Vec<Value>,
     pub user_favorites: Vec<Value>,
     pub collections: Vec<Value>,
@@ -52,13 +54,14 @@ pub struct AssetImportReport {
 }
 
 impl AssetBundle {
-    fn tables(&self) -> [(&'static str, &[Value]); 13] {
+    fn tables(&self) -> [(&'static str, &[Value]); 14] {
         [
             ("media_works", &self.media_works),
             ("work_seasons", &self.work_seasons),
             ("work_episodes", &self.work_episodes),
             ("users", &self.users),
             ("virtual_libraries", &self.virtual_libraries),
+            ("user_hidden_views", self.user_hidden_views.as_deref().unwrap_or_default()),
             ("play_histories", &self.play_histories),
             ("user_favorites", &self.user_favorites),
             ("collections", &self.collections),
@@ -97,6 +100,11 @@ pub async fn export_asset_bundle(db: &PgPool) -> Result<AssetBundle> {
         work_episodes: rows(&mut tx, "work_episodes").await?,
         users: rows(&mut tx, "users").await?,
         virtual_libraries: rows(&mut tx, "virtual_libraries").await?,
+        user_hidden_views: Some(sqlx::query_scalar(
+            "SELECT to_jsonb(h) FROM user_hidden_views h ORDER BY user_id, view_id",
+        )
+        .fetch_all(&mut *tx)
+        .await?),
         play_histories: rows(&mut tx, "play_histories").await?,
         user_favorites: rows(&mut tx, "user_favorites").await?,
         collections: rows(&mut tx, "collections").await?,
@@ -351,6 +359,9 @@ pub async fn apply_import_asset_bundle(
     reset_sync_tables: bool,
 ) -> Result<AssetImportReport> {
     let mut tx = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(728314)")
+        .execute(&mut *tx)
+        .await?;
     if reset_sync_tables {
         sqlx::query("LOCK TABLE sync_files, sync_folders IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *tx)
@@ -547,8 +558,41 @@ pub async fn apply_import_asset_bundle(
         library_matches,
     )
     .await?;
+    let base_views = ["lib_movie", "lib_tv", "lib_anime", "lib_doc", "lib_variety"];
+    let mut imported_view_ids: Vec<String> = base_views.iter().map(|id| (*id).to_owned()).collect();
+    let mut release_hides = Vec::new();
+    for row in &mut libraries {
+        let view_id = format!("lib_vlib_{}", id(row, "id")?);
+        let audience = match row.get("audience") {
+            None => vec!["*".to_owned()],
+            Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+                .context("无效的智能视图 audience")?,
+        };
+        let mapped = if audience.iter().any(|member| member == "*") {
+            vec!["*".to_owned()]
+        } else {
+            release_hides.push(view_id.clone());
+            let mut seen = HashSet::new();
+            audience.iter().filter_map(|source| users.get(source))
+                .filter(|target| seen.insert((*target).clone())).cloned().collect()
+        };
+        row["audience"] = json!(mapped);
+        imported_view_ids.push(view_id);
+    }
+    let target_library_ids: Vec<i64> = library_ids.values().copied().collect();
+    sqlx::query(
+        "DELETE FROM user_hidden_views WHERE view_id = ANY($1)
+         OR view_id IN (
+             SELECT 'lib_vlib_' || id FROM virtual_libraries
+             WHERE id = ANY($2::bigint[]) AND NOT ('*' = ANY(audience))
+         )",
+    )
+    .bind(&release_hides)
+    .bind(&target_library_ids)
+    .execute(&mut *tx)
+    .await?;
     let view_fields =
-        "name,icon_type,sort_order,filter_rules,is_enabled,cover_image,cover_revision";
+        "name,icon_type,sort_order,filter_rules,is_enabled,cover_image,cover_revision,audience";
     imported.insert(
         "virtual_libraries",
         upsert(
@@ -561,6 +605,71 @@ pub async fn apply_import_asset_bundle(
         )
         .await?,
     );
+
+    if let Some(hidden_views) = &bundle.user_hidden_views {
+        let mut hidden_views = hidden_views.clone();
+        for row in &mut hidden_views {
+            remap_user(row)?;
+            let view_id = row["view_id"].as_str().context("无效的隐藏视图 ID")?;
+            if let Some(source) = view_id.strip_prefix("lib_vlib_") {
+                let target = target_id(&library_ids, source.parse()?, "view_id")?;
+                row["view_id"] = json!(format!("lib_vlib_{target}"));
+            } else {
+                ensure!(base_views.contains(&view_id), "未知的隐藏视图 {view_id}");
+            }
+        }
+        let target_users: Vec<&str> = users.values().map(String::as_str).collect();
+        sqlx::query("DELETE FROM user_hidden_views WHERE user_id = ANY($1) AND view_id = ANY($2)")
+            .bind(&target_users)
+            .bind(&imported_view_ids)
+            .execute(&mut *tx)
+            .await?;
+        imported.insert(
+            "user_hidden_views",
+            upsert(
+                &mut tx,
+                "user_hidden_views",
+                &hidden_views,
+                "user_id,view_id",
+                "(user_id,view_id)",
+                "",
+            )
+            .await?,
+        );
+    } else {
+        let target_users: Vec<&str> = users.values().map(String::as_str).collect();
+        let legacy_view_ids: HashMap<String, String> = library_ids
+            .iter()
+            .map(|(source, target)| (format!("lib_vlib_{source}"), format!("lib_vlib_{target}")))
+            .collect();
+        let result = sqlx::query(
+            "INSERT INTO user_hidden_views (user_id, view_id)
+             SELECT u.id, v.view_id
+             FROM users u
+             CROSS JOIN (
+                 SELECT view_id, name, FALSE AS smart
+                 FROM (VALUES ('lib_movie', '电影'), ('lib_tv', '电视剧'), ('lib_anime', '动漫'),
+                              ('lib_doc', '纪录片'), ('lib_variety', '综艺')) AS base(view_id, name)
+                 UNION ALL
+                 SELECT 'lib_vlib_' || id, name, TRUE FROM virtual_libraries
+             ) v
+             WHERE u.id = ANY($1)
+               AND NOT u.is_admin
+               AND NOT ('*' = ANY(u.allowed_categories))
+               AND NOT (v.name = ANY(u.allowed_categories)
+                        OR (v.smart AND 'vlib_*' = ANY(u.allowed_categories))
+                        OR EXISTS (
+                            SELECT 1 FROM unnest(u.allowed_categories) AS c(category)
+                            WHERE v.view_id = COALESCE($2::jsonb ->> c.category, c.category)
+                        ))
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&target_users)
+        .bind(sqlx::types::Json(&legacy_view_ids))
+        .execute(&mut *tx)
+        .await?;
+        imported.insert("user_hidden_views", result.rows_affected());
+    }
 
     for (table, rows, suffix, fields) in [
         (

@@ -9,6 +9,7 @@ import {
   dynamicCoverLabel,
   isCustomCover,
   isDynamicCover,
+  audienceSummary,
   ruleBadges
 } from '../utils/smartViewLabels.js'
 
@@ -32,6 +33,7 @@ const {
   optionsLoaded,
   ruleOptions,
   libraries,
+  users,
   coverBust,
   modal,
   importModal,
@@ -41,6 +43,7 @@ const {
   needsMetadataBackfill,
   loadLibraries,
   loadRuleOptions,
+  loadUsers,
   handleRefreshDynamicCovers,
   openModal,
   openInfoModal,
@@ -67,6 +70,7 @@ function handleScrapeCompleted() {
 onMounted(() => {
   loadLibraries()
   loadRuleOptions()
+  loadUsers()
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('rx-scrape-task-completed', handleScrapeCompleted)
   }
@@ -263,16 +267,31 @@ onUnmounted(() => {
                     </div>
                   </div>
                 </div>
-                <div
-                  class="shrink-0 px-2 py-0.5 rounded-lg border text-[11px] font-mono font-bold tabular-nums"
-                  :class="
-                    Number(v.matched_count || 0) === 0
-                      ? 'bg-amber-950/25 border-amber-500/30 text-amber-300'
-                      : 'bg-slate-950/80 border-slate-800/80 text-emerald-400'
-                  "
-                  :title="Number(v.matched_count || 0) === 0 ? '当前暂无匹配影视，请检查筛选规则或先补齐扩展信息' : undefined"
-                >
-                  {{ Number(v.matched_count || 0).toLocaleString() }} 部
+                <div class="flex flex-col items-end gap-1 shrink-0">
+                  <div
+                    class="px-2 py-0.5 rounded-lg border text-[11px] font-mono font-bold tabular-nums"
+                    :class="
+                      Number(v.matched_count || 0) === 0
+                        ? 'bg-amber-950/25 border-amber-500/30 text-amber-300'
+                        : 'bg-slate-950/80 border-slate-800/80 text-emerald-400'
+                    "
+                    :title="Number(v.matched_count || 0) === 0 ? '当前暂无匹配影视，请检查筛选规则或先补齐扩展信息' : undefined"
+                  >
+                    {{ Number(v.matched_count || 0).toLocaleString() }} 部
+                  </div>
+                  <span
+                    class="px-2 py-0.5 rounded-md border text-[10px] font-medium whitespace-nowrap"
+                    :class="
+                      audienceSummary(v, users).tone === 'all'
+                        ? 'bg-slate-950/80 border-slate-800/80 text-slate-300'
+                        : audienceSummary(v, users).tone === 'limited'
+                          ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                          : 'bg-amber-950/25 border-amber-500/30 text-amber-300'
+                    "
+                    :title="audienceSummary(v, users).note || audienceSummary(v, users).label"
+                  >
+                    {{ audienceSummary(v, users).label }}<template v-if="audienceSummary(v, users).note"> · {{ audienceSummary(v, users).note }}</template>
+                  </span>
                 </div>
               </div>
             </div>
@@ -317,6 +336,7 @@ onUnmounted(() => {
     <VirtualLibraryFormModal
       :modal="modal"
       :rule-options="ruleOptions"
+      :users="users"
       :needs-metadata-backfill="needsMetadataBackfill"
       :backfilling="backfilling"
       :saving="saving"

@@ -61,7 +61,7 @@ export function formatLanguages(list) {
 export function resolveOptionNames(ruleOptions, sourceKey, ids) {
   const list = ruleOptions?.[sourceKey] || []
   const map = new Map(list.map(o => [o.id, o.name]))
-  return ids.map(id => map.get(id) || `#${id}`).join('、')
+  return ids.map(id => map.get(id) || facetOptionName(sourceKey, id) || `#${id}`).join('、')
 }
 
 const STATUS_LABELS = {
@@ -77,6 +77,7 @@ const SORT_LABELS = {
   CommunityRating: '评分',
   Popularity: '热度',
   DateCreated: '入库时间',
+  DateLastContentAdded: '最近更新',
   SortName: '片名'
 }
 
@@ -85,10 +86,70 @@ const OPTION_BADGE_FIELDS = [
   ['company_ids', 'companies', '制作公司'],
   ['collection_ids', 'collections', '合集'],
   ['keyword_ids', 'keywords', '题材词'],
+  ['exclude_keyword_ids', 'keywords', '排除题材'],
   ['director_ids', 'directors', '导演'],
   ['person_ids', 'cast', '演职员'],
   ['watch_provider_ids', 'watch_providers', '观看平台']
 ]
+
+/** 智能视图 Facet 名称缓存：编辑已有视图时用 facet_search 回填 Top 100 之外的 ID。 */
+export const facetNameCache = new Map()
+
+export function rememberFacetNames(source, items) {
+  if (!source || !Array.isArray(items)) return
+  let cache = facetNameCache.get(source)
+  if (!cache) {
+    cache = new Map()
+    facetNameCache.set(source, cache)
+  }
+  for (const item of items) {
+    if (item && item.id != null && item.name) cache.set(Number(item.id), item.name)
+  }
+}
+
+export function mergeFacetOptions(source, items) {
+  if (!source) return []
+  let cache = facetNameCache.get(source)
+  if (!cache) {
+    cache = new Map()
+    facetNameCache.set(source, cache)
+  }
+  const result = []
+  const seen = new Set()
+  for (const item of items || []) {
+    if (!item || item.id == null) continue
+    const name = item.name || cache.get(Number(item.id))
+    if (!name) continue
+    cache.set(Number(item.id), name)
+    result.push({ id: Number(item.id), name, count: item.count })
+    seen.add(Number(item.id))
+  }
+  return result
+}
+
+export function facetOptionName(source, id) {
+  return facetNameCache.get(source)?.get(Number(id)) || ''
+}
+
+/** 智能视图开放范围摘要：全员 / 指定用户 / 暂未开放，附隐藏人数提示。 */
+export function audienceSummary(lib = {}, users = []) {
+  const audience = Array.isArray(lib.audience) ? lib.audience : ['*']
+  const hiddenCount = (lib.hidden_user_ids || []).length
+  if (audience.includes('*')) {
+    return {
+      label: '全员可见',
+      note: hiddenCount > 0 ? `${hiddenCount} 人已隐藏` : '',
+      tone: 'all'
+    }
+  }
+  const ids = audience.filter(id => id && id !== '*')
+  if (ids.length === 0) {
+    return { label: '暂未开放', note: '未对任何用户展示', tone: 'none' }
+  }
+  const nameMap = new Map((users || []).map(u => [String(u.id), u.username]))
+  const names = ids.map(id => nameMap.get(String(id)) || id)
+  return { label: `仅开放 ${ids.length} 人`, note: names.join('、'), tone: 'limited' }
+}
 
 export function ruleBadges(r = {}, ruleOptions = {}) {
   const badges = []
@@ -106,6 +167,9 @@ export function ruleBadges(r = {}, ruleOptions = {}) {
   if (r.keyword) badges.push(`关键词："${r.keyword}"`)
   if (r.search_overview) badges.push('含剧情简介检索')
   if (r.languages?.length) badges.push(`语言：${formatLanguages(r.languages)}`)
+  if (r.exclude_languages?.length) badges.push(`排除语言：${formatLanguages(r.exclude_languages)}`)
+  if (r.updated_within_days != null) badges.push(`近 ${r.updated_within_days} 天有更新`)
+  if (r.keywords_all) badges.push('关键词全匹配')
   if (r.spoken_languages?.length) badges.push(`对白：${formatLanguages(r.spoken_languages)}`)
   if (r.min_votes != null) badges.push(`投票 ≥ ${r.min_votes}`)
   if (r.statuses?.length) {

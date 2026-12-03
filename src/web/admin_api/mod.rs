@@ -208,6 +208,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             get(virtual_libraries::smart_view_options),
         )
         .route(
+            "/api/admin/virtual_libraries/facet_search",
+            get(virtual_libraries::search_smart_view_facets),
+        )
+        .route(
             "/api/admin/virtual_libraries/preview",
             post(virtual_libraries::preview_smart_view),
         )
@@ -231,7 +235,8 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route(
             "/api/admin/virtual_libraries/:id",
-            delete(virtual_libraries::delete_virtual_library),
+            get(virtual_libraries::get_virtual_library)
+                .delete(virtual_libraries::delete_virtual_library),
         )
         .route(
             "/api/admin/base_libraries/covers",

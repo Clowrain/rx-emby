@@ -10,6 +10,7 @@ use sha2::Digest;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[cfg(test)]
 async fn invalidate_user_categories_cache(
     cache: &moka::future::Cache<String, Option<Vec<String>>>,
     uid: &str,
@@ -17,9 +18,50 @@ async fn invalidate_user_categories_cache(
     cache.invalidate(uid).await;
 }
 
-async fn invalidate_user_permission_caches(state: &AppState, uid: &str, tokens: &[String]) {
-    crate::web::emby_api::invalidate_token_cache(state, tokens).await;
-    invalidate_user_categories_cache(&state.caches.user_categories_cache, uid).await;
+pub(super) async fn lock_view_permissions(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(728314)")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn sync_hidden_views(
+    db: &mut sqlx::PgConnection,
+    uid: &str,
+    hidden: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE virtual_libraries
+         SET audience = CASE
+             WHEN ('lib_vlib_' || id) = ANY($2) THEN array_remove(audience, $1)
+             ELSE array_append(array_remove(audience, $1), $1)
+         END
+         WHERE NOT ('*' = ANY(audience))
+           AND (NOT (('lib_vlib_' || id) = ANY($2)) OR $1 = ANY(audience))",
+    )
+    .bind(uid)
+    .bind(hidden)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM user_hidden_views WHERE user_id = $1")
+        .bind(uid)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO user_hidden_views (user_id, view_id)
+         SELECT $1, view_id FROM (
+             VALUES ('lib_movie'), ('lib_tv'), ('lib_anime'), ('lib_doc'), ('lib_variety')
+         ) base(view_id)
+         WHERE view_id = ANY($2)
+         UNION ALL
+         SELECT $1, 'lib_vlib_' || id FROM virtual_libraries
+         WHERE '*' = ANY(audience) AND ('lib_vlib_' || id) = ANY($2)",
+    )
+    .bind(uid)
+    .bind(hidden)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -29,6 +71,7 @@ struct AdminUserRow {
     has_password: bool,
     is_admin: bool,
     allowed_categories: Vec<String>,
+    hidden_views: Vec<String>,
     created_at: chrono::DateTime<chrono::Utc>,
     history_count: i64,
     favorite_count: i64,
@@ -53,6 +96,13 @@ pub(super) async fn list_users_and_sessions(
         SELECT u.id, u.username,
                (u.password_hash <> '') AS has_password,
                u.is_admin, u.allowed_categories, u.created_at,
+               ARRAY(
+                   SELECT h.view_id::text FROM user_hidden_views h WHERE h.user_id = u.id
+                   UNION
+                   SELECT 'lib_vlib_' || v.id FROM virtual_libraries v
+                   WHERE NOT ('*' = ANY(v.audience) OR u.id = ANY(v.audience))
+                   ORDER BY 1
+               ) AS hidden_views,
                (SELECT COUNT(*) FROM play_histories ph WHERE ph.user_id = u.id) AS history_count,
                (SELECT COUNT(*) FROM user_favorites uf WHERE uf.user_id = u.id) AS favorite_count
         FROM users u
@@ -189,6 +239,7 @@ pub(super) struct SaveUserReq {
     is_admin: bool,
     #[serde(default)]
     allowed_categories: Vec<String>,
+    hidden_views: Option<Vec<String>>,
 }
 
 pub(super) async fn save_user(
@@ -217,83 +268,79 @@ pub(super) async fn save_user(
         payload.allowed_categories
     };
 
-    if let Some(uid) = payload.id.as_deref().filter(|s| !s.is_empty()) {
-        let was_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1")
-            .bind(uid)
-            .fetch_optional(&state.db)
+    let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let password_hash = match payload.password {
+        Some(password) => Some(crate::web::password::hash_password_blocking(password).await?),
+        None => None,
+    };
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    lock_view_permissions(&mut tx).await.map_err(db_error)?;
+
+    let (uid, revoke_sessions, tokens) = if let Some(uid) = payload.id.filter(|s| !s.is_empty()) {
+        let was_admin: bool = sqlx::query_scalar("SELECT is_admin FROM users WHERE id = $1 FOR UPDATE")
+            .bind(&uid)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(db_error)?
             .ok_or((StatusCode::NOT_FOUND, "用户不存在".to_string()))?;
-        if let Some(pw) = payload.password.as_deref() {
-            let pw_hash = crate::web::password::hash_password_blocking(pw.to_owned()).await?;
-            sqlx::query(
-                "UPDATE users SET username = $1, password_hash = $2, is_admin = $3, allowed_categories = $4 WHERE id = $5",
-            )
-            .bind(uname)
-            .bind(&pw_hash)
-            .bind(payload.is_admin)
-            .bind(&cats)
-            .bind(uid)
-            .execute(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        sqlx::query(
+            "UPDATE users SET username = $1, password_hash = COALESCE($2, password_hash),
+                              is_admin = $3, allowed_categories = $4 WHERE id = $5",
+        )
+        .bind(uname)
+        .bind(password_hash.as_deref())
+        .bind(payload.is_admin)
+        .bind(&cats)
+        .bind(&uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+        let revoke_sessions = password_hash.is_some() || (was_admin && !payload.is_admin);
+        let tokens_query = if revoke_sessions {
+            "DELETE FROM access_tokens WHERE user_id = $1 RETURNING token"
         } else {
-            sqlx::query(
-                "UPDATE users SET username = $1, is_admin = $2, allowed_categories = $3 WHERE id = $4",
-            )
-            .bind(uname)
-            .bind(payload.is_admin)
-            .bind(&cats)
-            .bind(uid)
-            .execute(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        }
-        let revoke_sessions = payload.password.is_some() || (was_admin && !payload.is_admin);
-        if revoke_sessions {
-            let tokens: Vec<String> =
-                sqlx::query_scalar("DELETE FROM access_tokens WHERE user_id = $1 RETURNING token")
-                    .bind(uid)
-                    .fetch_all(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            invalidate_user_permission_caches(&state, uid, &tokens).await;
-            state.sessions.retain(|_, session| session.user_id != uid);
-            state
-                .session_hub
-                .broadcast(Some(uid), "Sessions", json!([]));
-        } else {
-            state.caches.user_categories_cache.invalidate(uid).await;
-            let tokens: Vec<String> =
-                sqlx::query_scalar("SELECT token FROM access_tokens WHERE user_id = $1")
-                    .bind(uid)
-                    .fetch_all(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            for token in tokens {
-                state.caches.token_user_cache.invalidate(&token).await;
-            }
-        }
-    } else {
-        let new_id = Uuid::new_v4().simple().to_string()[..16].to_string();
-        let pw = match payload.password {
-            Some(password) => crate::web::password::hash_password_blocking(password).await?,
-            None => String::new(),
+            "SELECT token FROM access_tokens WHERE user_id = $1"
         };
+        let tokens: Vec<String> = sqlx::query_scalar(tokens_query)
+            .bind(&uid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        (uid, revoke_sessions, tokens)
+    } else {
+        let uid = Uuid::new_v4().simple().to_string()[..16].to_string();
         sqlx::query(
             "INSERT INTO users (id, username, password_hash, is_admin, allowed_categories) VALUES ($1, $2, $3, $4, $5)",
         )
-        .bind(&new_id)
+        .bind(&uid)
         .bind(uname)
-        .bind(&pw)
+        .bind(password_hash.unwrap_or_default())
         .bind(payload.is_admin)
         .bind(&cats)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("创建用户失败: {}", e)))?;
+        (uid, false, Vec::new())
+    };
+    if let Some(hidden) = payload.hidden_views {
+        sync_hidden_views(&mut tx, &uid, &hidden).await.map_err(db_error)?;
+    }
+    tx.commit().await.map_err(db_error)?;
+
+    state.caches.enabled_vlibs_cache.invalidate_all();
+    state.caches.admin_stats_cache.invalidate_all();
+    state.caches.user_hidden_views_cache.invalidate(&uid).await;
+    if revoke_sessions {
+        crate::web::emby_api::invalidate_token_cache(&state, &tokens).await;
+        state.sessions.retain(|_, session| session.user_id != uid);
+        state.session_hub.broadcast(Some(&uid), "Sessions", json!([]));
+    } else {
+        for token in tokens {
+            state.caches.token_user_cache.invalidate(&token).await;
+        }
     }
 
-    state.caches.admin_stats_cache.invalidate_all();
 
     Ok(Json(
         json!({ "status": "ok", "message": "用户账号与权限配置已保存" }),
@@ -311,6 +358,10 @@ pub(super) async fn delete_user(
     let mut tx = state
         .db
         .begin()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    lock_view_permissions(&mut tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -340,6 +391,11 @@ pub(super) async fn delete_user(
         .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sqlx::query("UPDATE virtual_libraries SET audience = array_remove(audience, $1) WHERE $1 = ANY(audience)")
+        .bind(&uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -348,7 +404,9 @@ pub(super) async fn delete_user(
     for token in &user_tokens {
         state.client_capabilities.invalidate(token);
     }
-    invalidate_user_permission_caches(&state, &uid, &user_tokens).await;
+    state.caches.enabled_vlibs_cache.invalidate_all();
+    state.caches.user_hidden_views_cache.invalidate(&uid).await;
+    crate::web::emby_api::invalidate_token_cache(&state, &user_tokens).await;
     state
         .session_hub
         .broadcast(Some(&uid), "Sessions", json!([]));

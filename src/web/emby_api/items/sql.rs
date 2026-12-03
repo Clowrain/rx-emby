@@ -1,4 +1,4 @@
-pub(super) use crate::smart_views::{can_access_view, VirtualLibraryRule};
+pub(super) use crate::smart_views::VirtualLibraryRule;
 pub(super) use crate::state::{AppState, ScrapeTask};
 pub(super) use crate::web::emby_api::auth::{extract_emby_token, resolve_valid_user_id_with_query};
 pub(super) use crate::web::emby_api::ids::{
@@ -11,7 +11,7 @@ pub(super) use crate::web::emby_api::playback::{
 pub(super) use crate::web::emby_api::query::EmbyQuery as Query;
 pub(super) use crate::web::emby_api::sessions::{is_media_favorited, load_user_favorite_keys};
 pub(super) use crate::web::emby_api::views::{
-    get_user_allowed_categories, user_access_scope, UserAccessScope,
+    user_access_scope, UserAccessScope,
 };
 pub(super) use axum::{
     extract::{Path, State},

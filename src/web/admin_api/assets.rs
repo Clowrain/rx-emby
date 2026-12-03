@@ -111,6 +111,8 @@ pub(super) async fn apply_import_assets(
         **hash = None;
     }
     drop(memory_hash);
+    state.caches.enabled_vlibs_cache.invalidate_all();
+    state.caches.user_hidden_views_cache.invalidate_all();
 
     for key in ["overview", "smart_view_options"] {
         state

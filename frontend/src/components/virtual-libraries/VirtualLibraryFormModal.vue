@@ -14,12 +14,15 @@ export interface VirtualLibraryModalState {
   coverImage: string
   sortOrder: number
   isEnabled: boolean
+  audienceAll: boolean
+  audienceUsers: string[]
   rules: any
 }
 
 const props = defineProps<{
   modal: VirtualLibraryModalState
   ruleOptions: any
+  users?: any[]
   needsMetadataBackfill?: boolean
   backfilling?: boolean
   saving: boolean
@@ -44,6 +47,17 @@ const showInfoSection = computed(() =>
 const showRulesSection = computed(() =>
   props.modal.mode === 'rules' || (props.modal.mode === 'create' && props.modal.step === 2)
 )
+
+const limitedAudienceEmpty = computed(
+  () => !props.modal.audienceAll && props.modal.audienceUsers.length === 0
+)
+
+function toggleAudienceUser(id: string) {
+  const set = new Set(props.modal.audienceUsers)
+  if (set.has(id)) set.delete(id)
+  else set.add(id)
+  props.modal.audienceUsers = [...set]
+}
 </script>
 
 <template>
@@ -215,6 +229,74 @@ const showRulesSection = computed(() =>
           <label for="vlib-enabled-cb" class="text-xs text-slate-300 cursor-pointer">
             挂载到客户端首页
           </label>
+        </div>
+
+        <!-- 开放范围 -->
+        <div class="sm:col-span-2 space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-slate-300">开放范围</span>
+            <span class="text-[11px] text-slate-500">决定哪些用户能在客户端看到该视图</span>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              @click="modal.audienceAll = true"
+              class="cursor-pointer px-3 py-1.5 rounded-lg border text-[11px] font-medium transition-colors"
+              :class="
+                modal.audienceAll
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                  : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700'
+              "
+            >
+              所有用户
+            </button>
+            <button
+              type="button"
+              @click="modal.audienceAll = false"
+              class="cursor-pointer px-3 py-1.5 rounded-lg border text-[11px] font-medium transition-colors"
+              :class="
+                !modal.audienceAll
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                  : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700'
+              "
+            >
+              仅指定用户
+            </button>
+          </div>
+
+          <div v-if="!modal.audienceAll" class="space-y-2">
+            <div v-if="(users || []).length" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
+              <label
+                v-for="u in users"
+                :key="u.id"
+                class="flex items-center gap-2 px-2 py-1 rounded-lg border cursor-pointer transition-colors"
+                :class="
+                  modal.audienceUsers.includes(String(u.id))
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900/60 text-slate-300 hover:border-slate-700'
+                "
+              >
+                <input
+                  type="checkbox"
+                  :checked="modal.audienceUsers.includes(String(u.id))"
+                  @change="toggleAudienceUser(String(u.id))"
+                  class="rounded bg-slate-900 border-slate-700 cursor-pointer"
+                />
+                <span class="truncate">{{ u.username }}</span>
+                <span v-if="u.is_admin" class="text-[10px] text-slate-500 shrink-0">管理员</span>
+              </label>
+            </div>
+            <p v-else class="text-[11px] text-slate-500">暂无可选用户，请先在「用户账号与权限」中创建账号。</p>
+            <p
+              v-if="limitedAudienceEmpty"
+              class="rounded-lg border border-amber-500/25 bg-amber-950/20 px-2.5 py-1.5 text-[11px] text-amber-200/90"
+            >
+              当前未勾选任何用户，保存后该视图将暂不对任何用户展示（仍可在列表中随时调整）。
+            </p>
+          </div>
+          <p v-else class="text-[11px] text-slate-500">
+            所有用户默认可见，可在「用户账号与权限」中为个别用户隐藏该视图。
+          </p>
         </div>
       </div>
 

@@ -233,6 +233,16 @@ pub struct ScrapeScheduler {
     pub limiter: ArcSwap<SharedRateLimiter>,
 }
 
+#[derive(Clone, sqlx::FromRow)]
+pub struct EnabledVirtualLibrary {
+    pub id: i32,
+    pub name: String,
+    pub icon_type: String,
+    pub cover_image: Option<String>,
+    pub cover_revision: i64,
+    pub audience: Vec<String>,
+}
+
 pub struct CacheLayer {
     /// Key = "{path_hash}:{client_ua}", Value = 网盘直链 raw_url
     pub alist_direct_urls: Cache<String, String>,
@@ -266,10 +276,11 @@ pub struct CacheLayer {
     pub token_touch_debounce: Cache<String, ()>,
     /// 后台概览与统计短时缓存（避免频繁切换 Tab 反复触发全表聚合扫描）
     pub admin_stats_cache: Cache<String, serde_json::Value>,
-    /// 用户可访问分类缓存；None 表示管理员/通配 unrestricted，Some(empty) 表示没有分类。
+    #[cfg(test)]
     pub user_categories_cache: Cache<String, Option<Vec<String>>>,
+    pub user_hidden_views_cache: Cache<String, Vec<String>>,
     /// 启用的虚拟媒体库缓存（全局短 TTL）。
-    pub enabled_vlibs_cache: Cache<String, Vec<(i32, String, serde_json::Value)>>,
+    pub enabled_vlibs_cache: Cache<String, Vec<EnabledVirtualLibrary>>,
     /// 元数据标签反查映射缓存（prefix:col_expr -> (tag_id -> 原始名称)）。
     pub metadata_tag_map_cache: Cache<String, Arc<std::collections::HashMap<String, String>>>,
 }
@@ -291,7 +302,9 @@ impl CacheLayer {
         self.failed_login_attempts.run_pending_tasks().await;
         self.token_touch_debounce.run_pending_tasks().await;
         self.admin_stats_cache.run_pending_tasks().await;
+        #[cfg(test)]
         self.user_categories_cache.run_pending_tasks().await;
+        self.user_hidden_views_cache.run_pending_tasks().await;
         self.enabled_vlibs_cache.run_pending_tasks().await;
         self.metadata_tag_map_cache.run_pending_tasks().await;
     }
@@ -433,7 +446,7 @@ impl AppState {
             .time_to_live(Duration::from_secs(10))
             .build();
 
-        let user_categories_cache = Cache::builder()
+        let user_hidden_views_cache = Cache::builder()
             .max_capacity(2_000)
             .time_to_live(Duration::from_secs(60))
             .build();
@@ -480,7 +493,9 @@ impl AppState {
                 failed_login_attempts,
                 token_touch_debounce,
                 admin_stats_cache,
-                user_categories_cache,
+                #[cfg(test)]
+                user_categories_cache: Cache::new(16),
+                user_hidden_views_cache,
                 enabled_vlibs_cache,
                 metadata_tag_map_cache,
             },

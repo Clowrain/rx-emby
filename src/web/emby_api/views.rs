@@ -2,8 +2,8 @@ use super::auth::resolve_valid_user_id_with_query;
 use super::images::compute_cover_image_tag;
 use super::playback::PlaybackQuery;
 use super::query::EmbyQuery as Query;
-use crate::smart_views::{can_access_view, VirtualLibraryRule};
-use crate::state::AppState;
+use crate::smart_views::VirtualLibraryRule;
+use crate::state::{AppState, EnabledVirtualLibrary};
 use axum::{
     extract::{Path, State},
     http::HeaderMap,
@@ -31,36 +31,13 @@ impl UserAccessScope {
 }
 
 pub(crate) async fn user_access_scope(
-    state: &AppState,
-    user_id: &str,
+    _state: &AppState,
+    _user_id: &str,
 ) -> Result<Arc<UserAccessScope>, (axum::http::StatusCode, String)> {
-    let allowed_categories = get_user_allowed_categories(state, user_id).await?;
-    let rows = state
-        .caches
-        .enabled_vlibs_cache
-        .try_get_with("enabled".to_string(), async {
-            sqlx::query_as::<_, (i32, String, Value)>(
-                "SELECT id, name, filter_rules FROM virtual_libraries WHERE is_enabled = TRUE",
-            )
-            .fetch_all(&state.db)
-            .await
-        })
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let virtual_libraries = rows
-        .into_iter()
-        .filter_map(|(id, name, filter_rules)| {
-            can_access_view(
-                allowed_categories.as_deref(),
-                &format!("lib_vlib_{id}"),
-                &name,
-            )
-            .then_some(AccessibleVirtualLibrary { filter_rules })
-        })
-        .collect();
+    // Authentication is resolved by callers. View preferences only affect GetViews.
     Ok(Arc::new(UserAccessScope {
-        allowed_categories,
-        virtual_libraries,
+        allowed_categories: None,
+        virtual_libraries: Vec::new(),
     }))
 }
 
@@ -79,7 +56,19 @@ pub(super) async fn get_user_views(
     )
     .await?;
 
-    let allowed_cats = get_user_allowed_categories(&state, &user_id).await?;
+    let hidden_views = state
+        .caches
+        .user_hidden_views_cache
+        .try_get_with(user_id.clone(), async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT view_id FROM user_hidden_views WHERE user_id = $1",
+            )
+            .bind(&user_id)
+            .fetch_all(&state.db)
+            .await
+        })
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let base_libs = vec![
         ("lib_movie", "电影", "movies"),
@@ -108,10 +97,7 @@ pub(super) async fn get_user_views(
 
     let mut items: Vec<Value> = base_libs
         .into_iter()
-        .filter(|(id, name, _)| match &allowed_cats {
-            None => true,
-            Some(cats) => cats.iter().any(|c| c == "*" || c == name || c == id),
-        })
+        .filter(|(id, _, _)| !hidden_views.iter().any(|hidden| hidden == id))
         .map(|(id, name, ctype)| {
             let (cover, revision) = base_cover_map
                 .get(id)
@@ -131,20 +117,25 @@ pub(super) async fn get_user_views(
         .collect();
 
     // 追加已启用的自定义虚拟媒体库 (Smart Views)
-    let vlibs: Vec<(i32, String, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT id, name, icon_type, cover_image, cover_revision FROM virtual_libraries WHERE is_enabled = TRUE ORDER BY sort_order ASC, id ASC",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| {
-        tracing::warn!("查询虚拟媒体库列表失败: {}", e);
-        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-    })?;
+    let vlibs = state
+        .caches
+        .enabled_vlibs_cache
+        .try_get_with("enabled".to_string(), async {
+            sqlx::query_as::<_, EnabledVirtualLibrary>(
+                "SELECT id, name, icon_type, cover_image, cover_revision, audience
+                 FROM virtual_libraries WHERE is_enabled ORDER BY sort_order, id",
+            )
+            .fetch_all(&state.db)
+            .await
+        })
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    for (vid, vname, icon_type, cover_image, revision) in vlibs {
-        let view_id = format!("lib_vlib_{}", vid);
-        let allowed = can_access_view(allowed_cats.as_deref(), &view_id, &vname);
-        if !allowed {
+    for EnabledVirtualLibrary { id, name, icon_type, cover_image, cover_revision, audience } in vlibs {
+        let view_id = format!("lib_vlib_{id}");
+        if hidden_views.contains(&view_id)
+            || !audience.iter().any(|member| member == "*" || member == &user_id)
+        {
             continue;
         }
         let ctype = if icon_type == "movies" || icon_type == "movie" {
@@ -152,12 +143,12 @@ pub(super) async fn get_user_views(
         } else {
             "tvshows"
         };
-        let image_tag = compute_cover_image_tag(cover_image.as_deref(), revision);
+        let image_tag = compute_cover_image_tag(cover_image.as_deref(), cover_revision);
         // 视图仅投放 Primary：图片接口对视图的 Backdrop 与 Primary 返回同一资源，
         // 同时投放会诱发客户端冗余拉取
         items.push(json!({
             "Id": view_id,
-            "Name": vname,
+            "Name": name,
             "ServerId": cfg.server_id,
             "Type": "CollectionFolder",
             "CollectionType": ctype,
@@ -173,45 +164,7 @@ pub(super) async fn get_user_views(
     })))
 }
 
-/// 获取用户被允许访问的分类集合：`None` 代表不限权限（管理员或包含 `*`），`Some(vec)` 代表受限分类列表
-pub(super) async fn get_user_allowed_categories(
-    state: &AppState,
-    user_id: &str,
-) -> Result<Option<Vec<String>>, (axum::http::StatusCode, String)> {
-    state
-        .caches
-        .user_categories_cache
-        .try_get_with(user_id.to_owned(), async {
-            let row: Option<(bool, Vec<String>)> =
-                sqlx::query_as("SELECT is_admin, allowed_categories FROM users WHERE id = $1")
-                    .bind(user_id)
-                    .fetch_optional(&state.db)
-                    .await?;
-            let (is_admin, categories) = row.ok_or(sqlx::Error::RowNotFound)?;
-            Ok::<Option<Vec<String>>, sqlx::Error>(
-                if is_admin || categories.iter().any(|c| c == "*") {
-                    None
-                } else {
-                    Some(normalize_allowed_categories(categories))
-                },
-            )
-        })
-        .await
-        .map_err(|error| {
-            if matches!(error.as_ref(), sqlx::Error::RowNotFound) {
-                (
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    "用户不存在".to_string(),
-                )
-            } else {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    error.to_string(),
-                )
-            }
-        })
-}
-
+#[cfg(test)]
 fn normalize_allowed_categories(categories: Vec<String>) -> Vec<String> {
     let mut normalized = Vec::with_capacity(categories.len());
     for category in categories {
