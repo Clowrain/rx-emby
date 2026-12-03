@@ -16,6 +16,7 @@ export function useVirtualLibraries(deps = {}) {
   const backfilling = ref(false)
   const refreshingCovers = ref(false)
   const previewing = ref(false)
+  const reordering = ref(false)
   const togglingId = ref(null)
   const deletingId = ref(null)
   const listFilter = ref('all')
@@ -396,6 +397,43 @@ export function useVirtualLibraries(deps = {}) {
     }
   }
 
+  async function reorderLibraries(fromIndex, toIndex) {
+    if (reordering.value) return
+    const list = libraries.value
+    if (fromIndex === toIndex) return
+    if (fromIndex < 0 || fromIndex >= list.length) return
+    if (toIndex < 0 || toIndex >= list.length) return
+    const snapshot = list.map(v => ({ id: v.id, sort_order: v.sort_order }))
+    const nextList = list.slice()
+    const [moved] = nextList.splice(fromIndex, 1)
+    nextList.splice(toIndex, 0, moved)
+    nextList.forEach((v, i) => {
+      v.sort_order = (i + 1) * 10
+    })
+    reordering.value = true
+    libraries.value = nextList
+    try {
+      await api.reorderVirtualLibraries(nextList.map(v => v.id))
+      toast.success('排序已保存')
+    } catch (err) {
+      const current = new Map(libraries.value.map(v => [v.id, v]))
+      libraries.value = snapshot
+        .map(s => {
+          const v = current.get(s.id)
+          if (v) v.sort_order = s.sort_order
+          return v
+        })
+        .filter(Boolean)
+      toast.error('保存排序失败：' + err.message)
+    } finally {
+      reordering.value = false
+    }
+  }
+
+  function moveLibrary(index, delta) {
+    reorderLibraries(index, index + delta)
+  }
+
   return {
     loading,
     saving,
@@ -403,6 +441,7 @@ export function useVirtualLibraries(deps = {}) {
     backfilling,
     refreshingCovers,
     previewing,
+    reordering,
     togglingId,
     deletingId,
     listFilter,
@@ -438,6 +477,8 @@ export function useVirtualLibraries(deps = {}) {
     handleImportFileSelected,
     confirmImportApply,
     toggleEnabled,
-    handleDelete
+    handleDelete,
+    reorderLibraries,
+    moveLibrary
   }
 }

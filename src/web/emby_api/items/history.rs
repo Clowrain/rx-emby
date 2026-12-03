@@ -14,13 +14,21 @@ pub async fn get_latest_items(
     if latest_query.limit.is_none() {
         latest_query.limit = Some(20);
     }
-    if latest_query.sort_by.is_none() {
-        latest_query.sort_by = Some("DateLastContentAdded".to_string());
-    }
     if latest_query.sort_order.is_none() {
         latest_query.sort_order = Some("Descending".to_string());
     }
-    let mut res = get_user_items_inner(&state, &user_id, &headers, &latest_query).await?;
+    let mut res = if latest_query.sort_by.is_none() {
+        super::list::get_user_items_with_default_sort(
+            &state,
+            &user_id,
+            &headers,
+            &latest_query,
+            "DateLastContentAdded",
+        )
+        .await?
+    } else {
+        get_user_items_inner(&state, &user_id, &headers, &latest_query).await?
+    };
     // 直接取出 Items 数组，避免整份响应 JSON 深拷贝
     let items = res
         .get_mut("Items")

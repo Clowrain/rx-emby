@@ -355,6 +355,13 @@ export const adminApi = {
       body: JSON.stringify(payload)
     })
   },
+  reorderVirtualLibraries(ids) {
+    return requestJson('/api/admin/virtual_libraries/reorder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids })
+    })
+  },
   async exportVirtualLibrariesBundle() {
     const token = getAdminToken()
     const headers = new Headers()

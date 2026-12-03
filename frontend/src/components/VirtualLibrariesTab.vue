@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
-import { Sparkles, Plus, Film, Tv, SlidersHorizontal, Trash2, Pencil, Power, RefreshCw, Download, Upload } from 'lucide-vue-next'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { Sparkles, Plus, Film, Tv, SlidersHorizontal, Trash2, Pencil, Power, RefreshCw, Download, Upload, GripVertical, ArrowUp, ArrowDown } from 'lucide-vue-next'
 import VirtualLibraryFormModal from './virtual-libraries/VirtualLibraryFormModal.vue'
 import VirtualLibraryImportModal from './virtual-libraries/VirtualLibraryImportModal.vue'
 import { useVirtualLibraries } from '../composables/useVirtualLibraries.js'
@@ -24,6 +24,7 @@ const {
   backfilling,
   refreshingCovers,
   previewing,
+  reordering,
   togglingId,
   deletingId,
   listFilter,
@@ -59,8 +60,84 @@ const {
   handleImportFileSelected,
   confirmImportApply,
   toggleEnabled,
-  handleDelete
+  handleDelete,
+  reorderLibraries
 } = useVirtualLibraries()
+
+const draggingId = ref(null)
+const dragOverId = ref(null)
+
+function libraryIndex(v) {
+  return libraries.value.findIndex(item => item.id === v.id)
+}
+
+function visibleNeighbor(v, delta) {
+  const visible = filteredLibraries.value
+  const fIndex = visible.findIndex(item => item.id === v.id)
+  if (fIndex < 0) return null
+  return visible[fIndex + delta] || null
+}
+
+function canMove(v, delta) {
+  return !reordering.value && visibleNeighbor(v, delta) !== null
+}
+
+function handleMove(v, delta) {
+  const target = visibleNeighbor(v, delta)
+  if (!target) return
+  const fromIndex = libraryIndex(v)
+  const toIndex = libraryIndex(target)
+  if (fromIndex < 0 || toIndex < 0) return
+  reorderLibraries(fromIndex, toIndex)
+}
+
+function handleDragStart(v, event) {
+  if (reordering.value) {
+    event.preventDefault()
+    return
+  }
+  draggingId.value = v.id
+  dragOverId.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    try {
+      event.dataTransfer.setData('text/plain', String(v.id))
+    } catch (err) {
+      // 部分浏览器禁止自定义拖拽数据，忽略即可
+    }
+  }
+}
+
+function handleDragOver(v, event) {
+  if (reordering.value || draggingId.value == null || draggingId.value === v.id) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  dragOverId.value = v.id
+}
+
+function handleDragLeave(v) {
+  if (dragOverId.value === v.id) dragOverId.value = null
+}
+
+function handleDrop(v, event) {
+  event.preventDefault()
+  const fromId = draggingId.value
+  resetDrag()
+  if (reordering.value || fromId == null || fromId === v.id) return
+  const fromIndex = libraries.value.findIndex(item => item.id === fromId)
+  const toIndex = libraries.value.findIndex(item => item.id === v.id)
+  if (fromIndex < 0 || toIndex < 0) return
+  reorderLibraries(fromIndex, toIndex)
+}
+
+function resetDrag() {
+  draggingId.value = null
+  dragOverId.value = null
+}
+
+function handleDragEnd() {
+  resetDrag()
+}
 
 function handleScrapeCompleted() {
   loadLibraries()
@@ -201,11 +278,33 @@ onUnmounted(() => {
         <div
           v-for="v in filteredLibraries"
           :key="v.id"
-          class="card card-interactive rounded-2xl overflow-hidden flex flex-col justify-between"
-          :class="!v.is_enabled ? 'border-slate-800/60' : ''"
+          draggable="false"
+          @dragover="handleDragOver(v, $event)"
+          @dragleave="handleDragLeave(v)"
+          @drop="handleDrop(v, $event)"
+          @dragend="handleDragEnd"
+          class="card card-interactive rounded-2xl overflow-hidden flex flex-col justify-between transition-shadow"
+          :class="[
+            !v.is_enabled ? 'border-slate-800/60' : '',
+            dragOverId === v.id ? 'ring-2 ring-emerald-500/70 border-emerald-500/60 shadow-emerald-900/30' : '',
+            draggingId === v.id ? 'opacity-50' : '',
+            reordering ? 'cursor-wait' : ''
+          ]"
         >
           <div>
             <div class="relative aspect-video bg-slate-950 border-b border-slate-800/80 overflow-hidden group">
+              <div
+                draggable="true"
+                @dragstart="handleDragStart(v, $event)"
+                @dragend="handleDragEnd"
+                title="按住拖拽调整首页展示顺序"
+                class="absolute top-2 left-2 z-10 p-1 rounded-md bg-slate-950/70 border border-white/10 text-slate-300 hover:text-emerald-300 hover:border-emerald-500/40 transition-colors"
+                :class="reordering ? 'cursor-wait opacity-40' : 'cursor-grab active:cursor-grabbing'"
+                role="button"
+                :aria-label="`拖拽调整 ${v.name} 排序`"
+              >
+                <GripVertical class="w-3.5 h-3.5" :stroke-width="2" aria-hidden="true" />
+              </div>
               <button
                 type="button"
                 @click="openInfoModal(v)"
@@ -216,6 +315,7 @@ onUnmounted(() => {
                 <img
                   :src="coverImageUrl(v.view_id, v.cover_image, v.resolved_cover || 'vlib_default_tv', coverBust)"
                   :alt="v.name"
+                  draggable="false"
                   class="w-full h-full object-cover transition-all duration-300 group-hover:scale-105"
                   :class="!v.is_enabled ? 'opacity-60 grayscale-[30%]' : ''"
                 />
@@ -298,6 +398,26 @@ onUnmounted(() => {
           </div>
 
           <div class="flex gap-2 px-3.5 pb-3 pt-2.5 border-t border-slate-800/70">
+            <button
+              type="button"
+              @click="handleMove(v, -1)"
+              :disabled="reordering || !canMove(v, -1)"
+              title="上移一位"
+              :aria-label="`上移智能视图 ${v.name}`"
+              class="cursor-pointer px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-emerald-300 transition-colors flex items-center justify-center disabled:opacity-30 disabled:cursor-not-allowed"
+            >
+              <ArrowUp class="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              @click="handleMove(v, 1)"
+              :disabled="reordering || !canMove(v, 1)"
+              title="下移一位"
+              :aria-label="`下移智能视图 ${v.name}`"
+              class="cursor-pointer px-2 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-emerald-300 transition-colors flex items-center justify-center disabled:opacity-30 disabled:cursor-not-allowed"
+            >
+              <ArrowDown class="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
             <button
               type="button"
               @click="openInfoModal(v)"

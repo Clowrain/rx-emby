@@ -217,6 +217,50 @@ pub(super) async fn list_virtual_libraries(
     Ok(Json(json!({ "libraries": libraries })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ReorderVirtualLibraries {
+    ids: Vec<i32>,
+}
+
+pub(super) async fn reorder_virtual_libraries(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<ReorderVirtualLibraries>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut seen = HashSet::new();
+    let mut ids: Vec<i32> = payload.ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    if ids.is_empty() || ids.iter().any(|&id| id <= 0) {
+        return Err((StatusCode::BAD_REQUEST, "ids 必须为非空的正整数列表".into()));
+    }
+
+    let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    lock_view_permissions(&mut tx).await.map_err(db_error)?;
+    let remaining: Vec<i32> =
+        sqlx::query_scalar("SELECT id FROM virtual_libraries ORDER BY sort_order, id")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_error)?;
+    ids.extend(remaining.into_iter().filter(|id| !seen.remove(id)));
+    if !seen.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "ids 包含不存在的智能视图".into()));
+    }
+
+    sqlx::query(
+        "UPDATE virtual_libraries v SET sort_order = ordered.position * 10
+         FROM unnest($1::int[]) WITH ORDINALITY AS ordered(id, position)
+         WHERE v.id = ordered.id",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+
+    tx.commit().await.map_err(db_error)?;
+    invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.admin_stats_cache.invalidate_all();
+    Ok(Json(json!({"status": "ok"})))
+}
+
 async fn render_virtual_library(
     state: &AppState,
     r: VirtualLibDbRow,

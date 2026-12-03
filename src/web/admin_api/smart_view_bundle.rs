@@ -489,7 +489,10 @@ fn format_facet_sample(facets: &Value, key: &str, max_items: usize) -> String {
         .filter_map(|item| {
             let id = item.get("id")?.as_i64()?;
             let name = item.get("name")?.as_str()?;
-            Some(format!("`{}` ({})", id, name))
+            Some(match item.get("count").and_then(|v| v.as_i64()) {
+                Some(count) => format!("`{id}` ({name} · {count})"),
+                None => format!("`{id}` ({name})"),
+            })
         })
         .collect();
     if items.is_empty() {
@@ -502,13 +505,41 @@ fn format_facet_sample(facets: &Value, key: &str, max_items: usize) -> String {
 }
 
 pub fn render_ai_guide_markdown(facets: &Value) -> String {
-    let networks = format_facet_sample(facets, "networks", 60);
-    let companies = format_facet_sample(facets, "companies", 60);
-    let collections = format_facet_sample(facets, "collections", 60);
-    let keywords = format_facet_sample(facets, "keywords", 80);
-    let directors = format_facet_sample(facets, "directors", 60);
-    let cast = format_facet_sample(facets, "cast", 60);
-    let providers = format_facet_sample(facets, "watch_providers", 40);
+    let networks = format_facet_sample(facets, "networks", 100);
+    let companies = format_facet_sample(facets, "companies", 100);
+    let collections = format_facet_sample(facets, "collections", 100);
+    let keywords = format_facet_sample(facets, "keywords", 100);
+    let directors = format_facet_sample(facets, "directors", 100);
+    let cast = format_facet_sample(facets, "cast", 100);
+    let providers = format_facet_sample(facets, "watch_providers", 100);
+
+    let metadata = &facets["metadata"];
+    let mut coverage_summary = String::new();
+    if let (Some(total), Some(enriched)) = (metadata["total"].as_i64(), metadata["enriched"].as_i64()) {
+        if total > 0 {
+            let percent = |count: i64| count as f64 / total as f64 * 100.0;
+            coverage_summary = format!(
+                "\n### 当前库扩展字段覆盖率速览\n\n已完成扩展刮削：{enriched}/{total} 部（{:.1}%）。\n",
+                percent(enriched)
+            );
+            for (key, label) in [
+                ("watch_providers", "地区播放平台"),
+                ("keywords", "题材关键词"),
+                ("certifications", "地区分级"),
+                ("release_stages", "发行阶段"),
+            ] {
+                if let Some(count) = metadata["coverage"][key].as_i64() {
+                    coverage_summary.push_str(&format!(
+                        "- {label}：{count}/{total} 部（{:.1}%）\n",
+                        percent(count)
+                    ));
+                }
+            }
+            coverage_summary.push_str(
+                "\n覆盖率偏低时，优先采用已有的基础字段；题材关键词可在 `any` 中配合剧情简介检索兜底。必须依赖扩展字段时，先补齐元数据并预览命中量。\n",
+            );
+        }
+    }
 
     format!(
         r#"# rx-emby 智能视图配置与 AI 编写指南 (AI-GUIDE)
@@ -527,6 +558,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
    - `icon_type` (string, 必填): `"movies"`（电影横向展示样式）或 `"tvshows"`（剧集展示样式）。
    - `sort_order` (int, 选填): 首页排序权重，越小越靠前（如 `10, 20, 30`）。
    - `is_enabled` (bool, 选填): 是否默认挂载至客户端首页（默认 `true`）。
+   - `audience` (string[], 选填): 默认为 `["*"]`（全员可见）；也可指定 `user_id` 列表，或使用 `[]` 暂不向任何人展示。
    - `cover_image` (string, 选填): 封面配置，仅限以下 4 种取值方式：
      1. **默认自动匹配**：留空 `""` 或 `null`。
      2. **动态生成封面（推荐）**：
@@ -549,7 +581,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 | | `categories` | string[] | 5 大推导分类：`["电影", "电视剧", "动漫", "纪录片", "综艺"]` |
 | | `keyword` | string | 匹配片名、原名或目录名关键词 |
 | | `search_overview` | bool | 配合 `keyword` 使用，`true` 时同时检索剧情简介 |
-| | `sort_by` | string | 默认降序排序：`"PremiereDate"`（发行年份）、`"CommunityRating"`（评分）、`"Popularity"`（热度）、`"DateCreated"`（入库时间）、`"DateLastContentAdded"`（内容更新时间）、`"SortName"`（片名） |
+| | `sort_by` | string | 默认降序：`"PremiereDate"`（首映日期）、`"CommunityRating"`（评分）、`"Popularity"`（热度）、`"DateCreated"`（入库时间）、`"DateLastContentAdded"`（内容更新时间）；`"SortName"`（片名）默认升序 |
 | **2. 地区与流派** | `countries` | string[] | 制片国家/地区 ISO 代码，如 `["CN", "HK", "TW", "US", "JP", "KR", "GB", "FR"]` |
 | | `genres` | string[] | 流派中文名，如 `["剧情", "喜剧", "动作", "科幻", "悬疑", "犯罪", "动画", "奇幻", "爱情", "惊悚", "冒险", "家庭", "战争", "历史", "恐怖", "纪录"]` |
 | | `genre_ids` | int[] | TMDB 流派 ID 数组 |
@@ -597,7 +629,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 
 ---
 
-## 三、6 大场景 18 个基础智能视图参考模板
+## 三、6 大场景 19 个基础智能视图参考模板
 
 以下配置可直接复制到 `views.json` 的 `views` 数组中使用或按需组合：
 
@@ -636,7 +668,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
     "icon_type": "tvshows",
     "sort_order": 50,
     "cover_image": "auto",
-    "filter_rules": {{ "media_type": "tv", "aired_within_days": 7, "sort_by": "PremiereDate" }}
+    "filter_rules": {{ "media_type": "tv", "updated_within_days": 7, "sort_by": "DateLastContentAdded" }}
   }},
   {{
     "name": "周末刷完 · 精品短剧",
@@ -728,15 +760,31 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
     "sort_order": 180,
     "cover_image": "lib_movie",
     "filter_rules": {{ "version_tags": ["REMUX"], "sort_by": "DateCreated" }}
+  }},
+  {{
+    "name": "高分古装与武侠剧",
+    "icon_type": "tvshows",
+    "sort_order": 190,
+    "cover_image": "collage_hero",
+    "filter_rules": {{
+      "media_type": "tv", "categories": ["电视剧"], "min_rating": 7.5, "sort_by": "CommunityRating",
+      "any": [
+        {{ "keyword_ids": [779] }},
+        {{ "keyword": "古装", "search_overview": true }},
+        {{ "keyword": "武侠", "search_overview": true }}
+      ]
+    }}
   }}
 ]
 ```
+
+TMDB 没有独立的「古装」流派。示例用题材关键词 `779`（martial arts）匹配武术题材，可按第四节换成本库实际命中的相关关键词；缺少标签时，`any` 仍可通过片名或剧情简介中的「古装」「武侠」命中。
 
 ---
 
 ## 四、当前媒体库已刮削的 TMDB 实体 ID 速查表
 
-填写 `network_ids`、`company_ids`、`collection_ids`、`keyword_ids`、`director_ids`、`person_ids`、`watch_provider_ids` 时，可直接选用以下当前库内已存在的正整数 ID：
+填写 `network_ids`、`company_ids`、`collection_ids`、`keyword_ids`、`director_ids`、`person_ids`、`watch_provider_ids` 时，可直接选用以下当前库内已存在的正整数 ID。各类实体按库内命中作品数降序列出热门 Top 100，括号末尾数字为命中作品数：
 
 - **播出网络 (`network_ids`)**：{networks}
 - **制作公司 (`company_ids`)**：{companies}
@@ -745,7 +793,7 @@ pub fn render_ai_guide_markdown(facets: &Value) -> String {
 - **导演 / 创作者 (`director_ids`)**：{directors}
 - **主要演员 (`person_ids`)**：{cast}
 - **地区播放平台 (`watch_provider_ids`)**：{providers}
-"#
+{coverage_summary}"#
     )
 }
 

@@ -71,6 +71,16 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
     headers: &HeaderMap,
     q: &ItemsQuery,
 ) -> Result<Value, (StatusCode, String)> {
+    get_user_items_with_default_sort(state, user_id, headers, q, "").await
+}
+
+pub(super) async fn get_user_items_with_default_sort(
+    state: &AppState,
+    user_id: &str,
+    headers: &HeaderMap,
+    q: &ItemsQuery,
+    default_sort: &str,
+) -> Result<Value, (StatusCode, String)> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.start_index.max(0);
     // Media works are already the direct children of base-library folders; this
@@ -301,9 +311,8 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let sort_key = requested_sort
-        .or_else(|| vlib_rule.as_ref().and_then(|r| r.sort_by.as_deref()))
-        .unwrap_or("");
+    let vlib_sort = vlib_rule.as_ref().and_then(|r| r.sort_by.as_deref());
+    let sort_key = requested_sort.or(vlib_sort).unwrap_or(default_sort);
     let sort_by_popularity = sort_key
         .split(',')
         .any(|f| f.trim().eq_ignore_ascii_case("Popularity"));
@@ -399,7 +408,7 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
 
     // DatePlayed / PlayCount 排序子查询需要 user_id：预占下一个参数编号
     let user_param = sql.next_param();
-    let sort_order = if requested_sort.is_none() && sort_key == "DateLastContentAdded" {
+    let sort_order = if requested_sort.is_none() && vlib_sort.is_some() {
         None
     } else {
         q.sort_order.as_deref()
@@ -783,6 +792,8 @@ fn build_emby_order_clause(
     let mut user_uses = 0usize;
     let mut clauses: Vec<String> = Vec::new();
     let mut first_is_asc: Option<bool> = None;
+    let mut sorts_by_rating = false;
+    let premiere_date = "COALESCE(NULLIF(premiered_at, ''), CASE WHEN year IS NOT NULL THEN year::text || '-01-01' ELSE NULL END)";
 
     for (idx, raw_field) in sort_by
         .split(',')
@@ -807,13 +818,13 @@ fn build_emby_order_clause(
         let expr = match raw_field {
             "DateCreated" => format!("created_at {}", dir),
             "DateLastContentAdded" => format!("updated_at {}", dir),
-            "PremiereDate" => format!(
-                "COALESCE(NULLIF(premiered_at, ''), CASE WHEN year IS NOT NULL THEN year::text || '-01-01' ELSE NULL END) {} NULLS LAST",
-                dir
-            ),
+            "PremiereDate" => format!("{premiere_date} {dir} NULLS LAST"),
             "ProductionYear" => format!("year {} NULLS LAST", dir),
             "Popularity" => format!("popularity {} NULLS LAST", dir),
-            "CommunityRating" | "CriticRating" => format!("rating {}", dir),
+            "CommunityRating" | "CriticRating" => {
+                sorts_by_rating = true;
+                format!("rating {dir}")
+            }
             "SortName" => format!("COALESCE(NULLIF(m.sort_title, ''), m.title) {}", dir),
             "Name" => format!("m.title {}", dir),
             "OriginalTitle" => format!("m.original_title {} NULLS LAST", dir),
@@ -839,12 +850,11 @@ fn build_emby_order_clause(
 
     if clauses.is_empty() {
         let fallback_asc = orders.first().copied().unwrap_or(false);
-        let clause = if fallback_asc {
-            "year ASC NULLS LAST, id ASC".to_string()
-        } else {
-            "year DESC NULLS LAST, id DESC".to_string()
-        };
-        return (clause, user_uses);
+        let dir = if fallback_asc { "ASC" } else { "DESC" };
+        return (
+            format!("{premiere_date} {dir} NULLS LAST, updated_at {dir}, id {dir}"),
+            user_uses,
+        );
     }
 
     let tie_dir = if first_is_asc.unwrap_or(false) {
@@ -852,6 +862,9 @@ fn build_emby_order_clause(
     } else {
         "DESC"
     };
+    if sorts_by_rating && clauses.len() == 1 {
+        clauses.push(format!("{premiere_date} DESC NULLS LAST"));
+    }
     clauses.push(format!("id {}", tie_dir));
     (clauses.join(", "), user_uses)
 }

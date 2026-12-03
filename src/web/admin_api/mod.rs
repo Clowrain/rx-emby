@@ -204,6 +204,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
                 .post(virtual_libraries::save_virtual_library),
         )
         .route(
+            "/api/admin/virtual_libraries/reorder",
+            post(virtual_libraries::reorder_virtual_libraries),
+        )
+        .route(
             "/api/admin/virtual_libraries/options",
             get(virtual_libraries::smart_view_options),
         )
