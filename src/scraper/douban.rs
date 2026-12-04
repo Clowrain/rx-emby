@@ -119,7 +119,12 @@ pub async fn fetch_douban_detail(
     let blob = ld
         .captures(&html)
         .ok_or_else(|| anyhow!("豆瓣条目缺少结构化详情"))?;
-    let ld: Value = serde_json::from_str(blob[1].trim())?;
+    let cleaned_ld: String = blob[1]
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_control() { ' ' } else { c })
+        .collect();
+    let ld: Value = serde_json::from_str(&cleaned_ld)?;
     let field = |key: &str| ld[key].as_str().map(str::to_owned);
     let name = field("name").ok_or_else(|| anyhow!("豆瓣条目缺少标题"))?;
     let (title, original) = name

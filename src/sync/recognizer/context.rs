@@ -196,29 +196,41 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     resolve_stacked_episodes(records, rules);
 }
 
-/// 同季多文件集号差分补全：当同一剧集同一季出现 >= 3 个不同文件全部挤在 E01（无 air_date）时，
-/// 剥离它们文件名的最长公共前后缀，从中间差异段抽出真实集号；纯汉字标题则按自然顺序依次编号。
+/// 同季多文件集号差分补全：
+/// - 当同一剧集同一季出现 >= 3 个不同文件全部挤在 E01（无 air_date）时，剥离最长公共前后缀抽出真实集号，纯汉字标题则按自然顺序依次编号；
+/// - 当整季 >= 80% 文件塌缩到同一个非 E01 集号（如续集名 `僵尸道长2` / `壹号皇庭5` 被误判为集号）时，仅在差异段能抽出真实集号时补全，避免误伤同集多版本。
 fn resolve_stacked_episodes(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     static DIFF_NUM: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"0*(\d{1,4})").expect("固定差分集号表达式"));
 
-    let mut groups: HashMap<(String, i32), Vec<usize>> = HashMap::new();
+    let mut season_totals: HashMap<(String, i32), usize> = HashMap::new();
+    let mut groups: HashMap<(String, i32, i32), Vec<usize>> = HashMap::new();
     for (idx, rec) in records.iter().enumerate() {
-        if rec.inferred_media_type == "tv"
-            && rec.episode_number == 1
-            && rec.air_date.is_none()
-            && !rec.is_special
-        {
-            groups
+        if rec.inferred_media_type == "tv" && !rec.is_special {
+            *season_totals
                 .entry((rec.root_dir.clone(), rec.season_number))
-                .or_default()
-                .push(idx);
+                .or_insert(0) += 1;
+            if rec.air_date.is_none() {
+                groups
+                    .entry((rec.root_dir.clone(), rec.season_number, rec.episode_number))
+                    .or_default()
+                    .push(idx);
+            }
         }
     }
 
-    for indices in groups.into_values() {
+    for ((root_dir, season_number, ep_num), indices) in groups {
         if indices.len() < 3 {
             continue;
+        }
+        if ep_num != 1 {
+            let season_total = season_totals
+                .get(&(root_dir, season_number))
+                .copied()
+                .unwrap_or(0);
+            if indices.len() * 5 < season_total * 4 {
+                continue;
+            }
         }
         let unique_names: HashSet<&str> = indices
             .iter()
@@ -298,7 +310,7 @@ fn resolve_stacked_episodes(records: &mut [ParsedStrmRecord], rules: &[words::Wo
                     records[i].episode_number = n.saturating_add(offset).max(1);
                 }
             }
-        } else {
+        } else if ep_num == 1 {
             let mut sorted = indices;
             sorted.sort_by(|&a, &b| records[a].file_name.cmp(&records[b].file_name));
             for (seq, i) in sorted.into_iter().enumerate() {
