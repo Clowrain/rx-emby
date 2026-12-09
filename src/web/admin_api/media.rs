@@ -1565,7 +1565,10 @@ pub(super) async fn list_staging_folders(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let reason_counts: Option<StagingReasonCounts> = if matches!(state_filter.as_deref(), Some("conflict" | "failed")) {
+    let reason_counts: Option<StagingReasonCounts> = if matches!(
+        state_filter.as_deref(),
+        Some("conflict" | "failed" | "no_match")
+    ) {
         Some(
             sqlx::query_as(
                 r#"

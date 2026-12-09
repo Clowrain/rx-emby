@@ -43,10 +43,22 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     static PREFIXED_EP: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"^([^\d]{2,32}?)0*(\d{1,4})(?:$|[^\d].*)").expect("固定前缀集号表达式")
     });
+    // 匹配纪录片「前导 1~3 位集号 + 分隔符 + 分集标题」（如 `018 夜袭阳明堡机场`、`06 建国大业`、`03-花梨`）
+    static DOC_LEADING_EP: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"^0*(\d{1,3})(?:[\s._\-－—]+)([^\d].*)$").expect("固定纪录片前导集号表达式")
+    });
     let mut numbered: HashMap<String, HashSet<i32>> = HashMap::new();
     let mut prefixed: HashMap<(String, String), HashSet<i32>> = HashMap::new();
+    let mut doc_leading: HashMap<String, HashSet<i32>> = HashMap::new();
     let mut split_dir_counts: HashMap<String, usize> = HashMap::new();
     let mut indexed: HashMap<String, HashSet<String>> = HashMap::new();
+
+    let extract_doc_leading = |stem: &str| -> Option<i32> {
+        let trimmed = tokens::trim(stem);
+        let caps = DOC_LEADING_EP.captures(trimmed)?;
+        let ep: i32 = caps.get(1)?.as_str().parse().ok()?;
+        ((1..=999).contains(&ep) && !matches!(ep, 264 | 265 | 480 | 720)).then_some(ep)
+    };
 
     let extract_prefixed = |stem: &str| -> Option<(String, i32)> {
         let trimmed = tokens::trim(stem);
@@ -79,6 +91,11 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                     .entry((parent.to_owned(), prefix))
                     .or_default()
                     .insert(ep);
+            }
+            if rec.inferred_category == "纪录片" {
+                if let Some(ep) = extract_doc_leading(&stem) {
+                    doc_leading.entry(parent.to_owned()).or_default().insert(ep);
+                }
             }
         }
         for (p, leaf) in directories(parent) {
@@ -146,9 +163,22 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                     .get(&(parent.to_owned(), prefix.clone()))
                     .is_some_and(|eps| eps.len() >= 3)
             });
-            if matched_prefixed.is_some() || is_series_dir_by_category {
+            let is_doc_series_dir = rec.inferred_category == "纪录片"
+                && is_non_collection_leaf
+                && !parent_leaf.contains("TED")
+                && !parent_leaf.contains("演讲")
+                && !parent_leaf.contains("百家讲坛")
+                && !parent_leaf.contains("合集")
+                && !parent_leaf.contains("精选")
+                && doc_leading.get(parent).is_some_and(|eps| eps.len() >= 3);
+            let matched_doc_leading = is_doc_series_dir
+                .then(|| extract_doc_leading(&stem))
+                .flatten();
+            if matched_prefixed.is_some() || is_series_dir_by_category || matched_doc_leading.is_some()
+            {
                 let ep = matched_prefixed
                     .map(|(_, ep)| ep)
+                    .or(matched_doc_leading)
                     .or_else(|| tokens::loose(&stem))
                     .unwrap_or(1);
                 rec.inferred_media_type = "tv".into();

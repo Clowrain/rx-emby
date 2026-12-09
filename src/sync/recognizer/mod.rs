@@ -158,14 +158,35 @@ impl Recognizer {
             break;
         }
 
-        let is_special = file.special.is_some()
-            || parent_special.is_some()
-            || file.season.or(parent_season) == Some(0);
+        let repaired_parent_segs: Vec<String> = parent
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(mojibake::repair_if_mojibake)
+            .collect();
+        let repaired_parent_refs: Vec<&str> =
+            repaired_parent_segs.iter().map(String::as_str).collect();
+        let is_movie_category_path =
+            parser::infer_category_from_segments(&repaired_parent_refs, false) == "电影"
+                && !repaired_parent_segs.iter().any(|s| {
+                    s.contains("电视剧") || s.contains("剧集") || s.contains("美剧") || s.contains("日剧") || s.contains("韩剧") || s.contains("国产剧")
+                });
+        let is_special = if file.explicit_season_ep {
+            false
+        } else {
+            file.special.is_some()
+                || parent_special.is_some()
+                || file.season.or(parent_season) == Some(0)
+        };
         if is_special && self.filter_specials {
             return Err("special_mode");
         }
+        let effective_file_episode = if is_movie_category_path && file.part_only_episode {
+            None
+        } else {
+            file.episode
+        };
         let is_tv = is_special
-            || file.episode.is_some()
+            || effective_file_episode.is_some()
             || file.season.is_some()
             || parent_season.is_some()
             || file.date.is_some()
@@ -326,13 +347,6 @@ impl Recognizer {
         } else {
             None
         };
-        let repaired_parent_segs: Vec<String> = parent
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(mojibake::repair_if_mojibake)
-            .collect();
-        let repaired_parent_refs: Vec<&str> =
-            repaired_parent_segs.iter().map(String::as_str).collect();
         let (version_tag, priority_score) =
             parser::extract_version_tag_and_score(&alist_path, file_name, &clean_title, &container);
         Ok(ParsedStrmRecord {

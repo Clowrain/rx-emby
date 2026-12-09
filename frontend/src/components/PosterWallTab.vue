@@ -30,7 +30,8 @@ import {
   PauseCircle,
   PlayCircle,
   Inbox,
-  Ban
+  Ban,
+  XCircle
 } from 'lucide-vue-next'
 import { adminApi } from '../api/admin'
 import { useToast } from '../composables/useToast'
@@ -68,7 +69,8 @@ const stagingStateTabs = [
   { key: 'pending', label: '待刮削', icon: Clock, isIgnored: 'false', state: 'pending' },
   { key: 'paused', label: '暂停刮削', icon: PauseCircle, isIgnored: 'false', state: 'paused' },
   { key: 'conflict', label: '校验存疑', icon: ShieldAlert, isIgnored: 'false', state: 'conflict' },
-  { key: 'failed', label: '未匹配', icon: AlertTriangle, isIgnored: 'false', state: 'failed' },
+  { key: 'failed', label: '刮削失败', icon: AlertTriangle, isIgnored: 'false', state: 'failed' },
+  { key: 'no_match', label: '未命中', icon: XCircle, isIgnored: 'false', state: 'no_match' },
   { key: 'ignored', label: '已屏蔽', icon: Trash2, isIgnored: 'true', state: 'all' },
   { key: 'all', label: '全部目录', icon: FolderGit2, isIgnored: 'false', state: 'all' }
 ]
@@ -649,6 +651,12 @@ onMounted(() => {
           >
             <component :is="st.icon" class="w-3.5 h-3.5 shrink-0" :stroke-width="1.85" aria-hidden="true" />
             <span>{{ st.label }}</span>
+            <span
+              v-if="st.isIgnored === 'false' && st.state !== 'all' && stateCounts && stateCounts[st.state] != null"
+              class="text-[11px] font-mono opacity-80"
+            >
+              ({{ stateCounts[st.state].toLocaleString() }})
+            </span>
           </button>
 
           <button
@@ -760,7 +768,13 @@ onMounted(() => {
 
       <!-- 原因分诊胶囊栏（独立成行，不挤压上方分页控件） -->
       <div
-        v-if="filters.viewMode === 'staging' && reasonCounts && (filters.stagingState === 'conflict' || filters.stagingState === 'failed')"
+        v-if="
+          filters.viewMode === 'staging' &&
+          reasonCounts &&
+          (filters.stagingState === 'conflict' ||
+            filters.stagingState === 'failed' ||
+            filters.stagingState === 'no_match')
+        "
         class="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-slate-800/60"
       >
         <span class="text-[11px] text-slate-400 mr-1">原因分诊：</span>
@@ -950,11 +964,21 @@ onMounted(() => {
                   'bg-slate-800 text-slate-300': f.scrape_state === 'pending',
                   'bg-slate-800/90 text-amber-200 border border-amber-500/30': f.scrape_state === 'paused',
                   'bg-amber-950 text-amber-300 border border-amber-500/40': f.scrape_state === 'conflict',
-                  'bg-rose-950 text-rose-300 border border-rose-500/40': f.scrape_state === 'failed',
-                  'bg-emerald-950 text-emerald-300 border border-emerald-500/40': f.scrape_state === 'verified'
+                  'bg-rose-950 text-rose-300 border border-rose-500/40':
+                    f.scrape_state === 'failed' || f.scrape_state === 'no_match',
+                  'bg-emerald-950 text-emerald-300 border border-emerald-500/40':
+                    f.scrape_state === 'verified' || f.scrape_state === 'local_verified'
                 }"
               >
-                {{ f.scrape_state === 'paused' ? '暂停刮削' : f.scrape_state }}
+                {{
+                  f.scrape_state === 'paused'
+                    ? '暂停刮削'
+                    : f.scrape_state === 'no_match'
+                      ? '未命中'
+                      : f.scrape_state === 'local_verified'
+                        ? '本地作品'
+                        : f.scrape_state
+                }}
               </span>
               <span v-if="f.scrape_state === 'failed' && f.retry_count > 0" class="text-[11px] font-mono text-slate-400">
                 已重试 {{ f.retry_count }} 次

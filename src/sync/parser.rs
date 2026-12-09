@@ -479,8 +479,26 @@ pub fn extract_version_tag_and_score(
     let mut tags: Vec<String> = Vec::new();
     let mut score = 0;
 
-    // 1. 分辨率识别
-    if combined_upper.contains("2160P") || combined_upper.contains("4K") {
+    // 1. 分辨率识别（4K 需校验后非英文字母，避免命中 `4kyu.cc` 等域名；同时覆盖 UHD / ULTRAHD 原盘）
+    let has_4k_token = {
+        let bytes = combined_upper.as_bytes();
+        let mut found = false;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'4' && bytes[i + 1] == b'K' {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let next_ok = i + 2 >= bytes.len() || !bytes[i + 2].is_ascii_alphabetic();
+                if prev_ok && next_ok {
+                    found = true;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        found
+    };
+    let has_uhd = combined_upper.contains("UHD") || combined_upper.contains("ULTRAHD");
+    if combined_upper.contains("2160P") || has_4k_token || has_uhd {
         tags.push("4K".to_string());
         score += 400;
     } else if combined_upper.contains("1080P") {
@@ -495,7 +513,10 @@ pub fn extract_version_tag_and_score(
     if combined_upper.contains("REMUX") {
         tags.push("REMUX".to_string());
         score += 80;
-    } else if combined_upper.contains("BLURAY") || combined_upper.contains("BLU-RAY") {
+    } else if combined_upper.contains("BLURAY")
+        || combined_upper.contains("BLU-RAY")
+        || file_name.contains("原盘")
+    {
         tags.push("BluRay".to_string());
         score += 50;
     } else if combined_upper.contains("WEB-DL") || combined_upper.contains("WEBDL") {
@@ -608,15 +629,16 @@ pub fn extract_version_tag_and_score(
             if !diff.is_empty() && diff != *parent && diff.chars().count() <= 24 {
                 let cleaned_diff = diff
                     .trim_matches(|c: char| {
-                        c == '('
-                            || c == ')'
-                            || c == '['
-                            || c == ']'
-                            || c == '-'
-                            || c.is_whitespace()
+                        matches!(
+                            c,
+                            '(' | ')' | '[' | ']' | '【' | '】' | '（' | '）' | '《' | '》' | '-' | '_' | '.' | '·' | '|'
+                        ) || c.is_whitespace()
                     })
                     .to_string();
-                if !cleaned_diff.is_empty() && cleaned_diff.parse::<i32>().is_err() {
+                if !cleaned_diff.is_empty()
+                    && cleaned_diff.chars().any(char::is_alphanumeric)
+                    && cleaned_diff.parse::<i32>().is_err()
+                {
                     return (cleaned_diff, 10);
                 }
             }

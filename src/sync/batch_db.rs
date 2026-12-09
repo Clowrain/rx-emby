@@ -521,8 +521,9 @@ async fn dated_episode_numbers<'a>(
     incremental: bool,
     edited: &[i64],
 ) -> Result<HashMap<i64, EpisodeNumber>> {
-    static EXPLICIT: once_cell::sync::Lazy<regex::Regex> =
-        once_cell::sync::Lazy::new(|| regex::Regex::new(r"(?i)E\d+").unwrap());
+    static EXPLICIT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)(?:(?-u:\b)EP?\d+|第\s*\d+\s*[集期话話回])").unwrap()
+    });
     let dated = |r: &ParsedStrmRecord| {
         r.inferred_media_type == "tv"
             && r.air_date.is_some()

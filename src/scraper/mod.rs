@@ -1206,8 +1206,13 @@ async fn resolve_folder(
     state: &AppState, folder: &PendingFolderRow, kind: &str, generic: bool,
     ep_count: i64, max_season: i32,
 ) -> Result<ResolvedFolder> {
-    let local: Vec<ReusableWork> = sqlx::query_as(
-        "SELECT id,metadata_source,category FROM media_works
+    let mut titles = vec![folder.clean_title.as_str()];
+    if let Some(en) = folder.en_title.as_deref().filter(|t| !t.is_empty() && *t != folder.clean_title.as_str()) {
+        titles.push(en);
+    }
+
+    let local: Vec<(i64, String, String, String, Option<String>, Option<i32>)> = sqlx::query_as(
+        "SELECT id,metadata_source,category,title,original_title,year FROM media_works
          WHERE media_type=$1
          AND (id=$2 OR ($3::int IS NOT NULL AND tmdb_id=$3
                  AND ($4::int IS NULL OR year IS NULL OR abs(year::bigint-$4) <= 2))
@@ -1222,24 +1227,33 @@ async fn resolve_folder(
         folder.work_id == Some(work.0) || folder.parsed_tmdb_id.is_some()
     });
     if unambiguous {
-        if let Some((id, source, category)) = local.into_iter().next() {
-            return Ok(ResolvedFolder::Work(id, source, category));
+        if let Some((id, source, category, title, original_title, work_year)) = local.into_iter().next() {
+            let title_ok = folder.work_id == Some(id)
+                || generic
+                || folder.parsed_tmdb_id.is_none()
+                || titles.iter().any(|t| {
+                    verify_tmdb_match(TmdbMatch {
+                        clean_title: t, local_year: folder.year, ep_count, max_season,
+                        strict_title_check: true, media_type: kind, title: &title,
+                        original_title: original_title.as_deref(), year: work_year,
+                    }).is_ok()
+                });
+            if title_ok {
+                return Ok(ResolvedFolder::Work(id, source, category));
+            }
         }
     }
 
-    let mut titles = vec![folder.clean_title.as_str()];
-    if let Some(en) = folder.en_title.as_deref().filter(|t| !t.is_empty() && *t != folder.clean_title.as_str()) {
-        titles.push(en);
-    }
     let has_tmdb = tmdb_configured(state);
     if has_tmdb {
         if let Some(id) = folder.parsed_tmdb_id {
             for try_kind in [kind, if kind == "tv" { "movie" } else { "tv" }] {
-                if try_kind == "movie" && (ep_count > 1 || max_season > 0) { continue; }
+                if try_kind == "movie" && (ep_count > 1 || max_season > 1) { continue; }
+                let verify_max_season = if try_kind == "movie" && ep_count <= 1 { 0 } else { max_season };
                 match state.fetch_tmdb_by_id(id, try_kind).await {
                     Ok(meta) => {
                         let matched = generic || titles.iter().any(|title| verify_tmdb_match(TmdbMatch {
-                            clean_title: title, local_year: folder.year, ep_count, max_season,
+                            clean_title: title, local_year: folder.year, ep_count, max_season: verify_max_season,
                             strict_title_check: true, media_type: &meta.media_type, title: &meta.title,
                             original_title: meta.original_title.as_deref(), year: meta.year,
                         }).is_ok());
