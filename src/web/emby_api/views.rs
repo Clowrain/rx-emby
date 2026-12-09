@@ -183,20 +183,31 @@ fn normalize_allowed_categories(categories: Vec<String>) -> Vec<String> {
     normalized
 }
 
-/// 统计某个虚拟媒体库规则当前在库内命中的影视作品数
+/// 统计某个虚拟媒体库规则当前在库内命中的影视作品数（5 分钟 Singleflight 缓存）
 pub async fn count_virtual_library_matches(
     state: &AppState,
     rule: &VirtualLibraryRule,
 ) -> Result<i64, sqlx::Error> {
+    let rule_json = serde_json::to_value(rule).map_err(|e| sqlx::Error::Configuration(e.into()))?;
+    let cache_key = format!(
+        "vlib_cnt:{:016x}",
+        xxhash_rust::xxh3::xxh3_64(rule_json.to_string().as_bytes())
+    );
     let sql = format!(
         "SELECT COUNT(*) FROM media_works m WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE) AND $1::jsonb IS NOT NULL AND {}",
         rule.sql_predicate("$1::jsonb")
     );
-    let rule_json = serde_json::to_value(rule).map_err(|e| sqlx::Error::Configuration(e.into()))?;
-    sqlx::query_scalar(&sql)
-        .bind(rule_json)
-        .fetch_one(&state.db)
+    state
+        .caches
+        .vlib_count_cache
+        .try_get_with(cache_key, async {
+            sqlx::query_scalar::<_, i64>(&sql)
+                .bind(&rule_json)
+                .fetch_one(&state.db)
+                .await
+        })
         .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))
 }
 
 pub(super) fn base_library_category(item_id: &str) -> Option<&'static str> {

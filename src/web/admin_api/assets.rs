@@ -113,15 +113,15 @@ pub(super) async fn apply_import_assets(
     drop(memory_hash);
     state.caches.enabled_vlibs_cache.invalidate_all();
     state.caches.vlib_list_cache.invalidate_all();
+    state.caches.vlib_count_cache.invalidate_all();
+    state.caches.smart_view_options_cache.invalidate_all();
     state.caches.user_hidden_views_cache.invalidate_all();
 
-    for key in ["overview", "smart_view_options"] {
-        state
-            .caches
-            .admin_stats_cache
-            .invalidate(&key.to_string())
-            .await;
-    }
+    state
+        .caches
+        .admin_stats_cache
+        .invalidate(&"overview".to_string())
+        .await;
 
     Ok(Json(json!({ "status": "ok", "report": report })))
 }

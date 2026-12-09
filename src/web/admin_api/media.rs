@@ -12,13 +12,13 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 async fn invalidate_admin_stats(state: &AppState) {
-    for key in ["overview", "smart_view_options"] {
-        state
-            .caches
-            .admin_stats_cache
-            .invalidate(&key.to_string())
-            .await;
-    }
+    state
+        .caches
+        .admin_stats_cache
+        .invalidate(&"overview".to_string())
+        .await;
+    state.caches.smart_view_options_cache.invalidate_all();
+    state.caches.vlib_count_cache.invalidate_all();
 }
 
 async fn invalidate_work_image_meta(state: &AppState, work_id: i64) {

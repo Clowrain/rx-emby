@@ -288,7 +288,7 @@ impl VirtualLibraryRule {
         }
         if !self.version_tags.is_empty() {
             add(format!(
-                "EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=m.id AND f.is_ignored=FALSE AND regexp_split_to_array(sf.version_tag, '\\s*·\\s*') @> smart_texts({r}->'version_tags'))"
+                "EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=m.id AND f.is_ignored=FALSE AND smart_version_tags(sf.version_tag) @> smart_texts({r}->'version_tags'))"
             ));
         }
         if !self.spoken_languages.is_empty() {
@@ -359,18 +359,20 @@ impl VirtualLibraryRule {
             }
         }
         if self.digital_within_days.is_some() {
-            let region_cond = if self
+            let start_date = format!("({today}-(({r}->>'digital_within_days')::int-1))::text");
+            if self
                 .cert_region
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                format!(" AND s->>'region'=upper(trim({r}->>'cert_region'))")
+                add(format!(
+                    "m.media_type='movie' AND m.latest_digital_release >= {start_date} AND EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'release_stages','[]')) s WHERE (s->>'type')::int=4 AND s->>'region'=upper(trim({r}->>'cert_region')) AND NULLIF(s->>'date','') BETWEEN {start_date} AND {today}::text)"
+                ));
             } else {
-                String::new()
-            };
-            add(format!(
-                "m.media_type='movie' AND EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'release_stages','[]')) s WHERE (s->>'type')::int=4{region_cond} AND NULLIF(s->>'date','') BETWEEN ({today}-(({r}->>'digital_within_days')::int-1))::text AND {today}::text)"
-            ));
+                add(format!(
+                    "m.media_type='movie' AND m.latest_digital_release >= {start_date} AND EXISTS(SELECT 1 FROM unnest(m.digital_release_dates) d WHERE d BETWEEN {start_date} AND {today}::text)"
+                ));
+            }
         }
         if self.airing_within_days.is_some() {
             add(format!(

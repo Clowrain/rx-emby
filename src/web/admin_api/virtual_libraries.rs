@@ -428,6 +428,7 @@ pub(super) async fn save_virtual_library(
     state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
     state.caches.vlib_list_cache.invalidate_all();
+    state.caches.vlib_count_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
     invalidate_vlib_image_meta(&state, vlib_id).await;
@@ -744,6 +745,7 @@ pub(super) async fn apply_import_virtual_libraries(
     state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
     state.caches.vlib_list_cache.invalidate_all();
+    state.caches.vlib_count_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
     for id in touched_ids {
@@ -802,6 +804,7 @@ pub(super) async fn delete_virtual_library(
     state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
     state.caches.vlib_list_cache.invalidate_all();
+    state.caches.vlib_count_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
 
     let cfg = state.config.load();
@@ -936,7 +939,7 @@ pub(super) async fn smart_view_options(
     let db = state.db.clone();
     let result = state
         .caches
-        .admin_stats_cache
+        .smart_view_options_cache
         .try_get_with("smart_view_options".to_string(), async move {
             let (networks, companies, collections, keywords, directors, cast, watch_providers, metadata) =
                 tokio::try_join!(
@@ -985,6 +988,8 @@ pub(super) async fn queue_metadata_backfill(
     }
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
     state.caches.vlib_list_cache.invalidate_all();
+    state.caches.vlib_count_cache.invalidate_all();
+    state.caches.smart_view_options_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     state.caches.collage_cache.invalidate_all();
     Ok(Json(

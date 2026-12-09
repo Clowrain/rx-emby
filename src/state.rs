@@ -296,6 +296,10 @@ pub struct CacheLayer {
     pub token_touch_debounce: Cache<String, ()>,
     /// 后台概览与统计短时缓存（避免频繁切换 Tab 反复触发全表聚合扫描）
     pub admin_stats_cache: Cache<String, serde_json::Value>,
+    /// 智能视图后台可选项与元数据覆盖率缓存（30 分钟 TTL，数据或元数据变更时主动失效）
+    pub smart_view_options_cache: Cache<String, serde_json::Value>,
+    /// 智能视图规则命中计数缓存（5 分钟 TTL + Singleflight，避免管理页并发重算全部视图）
+    pub vlib_count_cache: Cache<String, i64>,
     #[cfg(test)]
     pub user_categories_cache: Cache<String, Option<Vec<String>>>,
     pub user_hidden_views_cache: Cache<String, Vec<String>>,
@@ -326,6 +330,8 @@ impl CacheLayer {
         self.failed_login_attempts.run_pending_tasks().await;
         self.token_touch_debounce.run_pending_tasks().await;
         self.admin_stats_cache.run_pending_tasks().await;
+        self.smart_view_options_cache.run_pending_tasks().await;
+        self.vlib_count_cache.run_pending_tasks().await;
         #[cfg(test)]
         self.user_categories_cache.run_pending_tasks().await;
         self.user_hidden_views_cache.run_pending_tasks().await;
@@ -472,6 +478,16 @@ impl AppState {
             .time_to_live(Duration::from_secs(10))
             .build();
 
+        let smart_view_options_cache = Cache::builder()
+            .max_capacity(1)
+            .time_to_live(Duration::from_secs(1800))
+            .build();
+
+        let vlib_count_cache = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(300))
+            .build();
+
         let user_hidden_views_cache = Cache::builder()
             .max_capacity(2_000)
             .time_to_live(Duration::from_secs(60))
@@ -529,6 +545,8 @@ impl AppState {
                 failed_login_attempts,
                 token_touch_debounce,
                 admin_stats_cache,
+                smart_view_options_cache,
+                vlib_count_cache,
                 #[cfg(test)]
                 user_categories_cache: Cache::new(16),
                 user_hidden_views_cache,
