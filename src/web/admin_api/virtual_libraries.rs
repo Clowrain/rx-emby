@@ -135,9 +135,9 @@ async fn load_smart_view_metadata_stats(db: &sqlx::PgPool) -> Result<Value, Stri
             'queued', COUNT(*) FILTER (WHERE m.metadata_refresh_requested),
             'failed', COUNT(*) FILTER (WHERE m.metadata_refresh_requested AND m.metadata_retry_count >= 3),
             'coverage', jsonb_build_object(
-                'watch_providers', COUNT(*) FILTER (WHERE m.tmdb_metadata->'watch_providers'->0 IS NOT NULL),
-                'keywords', COUNT(*) FILTER (WHERE m.tmdb_metadata->'keyword_items'->0 IS NOT NULL),
-                'certifications', COUNT(*) FILTER (WHERE m.tmdb_metadata->'certifications'->0 IS NOT NULL),
+                'watch_providers', COUNT(*) FILTER (WHERE cardinality(m.watch_provider_ids) > 0),
+                'keywords', COUNT(*) FILTER (WHERE cardinality(m.keyword_ids) > 0),
+                'certifications', COUNT(*) FILTER (WHERE cardinality(m.certification_ratings) > 0),
                 'release_stages', COUNT(*) FILTER (WHERE m.tmdb_metadata->'release_stages'->0 IS NOT NULL)
             )
         )

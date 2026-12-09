@@ -76,21 +76,9 @@ impl VirtualLibraryRule {
         }
         for (field, enabled, column) in [
             ("categories", !self.categories.is_empty(), "m.category"),
-            (
-                "languages",
-                !self.languages.is_empty(),
-                "m.tmdb_metadata->>'original_language'",
-            ),
-            (
-                "statuses",
-                !self.statuses.is_empty(),
-                "m.tmdb_metadata->>'status'",
-            ),
-            (
-                "tv_types",
-                !self.tv_types.is_empty(),
-                "m.tmdb_metadata->>'tv_type'",
-            ),
+            ("languages", !self.languages.is_empty(), "m.original_language"),
+            ("statuses", !self.statuses.is_empty(), "m.tmdb_status"),
+            ("tv_types", !self.tv_types.is_empty(), "m.tv_type"),
         ] {
             if enabled {
                 add(format!("{column} = ANY(smart_texts({r}->'{field}'))"));
@@ -98,7 +86,7 @@ impl VirtualLibraryRule {
         }
         if !self.exclude_languages.is_empty() {
             add(format!(
-                "NOT (COALESCE(m.tmdb_metadata->>'original_language', '') = ANY(smart_texts({r}->'exclude_languages')))"
+                "NOT (COALESCE(m.original_language, '') = ANY(smart_texts({r}->'exclude_languages')))"
             ));
         }
         for (field, enabled, column, helper, negated) in [
@@ -151,7 +139,7 @@ impl VirtualLibraryRule {
         }
         if !self.genre_ids.is_empty() {
             add(format!(
-                "smart_texts(m.tmdb_metadata->'genre_ids') {genre_op} smart_texts({r}->'genre_ids')"
+                "m.genre_ids {genre_op} smart_ints({r}->'genre_ids')"
             ));
         }
         for (field, enabled, column, op, cast) in [
@@ -174,42 +162,42 @@ impl VirtualLibraryRule {
             (
                 "min_votes",
                 self.min_votes.is_some(),
-                "(m.tmdb_metadata->>'vote_count')::int",
+                "m.vote_count",
                 ">=",
                 "int",
             ),
             (
                 "min_popularity",
                 self.min_popularity.is_some(),
-                "(m.tmdb_metadata->>'popularity')::float8",
+                "m.popularity",
                 ">=",
                 "float8",
             ),
             (
                 "seasons_min",
                 self.seasons_min.is_some(),
-                "(m.tmdb_metadata->>'number_of_seasons')::int",
+                "m.number_of_seasons",
                 ">=",
                 "int",
             ),
             (
                 "seasons_max",
                 self.seasons_max.is_some(),
-                "(m.tmdb_metadata->>'number_of_seasons')::int",
+                "m.number_of_seasons",
                 "<=",
                 "int",
             ),
             (
                 "episodes_min",
                 self.episodes_min.is_some(),
-                "(m.tmdb_metadata->>'number_of_episodes')::int",
+                "m.number_of_episodes",
                 ">=",
                 "int",
             ),
             (
                 "episodes_max",
                 self.episodes_max.is_some(),
-                "(m.tmdb_metadata->>'number_of_episodes')::int",
+                "m.number_of_episodes",
                 "<=",
                 "int",
             ),
@@ -252,39 +240,33 @@ impl VirtualLibraryRule {
             ));
         }
         for (field, enabled, column) in [
-            ("network_ids", !self.network_ids.is_empty(), "networks"),
-            (
-                "company_ids",
-                !self.company_ids.is_empty(),
-                "production_companies",
-            ),
+            ("network_ids", !self.network_ids.is_empty(), "m.network_ids"),
+            ("company_ids", !self.company_ids.is_empty(), "m.company_ids"),
         ] {
             if enabled {
-                add(format!(
-                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'{column}','[]')) v WHERE v->>'id'=ANY(smart_texts({r}->'{field}')))"
-                ));
+                add(format!("{column} && smart_ints({r}->'{field}')"));
             }
         }
         if !self.collection_ids.is_empty() {
             add(format!(
-                "m.tmdb_metadata->'collection'->>'id'=ANY(smart_texts({r}->'collection_ids'))"
+                "m.collection_id = ANY(smart_ints({r}->'collection_ids'))"
             ));
         }
         if self.has_collection.is_some() {
             add(format!(
-                "m.media_type='movie' AND m.metadata_version>=1 AND ((m.tmdb_metadata->'collection'->>'id' IS NOT NULL)=({r}->>'has_collection')::boolean)"
+                "m.media_type='movie' AND m.metadata_version>=1 AND ((m.collection_id IS NOT NULL)=({r}->>'has_collection')::boolean)"
             ));
         }
         if self.runtime_min.is_some() || self.runtime_max.is_some() {
-            let mut ranges = vec!["t::int > 0".to_string()];
+            let mut ranges = vec!["t > 0".to_string()];
             if self.runtime_min.is_some() {
-                ranges.push(format!("t::int>=({r}->>'runtime_min')::int"));
+                ranges.push(format!("t>=({r}->>'runtime_min')::int"));
             }
             if self.runtime_max.is_some() {
-                ranges.push(format!("t::int<=({r}->>'runtime_max')::int"));
+                ranges.push(format!("t<=({r}->>'runtime_max')::int"));
             }
             add(format!(
-                "EXISTS(SELECT 1 FROM unnest(CASE WHEN m.media_type='movie' THEN ARRAY[m.tmdb_metadata->>'runtime'] ELSE smart_texts(m.tmdb_metadata->'episode_run_time') END) t WHERE {})",
+                "EXISTS(SELECT 1 FROM unnest(m.runtimes) t WHERE {})",
                 ranges.join(" AND ")
             ));
         }
@@ -311,72 +293,70 @@ impl VirtualLibraryRule {
         }
         if !self.spoken_languages.is_empty() {
             add(format!(
-                "smart_texts(m.tmdb_metadata->'spoken_language_codes') && smart_texts({r}->'spoken_languages')"
+                "m.spoken_languages && smart_texts({r}->'spoken_languages')"
             ));
         }
         if self.keywords_all && !self.keyword_ids.is_empty() {
             add(format!(
-                "m.tmdb_metadata->'keyword_items' @> (SELECT jsonb_agg(jsonb_build_object('id', id)) FROM jsonb_array_elements({r}->'keyword_ids') id)"
+                "m.keyword_ids @> smart_ints({r}->'keyword_ids')"
             ));
         }
         if !self.exclude_keyword_ids.is_empty() {
             add(format!(
-                "NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'keyword_items','[]')) v WHERE v->>'id'=ANY(smart_texts({r}->'exclude_keyword_ids')))"
+                "NOT (m.keyword_ids && smart_ints({r}->'exclude_keyword_ids'))"
             ));
         }
-        for (field, column, enabled) in [
-            (
-                "keyword_ids",
-                "keyword_items",
-                !self.keywords_all && !self.keyword_ids.is_empty(),
-            ),
-            ("director_ids", "directors", !self.director_ids.is_empty()),
-        ] {
-            if enabled {
+        if !self.keywords_all && !self.keyword_ids.is_empty() {
+            add(format!(
+                "m.keyword_ids && smart_ints({r}->'keyword_ids')"
+            ));
+        }
+        if !self.director_ids.is_empty() {
+            add(format!(
+                "m.director_ids && smart_ints({r}->'director_ids')"
+            ));
+        }
+        if !self.person_ids.is_empty() {
+            add(format!("m.person_ids && smart_ints({r}->'person_ids')"));
+        }
+        if !self.watch_provider_ids.is_empty() {
+            add(format!(
+                "m.watch_provider_ids && smart_ints({r}->'watch_provider_ids')"
+            ));
+            let has_region = self
+                .watch_region
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_types = !self.watch_types.is_empty();
+            if has_region || has_types {
+                let mut conds = vec![format!(
+                    "p->>'id'=ANY(smart_texts({r}->'watch_provider_ids'))"
+                )];
+                if has_region {
+                    conds.push(format!("p->>'region'=upper(trim({r}->>'watch_region'))"));
+                }
+                if has_types {
+                    conds.push(format!("p->>'type'=ANY(smart_texts({r}->'watch_types'))"));
+                }
                 add(format!(
-                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'{column}','[]')) v WHERE v->>'id'=ANY(smart_texts({r}->'{field}')))"
+                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'watch_providers','[]')) p WHERE {})",
+                    conds.join(" AND ")
                 ));
             }
         }
-        if !self.person_ids.is_empty() {
-            add(format!(
-                "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'directors','[]') || COALESCE(m.tmdb_metadata->'cast','[]')) v WHERE v->>'id'=ANY(smart_texts({r}->'person_ids')))"
-            ));
-        }
-        if !self.watch_provider_ids.is_empty() {
-            let mut conds = vec![format!(
-                "p->>'id'=ANY(smart_texts({r}->'watch_provider_ids'))"
-            )];
-            if self
-                .watch_region
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                conds.push(format!("p->>'region'=upper(trim({r}->>'watch_region'))"));
-            }
-            if !self.watch_types.is_empty() {
-                conds.push(format!("p->>'type'=ANY(smart_texts({r}->'watch_types'))"));
-            }
-            add(format!(
-                "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'watch_providers','[]')) p WHERE {})",
-                conds.join(" AND ")
-            ));
-        }
         if !self.certifications.is_empty() {
-            let mut conds = vec![format!(
-                "c->>'rating'=ANY(smart_texts({r}->'certifications'))"
-            )];
+            add(format!(
+                "m.certification_ratings && smart_texts({r}->'certifications')"
+            ));
             if self
                 .cert_region
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                conds.push(format!("c->>'region'=upper(trim({r}->>'cert_region'))"));
+                add(format!(
+                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'certifications','[]')) c WHERE c->>'rating'=ANY(smart_texts({r}->'certifications')) AND c->>'region'=upper(trim({r}->>'cert_region')))"
+                ));
             }
-            add(format!(
-                "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'certifications','[]')) c WHERE {})",
-                conds.join(" AND ")
-            ));
         }
         if self.digital_within_days.is_some() {
             let region_cond = if self
@@ -394,19 +374,19 @@ impl VirtualLibraryRule {
         }
         if self.airing_within_days.is_some() {
             add(format!(
-                "m.media_type='tv' AND NULLIF(m.tmdb_metadata->'next_episode_to_air'->>'air_date','') BETWEEN {today}::text AND ({today}+(({r}->>'airing_within_days')::int))::text"
+                "m.media_type='tv' AND m.next_air_date BETWEEN {today}::text AND ({today}+(({r}->>'airing_within_days')::int))::text"
             ));
         }
         if self.aired_within_days.is_some() {
             add(format!(
-                "m.media_type='tv' AND NULLIF(m.tmdb_metadata->>'last_air_date','') BETWEEN ({today}-(({r}->>'aired_within_days')::int-1))::text AND {today}::text"
+                "m.media_type='tv' AND m.last_air_date BETWEEN ({today}-(({r}->>'aired_within_days')::int-1))::text AND {today}::text"
             ));
         }
         if let Some(lc) = self.local_complete.as_deref().filter(|s| !s.is_empty()) {
             let local_ep_count = "(SELECT COUNT(DISTINCT (sf.season_number, sf.episode_number)) FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=m.id AND f.is_ignored=FALSE AND sf.season_number>0)";
             if lc == "all" {
                 add(format!(
-                    "m.media_type='tv' AND m.tmdb_metadata->>'status'='Ended' AND COALESCE((m.tmdb_metadata->>'number_of_episodes')::int,0)>0 AND {local_ep_count}>=(m.tmdb_metadata->>'number_of_episodes')::int"
+                    "m.media_type='tv' AND m.tmdb_status='Ended' AND COALESCE(m.number_of_episodes,0)>0 AND {local_ep_count}>=m.number_of_episodes"
                 ));
             } else if lc == "aired" {
                 let aired_sum = "(SELECT COALESCE(SUM(s.episode_count),0) FROM work_seasons s WHERE s.work_id=m.id AND s.season_number>0 AND s.episode_count>0)";

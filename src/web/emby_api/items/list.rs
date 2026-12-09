@@ -313,9 +313,6 @@ pub(super) async fn get_user_items_with_default_sort(
         .filter(|s| !s.is_empty());
     let vlib_sort = vlib_rule.as_ref().and_then(|r| r.sort_by.as_deref());
     let sort_key = requested_sort.or(vlib_sort).unwrap_or(default_sort);
-    let sort_by_popularity = sort_key
-        .split(',')
-        .any(|f| f.trim().eq_ignore_ascii_case("Popularity"));
 
     let normalized =
         super::super::metadata_lists::normalize_metadata_query(state, user_id, q).await?;
@@ -386,23 +383,14 @@ pub(super) async fn get_user_items_with_default_sort(
         rule: vlib_rule.as_ref(),
     };
 
-    // 仅按 Popularity 排序时才解压 tmdb_metadata（避免每行 TOAST 解压热度字段）
-    let popularity_select = if sort_by_popularity {
-        ", (m.tmdb_metadata->>'popularity')::float8 AS popularity"
-    } else {
-        ""
-    };
-
-    let mut sql = DynSql::new("");
-    sql.push(&format!(
+    let mut sql = DynSql::new(
         r#"SELECT m.id, m.media_type, m.tmdb_id, m.title, m.sort_title, m.original_title, m.year, m.premiered_at, m.overview, m.genres,
                   m.rating, m.poster_path, m.backdrop_path, m.created_at,
-                  CASE WHEN m.media_type = 'tv' THEN (m.tmdb_metadata->>'number_of_seasons')::int END AS num_seasons,
-                  CASE WHEN m.media_type = 'tv' THEN (m.tmdb_metadata->>'number_of_episodes')::int END AS num_episodes{popularity_select}
+                  CASE WHEN m.media_type = 'tv' THEN m.number_of_seasons END AS num_seasons,
+                  CASE WHEN m.media_type = 'tv' THEN m.number_of_episodes END AS num_episodes
            FROM media_works m
            WHERE "#,
-        popularity_select = popularity_select
-    ));
+    );
     push_media_filters(&mut sql, &filters)?;
     sql.push(" ORDER BY ");
 
