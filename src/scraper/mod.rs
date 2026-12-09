@@ -113,6 +113,7 @@ pub struct ScrapeRuntime {
     manual_sweep: AtomicBool,
     paused: AtomicBool,
     auto_suppressed: AtomicBool,
+    missing_season_scan_clean: AtomicBool,
     last_finished_unix: AtomicI64,
     batch_total: AtomicUsize,
     batch_done: AtomicUsize,
@@ -170,7 +171,13 @@ impl ScrapeRuntime {
 
     pub fn request_sweep(&self) {
         self.auto_suppressed.store(false, Ordering::SeqCst);
+        self.missing_season_scan_clean.store(false, Ordering::Relaxed);
         self.manual_sweep.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+
+    pub fn notify_wake(&self) {
+        self.missing_season_scan_clean.store(false, Ordering::Relaxed);
         self.wake.notify_one();
     }
 
@@ -519,7 +526,7 @@ pub fn spawn_scrape_worker(
             };
             if state.scraper.runtime.is_auto_suppressed() {
                 while priority_rx.try_recv().is_ok() {}
-                poll_delay = Duration::from_secs(3);
+                poll_delay = Duration::from_secs(600);
                 continue;
             }
             if state.scraper.runtime.is_paused() {
@@ -534,7 +541,7 @@ pub fn spawn_scrape_worker(
                     Ok(task) => task.map(|task| (task, false)),
                     Err(e) => {
                         error!("查询待刮削队列异常: {:#}", e);
-                        poll_delay = Duration::from_secs(5);
+                        poll_delay = Duration::from_secs(15);
                         continue;
                     }
                 },
@@ -542,7 +549,8 @@ pub fn spawn_scrape_worker(
             let Some((task, priority)) = next_task else {
                 state.scraper.runtime.set_current_item(None);
                 state.scraper.runtime.clear_idle_counters_if_done();
-                poll_delay = Duration::from_secs(3);
+                // 队列为空时进入 10 分钟低功耗休眠，新同步/手动触发/P0 请求会通过 wake 或 priority_rx 立即唤醒
+                poll_delay = Duration::from_secs(600);
                 continue;
             };
             let result = match task {
@@ -659,50 +667,95 @@ async fn fetch_next_pending_task_with_mode(
 
     if !has_tmdb { return Ok(None); }
 
-    // 3. 正式剧集作品存在未刮削季 / 增量新集 / 连载残缺集
-    let cooldown_cutoff = Utc::now() - ChronoDuration::hours(24);
-    let tv_wid: Option<i64> = sqlx::query_scalar(
+    // 3a. 存在未刮削季（直接命中 idx_work_seasons_pending 部分索引）
+    let pending_season_wid: Option<i64> = sqlx::query_scalar(
         r#"
-        SELECT w.id
-        FROM media_works w
-        WHERE w.media_type = 'tv'
+        SELECT ws.work_id
+        FROM work_seasons ws
+        JOIN media_works w ON w.id = ws.work_id
+        WHERE ws.scrape_attempts = 0
+          AND w.media_type = 'tv'
           AND w.tmdb_id IS NOT NULL
           AND EXISTS (
               SELECT 1 FROM sync_folders f
               WHERE f.work_id = w.id AND f.is_ignored = FALSE
           )
-          AND (
-              EXISTS (
-                  SELECT 1 FROM sync_files sf
-                  JOIN sync_folders f ON f.id = sf.folder_id
-                  WHERE f.work_id = w.id AND f.is_ignored = FALSE
-                    AND NOT EXISTS (
-                        SELECT 1 FROM work_seasons ws
-                        WHERE ws.work_id = w.id AND ws.season_number = CASE WHEN sf.is_special AND NOT sf.manual_override THEN 0 ELSE sf.season_number END
-                    )
-              )
-              OR EXISTS (
-                  SELECT 1 FROM work_seasons ws
-                  WHERE ws.work_id = w.id AND ws.scrape_attempts = 0
-              )
-              OR EXISTS (
-                  SELECT 1 FROM work_episodes we
-                  JOIN work_seasons ws ON ws.work_id = we.work_id AND ws.season_number = we.season_number
-                  WHERE we.work_id = w.id
-                    AND we.meta_incomplete = TRUE
-                    AND we.updated_at <= $1
-                    AND ws.scrape_attempts BETWEEN 1 AND 4
-              )
+        ORDER BY ws.work_id DESC
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(wid) = pending_season_wid {
+        return Ok(Some(ScrapeTask::WorkSeasons(wid)));
+    }
+
+    // 3b. 存在已过冷却期的残缺分集（直接命中 idx_work_episodes_incomplete 部分索引）
+    let cooldown_cutoff = Utc::now() - ChronoDuration::hours(24);
+    let incomplete_ep_wid: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT we.work_id
+        FROM work_episodes we
+        JOIN work_seasons ws ON ws.work_id = we.work_id AND ws.season_number = we.season_number
+        JOIN media_works w ON w.id = we.work_id
+        WHERE we.meta_incomplete = TRUE
+          AND we.updated_at <= $1
+          AND ws.scrape_attempts BETWEEN 1 AND 4
+          AND w.media_type = 'tv'
+          AND w.tmdb_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM sync_folders f
+              WHERE f.work_id = w.id AND f.is_ignored = FALSE
           )
-        ORDER BY w.id DESC
+        ORDER BY we.work_id DESC
         LIMIT 1
         "#,
     )
     .bind(cooldown_cutoff)
     .fetch_optional(&state.db)
     .await?;
-    if let Some(wid) = tv_wid {
+    if let Some(wid) = incomplete_ep_wid {
         return Ok(Some(ScrapeTask::WorkSeasons(wid)));
+    }
+
+    // 3c. 补齐尚未建季记录的剧集：仅在启动后、同步有新增或手动触发时扫描一次，扫空即标记 clean 避免反复全表扫
+    if manual_sweep
+        || !state
+            .scraper
+            .runtime
+            .missing_season_scan_clean
+            .load(Ordering::Relaxed)
+    {
+        let missing_season_wid: Option<i64> = sqlx::query_scalar(
+            r#"
+            SELECT w.id
+            FROM media_works w
+            WHERE w.media_type = 'tv'
+              AND w.tmdb_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM sync_files sf
+                  JOIN sync_folders f ON f.id = sf.folder_id
+                  WHERE f.work_id = w.id AND f.is_ignored = FALSE
+                    AND NOT EXISTS (
+                        SELECT 1 FROM work_seasons ws
+                        WHERE ws.work_id = w.id
+                          AND ws.season_number = CASE WHEN sf.is_special AND NOT sf.manual_override THEN 0 ELSE sf.season_number END
+                    )
+              )
+            ORDER BY w.id DESC
+            LIMIT 1
+            "#,
+        )
+        .fetch_optional(&state.db)
+        .await?;
+        if let Some(wid) = missing_season_wid {
+            return Ok(Some(ScrapeTask::WorkSeasons(wid)));
+        }
+        state
+            .scraper
+            .runtime
+            .missing_season_scan_clean
+            .store(true, Ordering::Relaxed);
     }
 
     Ok(None)

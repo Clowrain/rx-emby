@@ -11,7 +11,8 @@ use tokio::time::{interval, Duration};
 use tracing::{debug, warn};
 
 const MAX_RECENT_SAMPLES: usize = 60;
-const SAMPLE_INTERVAL_SECS: u64 = 30;
+const SAMPLE_INTERVAL_SECS: u64 = 60;
+const DB_FLUSH_INTERVAL_SECS: u64 = 300;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ResourceSample {
@@ -59,11 +60,15 @@ pub struct ResourceDailyRow {
     pub updated_at: DateTime<Utc>,
 }
 
+const IMAGE_CACHE_SUM_TTL_SECS: u64 = 300;
+
 pub struct MonitorState {
     pub started_at: DateTime<Utc>,
     pub recent_samples: RwLock<VecDeque<ResourceSample>>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub prev_cpu_sample: Mutex<Option<(u64, Instant)>>,
+    pub cached_image_cache_mb: Mutex<Option<(f64, Instant)>>,
+    pub last_db_flush: Mutex<Option<Instant>>,
 }
 
 impl Default for MonitorState {
@@ -72,6 +77,8 @@ impl Default for MonitorState {
             started_at: Utc::now(),
             recent_samples: RwLock::new(VecDeque::with_capacity(MAX_RECENT_SAMPLES)),
             prev_cpu_sample: Mutex::new(None),
+            cached_image_cache_mb: Mutex::new(None),
+            last_db_flush: Mutex::new(None),
         }
     }
 }
@@ -215,12 +222,21 @@ pub async fn collect_and_record(state: &AppState) -> anyhow::Result<ResourceSamp
             .await
             .unwrap_or((0.0, 0.0, 0.0, 0.0));
 
-    let cache_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM image_cache_index")
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
-    let image_cache_mb = cache_bytes as f64 / (1024.0 * 1024.0);
+    let image_cache_mb = {
+        let cached = *state.monitor.cached_image_cache_mb.lock().await;
+        if let Some((mb, at)) = cached.filter(|(_, at)| at.elapsed() < Duration::from_secs(IMAGE_CACHE_SUM_TTL_SECS)) {
+            mb
+        } else {
+            let cache_bytes: i64 =
+                sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM image_cache_index")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap_or(0);
+            let mb = cache_bytes as f64 / (1024.0 * 1024.0);
+            *state.monitor.cached_image_cache_mb.lock().await = Some((mb, Instant::now()));
+            mb
+        }
+    };
 
     let sample = ResourceSample {
         sampled_at: Utc::now(),
@@ -251,8 +267,17 @@ pub async fn collect_and_record(state: &AppState) -> anyhow::Result<ResourceSamp
         ring.push_back(sample.clone());
     }
 
-    // 5. 累加更新今日审计汇总表 resource_daily_stats
-    sqlx::query(
+    // 5. 每 5 分钟落库一次今日审计汇总表 resource_daily_stats，减少待机期写盘
+    let should_flush_db = {
+        let mut guard = state.monitor.last_db_flush.lock().await;
+        let due = guard.is_none_or(|at| at.elapsed() >= Duration::from_secs(DB_FLUSH_INTERVAL_SECS));
+        if due {
+            *guard = Some(Instant::now());
+        }
+        due
+    };
+    if should_flush_db {
+        sqlx::query(
         r#"
         INSERT INTO resource_daily_stats (
             stat_date, sample_count,
@@ -303,9 +328,10 @@ pub async fn collect_and_record(state: &AppState) -> anyhow::Result<ResourceSamp
     .bind(sample.db_total_conns as i32)
     .bind(sample.disk_used_gb)
     .bind(sample.disk_usage_pct)
-    .bind(&sample.scenario)
-    .execute(&state.db)
-    .await?;
+        .bind(&sample.scenario)
+        .execute(&state.db)
+        .await?;
+    }
 
     Ok(sample)
 }

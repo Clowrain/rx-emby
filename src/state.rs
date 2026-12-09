@@ -624,9 +624,15 @@ impl AppState {
             info!("AList 配置已变更，旧 Token、直链及目录预热缓存已清空");
         }
 
+        let should_wake_scraper = (!old_cfg.scraper_auto_background && new_cfg.scraper_auto_background)
+            || (old_cfg.tmdb_api_key != new_cfg.tmdb_api_key && !new_cfg.tmdb_api_key.is_empty());
+
         let new_arc = Arc::new(new_cfg);
         self.config.store(new_arc.clone());
         let _ = self.config_tx.send(new_arc);
+        if should_wake_scraper {
+            self.scraper.runtime.notify_wake();
+        }
         Ok(())
     }
 }

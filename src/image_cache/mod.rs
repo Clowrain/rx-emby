@@ -283,7 +283,7 @@ pub fn spawn_image_lru_worker(state: Arc<AppState>) -> tokio::task::JoinHandle<(
         loop {
             tokio::select! {
                 _ = state.shutdown_token.cancelled() => break,
-                _ = sleep(Duration::from_secs(600)) => {
+                _ = sleep(Duration::from_secs(3600)) => {
                     if !state.config.load().image_disk_cache_enabled {
                         continue;
                     }

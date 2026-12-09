@@ -6,24 +6,25 @@ pub mod scanner;
 
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
-use batch_db::{apply_sync_diff_mode, deduplicate_paths, deduplicate_records};
 pub use batch_db::SyncDryRunReport;
+use batch_db::{deduplicate_paths, deduplicate_records, SyncStreamSession};
 use chrono::Utc;
 use recognizer::{Recognizer, RecognizerOptions};
 use reqwest::{Client, Proxy, StatusCode};
 use std::{
     collections::HashMap,
-    io::{Cursor, Read},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncReadExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     time::sleep,
 };
 use tracing::{debug, error, info, warn};
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 const MIN_SYNC_INTERVAL_SEC: u64 = 60;
 const STARTUP_OVERDUE_GRACE: Duration = Duration::from_secs(15);
@@ -33,6 +34,75 @@ const SYNC_ERROR_BACKOFF_SECS: &[u64] = &[300, 900, 1800, 3600];
 const SYNC_LAST_CHECK_KEY: &str = "sync.last_check_at";
 const MAX_SYNC_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ZIP_TXT_BYTES: usize = 256 * 1024 * 1024;
+const SYNC_BUCKET_COUNT: usize = 32;
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalFileStat {
+    source: String,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+}
+
+static LAST_LOCAL_STAT: OnceLock<Mutex<Option<LocalFileStat>>> = OnceLock::new();
+
+fn clear_last_local_stat() {
+    if let Some(lock) = LAST_LOCAL_STAT.get() {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn local_stat_matches(stat: &LocalFileStat) -> bool {
+    LAST_LOCAL_STAT
+        .get()
+        .and_then(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .is_some_and(|prev| prev == *stat)
+}
+
+fn save_last_local_stat(stat: LocalFileStat) {
+    let lock = LAST_LOCAL_STAT.get_or_init(|| Mutex::new(None));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(stat);
+}
+
+fn extract_local_file_stat(source: &str, meta: &std::fs::Metadata) -> LocalFileStat {
+    let (mtime_sec, mtime_nsec) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    LocalFileStat {
+        source: source.to_string(),
+        size: meta.len(),
+        mtime_sec,
+        mtime_nsec,
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "rx-emby-{}-{}",
+            prefix,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建同步临时目录失败: {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 pub fn try_trigger_sync(state: &AppState) -> bool {
     if state.sync_ctrl.is_syncing.load(Ordering::SeqCst) {
@@ -42,9 +112,15 @@ pub fn try_trigger_sync(state: &AppState) -> bool {
     true
 }
 
-enum FetchedSource {
+enum FetchedSourceFile {
     NotModified,
-    Bytes { data: Vec<u8>, etag: Option<String> },
+    Ready {
+        path: PathBuf,
+        file_hash: u64,
+        etag: Option<String>,
+        is_zip: bool,
+        local_stat: Option<LocalFileStat>,
+    },
 }
 
 fn compute_next_run_at(
@@ -324,8 +400,9 @@ pub fn spawn_sync_worker(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                         current_source = new_source;
                         current_interval_sec = new_interval;
                         consecutive_failures = 0;
-                        // 索引源地址变更时清理旧 ETag/哈希游标，避免新源命中旧缓存并立即触发同步
+                        // 索引源地址变更时清理旧 ETag/哈希/本地 stat 游标，避免新源命中旧缓存并立即触发同步
                         *state.sync_ctrl.last_file_hash.write().await = None;
+                        clear_last_local_stat();
                         if let Err(err) = sqlx::query(
                             "DELETE FROM system_configs WHERE config_key IN ('sync.last_etag', 'sync.last_file_hash')",
                         )
@@ -506,12 +583,19 @@ fn build_sync_http_client(proxy_url: Option<&str>) -> Result<Client> {
     Ok(cache.entry(key).or_insert(client).clone())
 }
 
-async fn fetch_source_bytes(
+fn is_zip_magic(source: &str, magic: &[u8]) -> bool {
+    let clean_source = source.split('?').next().unwrap_or(source).to_lowercase();
+    clean_source.ends_with(".zip") || magic.starts_with(&[0x50, 0x4B, 0x03, 0x04])
+}
+
+async fn fetch_source_to_file(
     state: &AppState,
     source: &str,
+    work_dir: &Path,
     last_etag: Option<&str>,
+    has_prev_hash: bool,
     force: bool,
-) -> Result<FetchedSource> {
+) -> Result<FetchedSourceFile> {
     if source.starts_with("http://") || source.starts_with("https://") {
         let proxy = state.config.load().tmdb_proxy_url.clone();
         let client = build_sync_http_client(proxy.as_deref())?;
@@ -553,7 +637,7 @@ async fn fetch_source_bytes(
             }
         };
         if resp.status() == StatusCode::NOT_MODIFIED {
-            return Ok(FetchedSource::NotModified);
+            return Ok(FetchedSourceFile::NotModified);
         }
         let resp = resp.error_for_status()?;
         let new_etag = resp
@@ -561,21 +645,36 @@ async fn fetch_source_bytes(
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+
+        let out_path = work_dir.join("source.raw");
+        let mut file = fs::File::create(&out_path)
+            .await
+            .with_context(|| format!("创建同步下载临时文件失败: {}", out_path.display()))?;
         let mut resp = resp;
-        let initial_cap = resp
-            .content_length()
-            .map(|len| (len as usize).min(MAX_SYNC_DOWNLOAD_BYTES))
-            .unwrap_or(0);
-        let mut data = Vec::with_capacity(initial_cap);
+        let mut hasher = Xxh3::new();
+        let mut total_bytes: usize = 0;
+        let mut magic = [0u8; 4];
+        let mut magic_len: usize = 0;
         while let Some(chunk) = resp.chunk().await? {
-            if data.len().saturating_add(chunk.len()) > MAX_SYNC_DOWNLOAD_BYTES {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > MAX_SYNC_DOWNLOAD_BYTES {
                 return Err(anyhow!("远程索引超过 {} 字节上限", MAX_SYNC_DOWNLOAD_BYTES));
             }
-            data.extend_from_slice(&chunk);
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(chunk.len());
+                magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+                magic_len += take;
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
         }
-        Ok(FetchedSource::Bytes {
-            data,
+        file.flush().await?;
+        Ok(FetchedSourceFile::Ready {
+            path: out_path,
+            file_hash: hasher.digest(),
             etag: new_etag,
+            is_zip: is_zip_magic(source, &magic[..magic_len]),
+            local_stat: None,
         })
     } else {
         let meta1 = fs::metadata(source)
@@ -586,6 +685,10 @@ async fn fetch_source_bytes(
         }
         if meta1.len() > MAX_SYNC_DOWNLOAD_BYTES as u64 {
             return Err(anyhow!("本地索引超过 {} 字节上限", MAX_SYNC_DOWNLOAD_BYTES));
+        }
+        let stat = extract_local_file_stat(source, &meta1);
+        if !force && has_prev_hash && local_stat_matches(&stat) {
+            return Ok(FetchedSourceFile::NotModified);
         }
         sleep(Duration::from_millis(300)).await;
         let meta2 = fs::metadata(source)
@@ -599,41 +702,59 @@ async fn fetch_source_bytes(
                 meta2.len()
             ));
         }
-        let file = fs::File::open(source)
+        let mut file = fs::File::open(source)
             .await
             .with_context(|| format!("读取本地索引文件失败: {}", source))?;
-        let mut data = Vec::with_capacity((meta2.len() as usize).min(MAX_SYNC_DOWNLOAD_BYTES));
-        file.take(MAX_SYNC_DOWNLOAD_BYTES as u64 + 1)
-            .read_to_end(&mut data)
-            .await
-            .with_context(|| format!("读取本地索引文件失败: {}", source))?;
-        if data.len() > MAX_SYNC_DOWNLOAD_BYTES {
-            return Err(anyhow!("本地索引超过 {} 字节上限", MAX_SYNC_DOWNLOAD_BYTES));
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut hasher = Xxh3::new();
+        let mut total_bytes: usize = 0;
+        let mut magic = [0u8; 4];
+        let mut magic_len: usize = 0;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("读取本地索引文件失败: {}", source))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n);
+            if total_bytes > MAX_SYNC_DOWNLOAD_BYTES {
+                return Err(anyhow!("本地索引超过 {} 字节上限", MAX_SYNC_DOWNLOAD_BYTES));
+            }
+            if magic_len < 4 {
+                let take = (4 - magic_len).min(n);
+                magic[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+                magic_len += take;
+            }
+            hasher.update(&buf[..n]);
         }
-        Ok(FetchedSource::Bytes { data, etag: None })
+        Ok(FetchedSourceFile::Ready {
+            path: PathBuf::from(source),
+            file_hash: hasher.digest(),
+            etag: None,
+            is_zip: is_zip_magic(source, &magic[..magic_len]),
+            local_stat: Some(stat),
+        })
     }
 }
 
-fn is_zip_payload(source: &str, raw_bytes: &[u8]) -> bool {
-    let clean_source = source.split('?').next().unwrap_or(source).to_lowercase();
-    clean_source.ends_with(".zip") || raw_bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04])
-}
-
-async fn extract_txt_from_zip(raw_bytes: Vec<u8>) -> Result<Vec<u8>> {
+async fn extract_txt_from_zip_file(zip_path: PathBuf, work_dir: PathBuf) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
-        let cursor = Cursor::new(raw_bytes);
-        let mut archive = zip::ZipArchive::new(cursor).context("解析 .zip 压缩包失败")?;
+        let file = std::fs::File::open(&zip_path)
+            .with_context(|| format!("打开 .zip 压缩包失败: {}", zip_path.display()))?;
+        let mut archive = zip::ZipArchive::new(file).context("解析 .zip 压缩包失败")?;
         if archive.is_empty() {
             return Err(anyhow!(".zip 压缩包内无任何文件"));
         }
 
         let mut target_idx: Option<usize> = None;
         for i in 0..archive.len() {
-            let file = archive.by_index(i)?;
-            if file.is_dir() {
+            let entry = archive.by_index(i)?;
+            if entry.is_dir() {
                 continue;
             }
-            let name = file.name().to_lowercase();
+            let name = entry.name().to_lowercase();
             if name == "strm.txt" || name.ends_with("/strm.txt") {
                 target_idx = Some(i);
                 break;
@@ -648,15 +769,121 @@ async fn extract_txt_from_zip(raw_bytes: Vec<u8>) -> Result<Vec<u8>> {
         if entry.size() > MAX_ZIP_TXT_BYTES as u64 {
             return Err(anyhow!("zip 内 .txt 超过 {} 字节上限", MAX_ZIP_TXT_BYTES));
         }
-        let mut out = Vec::with_capacity((entry.size() as usize).min(MAX_ZIP_TXT_BYTES));
-        entry
-            .take(MAX_ZIP_TXT_BYTES as u64 + 1)
-            .read_to_end(&mut out)
-            .context("解压 .txt 内容失败")?;
-        if out.len() > MAX_ZIP_TXT_BYTES {
+        let out_path = work_dir.join("extracted.txt");
+        let out_file = std::fs::File::create(&out_path)
+            .with_context(|| format!("创建解压临时文件失败: {}", out_path.display()))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+        let mut limited = entry.take(MAX_ZIP_TXT_BYTES as u64 + 1);
+        let copied = std::io::copy(&mut limited, &mut writer).context("流式解压 .txt 内容失败")?;
+        writer.flush()?;
+        if copied > MAX_ZIP_TXT_BYTES as u64 {
             return Err(anyhow!("zip 内 .txt 超过 {} 字节上限", MAX_ZIP_TXT_BYTES));
         }
-        Ok(out)
+        Ok(out_path)
+    })
+    .await?
+}
+
+fn is_alpha_index_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_uppercase()) && matches!(chars.next(), Some(' '))
+}
+
+/// 无损目录级分桶键：同一视频目录及其同级字幕、同级合集/字母索引目录必落入同一桶。
+fn bucket_index_for_line(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let raw = trimmed
+        .split_once('#')
+        .map(|(_, url)| url.trim())
+        .unwrap_or(trimmed);
+    let clean = parser::extract_clean_alist_path(raw)?;
+    let mut segs = clean.split('/').filter(|s| !s.is_empty());
+    let seg0 = segs.next()?;
+    let hash = match segs.next() {
+        Some(seg1) if is_alpha_index_segment(seg1) => {
+            let mut hasher = Xxh3::new();
+            hasher.update(seg0.as_bytes());
+            hasher.update(b"/__ALPHA_INDEX__");
+            hasher.digest()
+        }
+        Some(seg1) => {
+            let mut hasher = Xxh3::new();
+            hasher.update(seg0.as_bytes());
+            hasher.update(b"/");
+            hasher.update(seg1.as_bytes());
+            hasher.digest()
+        }
+        None => xxh3_64(seg0.as_bytes()),
+    };
+    Some((hash as usize) % SYNC_BUCKET_COUNT)
+}
+
+struct PartitionSummary {
+    total_lines: i32,
+    truncated: bool,
+    bucket_paths: Vec<PathBuf>,
+}
+
+async fn partition_txt_into_buckets(
+    txt_path: PathBuf,
+    work_dir: PathBuf,
+    max_lines: usize,
+) -> Result<PartitionSummary> {
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&txt_path)
+            .with_context(|| format!("打开索引文件失败: {}", txt_path.display()))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut writers: Vec<Option<BufWriter<std::fs::File>>> =
+            (0..SYNC_BUCKET_COUNT).map(|_| None).collect();
+        let mut paths: Vec<Option<PathBuf>> = vec![None; SYNC_BUCKET_COUNT];
+        let mut line = String::with_capacity(512);
+        let mut total_lines = 0_i32;
+        let mut truncated = false;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            if max_lines > 0 && (total_lines as usize) >= max_lines {
+                truncated = true;
+                break;
+            }
+            total_lines += 1;
+
+            if let Some(bucket) = bucket_index_for_line(&line) {
+                let writer = match writers[bucket].as_mut() {
+                    Some(w) => w,
+                    None => {
+                        let path = work_dir.join(format!("bucket_{:02}.txt", bucket));
+                        let f = std::fs::File::create(&path).with_context(|| {
+                            format!("创建同步分桶临时文件失败: {}", path.display())
+                        })?;
+                        paths[bucket] = Some(path);
+                        writers[bucket] = Some(BufWriter::with_capacity(16 * 1024, f));
+                        writers[bucket].as_mut().unwrap()
+                    }
+                };
+                writer.write_all(line.as_bytes())?;
+                if !line.ends_with('\n') {
+                    writer.write_all(b"\n")?;
+                }
+            }
+        }
+
+        for mut writer in writers.into_iter().flatten() {
+            writer.flush()?;
+        }
+
+        Ok(PartitionSummary {
+            total_lines,
+            truncated,
+            bucket_paths: paths.into_iter().flatten().collect(),
+        })
     })
     .await?
 }
@@ -719,16 +946,19 @@ pub async fn run_sync_dry_run(
         }
     }
 
-    let FetchedSource::Bytes { data, .. } = fetch_source_bytes(state, &source, None, true).await?
+    let work_dir = TempDirGuard::create("dryrun")?;
+    let FetchedSourceFile::Ready { path, is_zip, .. } =
+        fetch_source_to_file(state, &source, work_dir.path(), None, false, true).await?
     else {
-        return Err(anyhow!("Dry-Run 需要完整索引，索引源返回 HTTP 304"));
+        return Err(anyhow!("Dry-Run 需要完整索引，索引源返回未变更"));
     };
-    let txt = if is_zip_payload(&source, &data) {
-        extract_txt_from_zip(data).await?
+    let txt_path = if is_zip {
+        extract_txt_from_zip_file(path, work_dir.path().to_path_buf()).await?
     } else {
-        data
+        path
     };
-    let mut lines = tokio::io::BufReader::new(txt.as_slice()).lines();
+    let file = fs::File::open(&txt_path).await?;
+    let mut lines = tokio::io::BufReader::with_capacity(64 * 1024, file).lines();
     let recognizer = Recognizer::new(&options);
     let mut report = SyncDryRunReport::default();
     let mut records = Vec::new();
@@ -741,7 +971,6 @@ pub async fn run_sync_dry_run(
         }
     }
     drop(lines);
-    drop(txt);
     recognizer.refine(&mut records);
     batch_db::dry_run_diff(&state.db, &deduplicate_paths(records), report).await
 }
@@ -789,9 +1018,19 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
     )
     .await;
 
-    let fetched = match fetch_source_bytes(state, &source, persisted_etag.as_deref(), force).await {
-        Ok(FetchedSource::NotModified) if reparse => {
-            let error = anyhow!("全量重解析需要完整索引，索引源返回 HTTP 304");
+    let work_dir = TempDirGuard::create("sync")?;
+    let fetched = match fetch_source_to_file(
+        state,
+        &source,
+        work_dir.path(),
+        persisted_etag.as_deref(),
+        mem_hash.is_some(),
+        force,
+    )
+    .await
+    {
+        Ok(FetchedSourceFile::NotModified) if reparse => {
+            let error = anyhow!("全量重解析需要完整索引，索引源返回未变更");
             record_sync_failure(
                 &state.db,
                 log_id,
@@ -803,8 +1042,8 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
             .await?;
             return Err(error);
         }
-        Ok(FetchedSource::NotModified) => {
-            info!("远程索引源 ETag 未变更 (304 Not Modified)，跳过本次同步");
+        Ok(FetchedSourceFile::NotModified) => {
+            info!("索引源未变更（HTTP 304 或本地 mtime/size 一致），跳过本次同步");
             let now = Utc::now();
             *state.sync_ctrl.last_sync_time.write().await = Some(now);
             save_persisted_cursor(
@@ -823,7 +1062,13 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
             }
             return Ok(());
         }
-        Ok(FetchedSource::Bytes { data, etag }) => (data, etag),
+        Ok(FetchedSourceFile::Ready {
+            path,
+            file_hash,
+            etag,
+            is_zip,
+            local_stat,
+        }) => (path, file_hash, etag, is_zip, local_stat),
         Err(e) => {
             let err_msg = format!("{:#}", e);
             if let Err(log_err) = record_sync_failure(
@@ -842,10 +1087,12 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
         }
     };
 
-    let (raw_bytes, new_etag) = fetched;
-    let file_hash = xxh3_64(&raw_bytes);
+    let (source_path, file_hash, new_etag, is_zip, local_stat) = fetched;
     if !force && mem_hash == Some(file_hash) {
         info!("索引文件哈希未变更 ({:#x})，跳过本次入库", file_hash);
+        if let Some(stat) = local_stat {
+            save_last_local_stat(stat);
+        }
         let now = Utc::now();
         *state.sync_ctrl.last_sync_time.write().await = Some(now);
         save_persisted_cursor(
@@ -869,7 +1116,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
     }
 
     let pipeline_res: Result<SyncPipelineOutcome> = async {
-        let txt_bytes = if is_zip_payload(&source, &raw_bytes) {
+        let txt_path = if is_zip {
             set_sync_progress(
                 state,
                 SyncProgressUpdate {
@@ -877,17 +1124,17 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
                     started_at,
                     stage: "extracting",
                     step: 2,
-                    percent: 25,
-                    message: "正在解压 .zip 压缩索引…".to_string(),
+                    percent: 22,
+                    message: "正在流式解压 .zip 压缩索引…".to_string(),
                     scanned_lines: 0,
                     valid_records: 0,
                 },
             )
             .await;
-            info!("检测到 .zip 压缩索引源，正在内存中解压...");
-            extract_txt_from_zip(raw_bytes).await?
+            info!("检测到 .zip 压缩索引源，正在流式解压至临时目录...");
+            extract_txt_from_zip_file(source_path, work_dir.path().to_path_buf()).await?
         } else {
-            raw_bytes
+            source_path
         };
 
         set_sync_progress(
@@ -897,88 +1144,95 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
                 started_at,
                 stage: "parsing",
                 step: 3,
-                percent: 35,
-                message: "正在逐行解析索引内容…".to_string(),
+                percent: 32,
+                message: "正在按目录流式分桶切分索引…".to_string(),
                 scanned_lines: 0,
                 valid_records: 0,
             },
         )
         .await;
 
-        let mut lines = tokio::io::BufReader::new(txt_bytes.as_slice()).lines();
-        let mut total_lines = 0_i32;
-        let mut truncated = false;
-        let mut parsed_records = Vec::with_capacity(8_192);
-        let mut subtitle_index = scanner::SubtitleIndex::default();
-
-        while let Some(line) = lines.next_line().await? {
-            if max_lines > 0 && (total_lines as usize) >= max_lines {
-                truncated = true;
-                break;
-            }
-            total_lines += 1;
-
-            subtitle_index.add_line(&line);
-            if let Ok(rec) = recognizer.parse(&line, &mut Vec::new()) {
-                parsed_records.push(rec);
-            }
-
-            if total_lines % 20_000 == 0 {
-                let pct = (35 + ((total_lines / 20_000).min(25) as u8)).min(60);
-                set_sync_progress(
-                    state,
-                    SyncProgressUpdate {
-                        log_id,
-                        started_at,
-                        stage: "parsing",
-                        step: 3,
-                        percent: pct,
-                        message: format!(
-                            "正在解析索引行（已扫描 {} 行，命中 {} 条视频）…",
-                            total_lines,
-                            parsed_records.len()
-                        ),
-                        scanned_lines: total_lines,
-                        valid_records: parsed_records.len() as i32,
-                    },
-                )
-                .await;
-            }
-        }
-
-        drop(lines);
-        drop(txt_bytes);
-        crate::state::trim_process_memory();
+        let partition = partition_txt_into_buckets(
+            txt_path,
+            work_dir.path().to_path_buf(),
+            max_lines,
+        )
+        .await?;
+        let total_lines = partition.total_lines;
+        let truncated = partition.truncated;
+        let bucket_paths = partition.bucket_paths;
+        let total_buckets = bucket_paths.len().max(1);
 
         info!(
-            "索引解析完成：读取行数 {}，命中有效视频行 {}，开始择优去重...",
+            "索引流式分桶完成：读取行数 {}，生成 {} 个非空目录桶，开始逐桶解析入库...",
             total_lines,
-            parsed_records.len()
+            bucket_paths.len()
         );
 
-        set_sync_progress(
-            state,
-            SyncProgressUpdate {
-                log_id,
-                started_at,
-                stage: "deduplicating",
-                step: 4,
-                percent: 68,
-                message: format!("正在对 {} 条视频源择优去重…", parsed_records.len()),
-                scanned_lines: total_lines,
-                valid_records: parsed_records.len() as i32,
-            },
+        let mut session = SyncStreamSession::begin(
+            &state.db,
+            batch_size,
+            force,
+            reparse,
+            truncated,
         )
-        .await;
+        .await?;
+        let mut total_valid_records = 0_i32;
 
-        subtitle_index.attach(&mut parsed_records);
-        drop(subtitle_index);
-        recognizer.refine(&mut parsed_records);
-        let deduped = if reparse {
-            deduplicate_paths(parsed_records)
-        } else {
-            deduplicate_records(parsed_records)
-        };
+        for (bucket_idx, bucket_path) in bucket_paths.into_iter().enumerate() {
+            let file = fs::File::open(&bucket_path)
+                .await
+                .with_context(|| format!("打开同步分桶文件失败: {}", bucket_path.display()))?;
+            let mut lines = tokio::io::BufReader::with_capacity(64 * 1024, file).lines();
+            let mut parsed_records = Vec::with_capacity(2_048);
+            let mut subtitle_index = scanner::SubtitleIndex::default();
+            let mut scratch = Vec::new();
+
+            while let Some(line) = lines.next_line().await? {
+                subtitle_index.add_line(&line);
+                if let Ok(rec) = recognizer.parse(&line, &mut scratch) {
+                    parsed_records.push(rec);
+                }
+            }
+            drop(lines);
+            let _ = fs::remove_file(&bucket_path).await;
+
+            subtitle_index.attach(&mut parsed_records);
+            drop(subtitle_index);
+            recognizer.refine(&mut parsed_records);
+            let deduped = if reparse {
+                deduplicate_paths(parsed_records)
+            } else {
+                deduplicate_records(parsed_records)
+            };
+            total_valid_records += deduped.len() as i32;
+
+            session.process_bucket(deduped).await?;
+
+            let done = bucket_idx + 1;
+            let pct = (40 + ((done * 50) / total_buckets) as u8).min(90);
+            set_sync_progress(
+                state,
+                SyncProgressUpdate {
+                    log_id,
+                    started_at,
+                    stage: if done == total_buckets {
+                        "writing_db"
+                    } else {
+                        "deduplicating"
+                    },
+                    step: if done == total_buckets { 5 } else { 4 },
+                    percent: pct,
+                    message: format!(
+                        "正在逐桶解析并入库（{}/{} 桶，累计有效视频 {} 条）…",
+                        done, total_buckets, total_valid_records
+                    ),
+                    scanned_lines: total_lines,
+                    valid_records: total_valid_records,
+                },
+            )
+            .await;
+        }
 
         set_sync_progress(
             state,
@@ -987,18 +1241,18 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
                 started_at,
                 stage: "writing_db",
                 step: 5,
-                percent: 82,
-                message: format!("正在增量比对并写入数据库（去重后 {} 条）…", deduped.len()),
+                percent: 94,
+                message: "正在完成失效资源对账与事务提交…".to_string(),
                 scanned_lines: total_lines,
-                valid_records: deduped.len() as i32,
+                valid_records: total_valid_records,
             },
         )
         .await;
 
-        let stats = apply_sync_diff_mode(
-            &state.db, deduped, total_lines, batch_size, force, reparse, truncated,
-        )
-        .await?;
+        let stats = session.finish(total_lines).await?;
+        if let Some(stat) = local_stat {
+            save_last_local_stat(stat);
+        }
         if stats.deleted_episodes > 0 {
             state.caches.collage_cache.invalidate_all();
         }
@@ -1077,6 +1331,9 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
                     warn!(folder_id = fid, %error, "无法将同步变更的目录加入刮削队列");
                 }
             }
+            if added > 0 || new_media > 0 {
+                state.scraper.runtime.notify_wake();
+            }
 
             state.caches.admin_stats_cache.invalidate_all();
             if reparse || added > 0 || deleted > 0 {
@@ -1124,8 +1381,9 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_next_run_at, compute_retry_backoff_sec, remaining_wait_secs,
-        schedule_after_sync, should_fold_consecutive_failure, SYNC_ERROR_BACKOFF_SECS,
+        bucket_index_for_line, compute_next_run_at, compute_retry_backoff_sec,
+        remaining_wait_secs, schedule_after_sync, should_fold_consecutive_failure,
+        SYNC_ERROR_BACKOFF_SECS,
     };
     use chrono::{Duration as ChronoDuration, Utc};
     use std::time::Duration;
@@ -1242,5 +1500,21 @@ mod tests {
             Some("下载索引源失败: tls handshake eof\n"),
             "下载索引源失败: tls handshake eof"
         ));
+    }
+
+    #[test]
+    fn bucket_index_keeps_same_folder_subtitles_and_alpha_index_together() {
+        assert_eq!(bucket_index_for_line(""), None);
+        assert_eq!(bucket_index_for_line("# comment"), None);
+
+        let video = bucket_index_for_line("剧集/三体/S01E01.strm#/d/剧集/三体/S01E01.mkv");
+        let sub = bucket_index_for_line("剧集/三体/S01E01.zh.srt#/d/剧集/三体/S01E01.zh.srt");
+        assert!(video.is_some());
+        assert_eq!(video, sub);
+
+        let alpha_a = bucket_index_for_line("电影/A 动作/片A.strm#/d/电影/A 动作/片A.mkv");
+        let alpha_b = bucket_index_for_line("电影/B 喜剧/片B.strm#/d/电影/B 喜剧/片B.mkv");
+        assert!(alpha_a.is_some());
+        assert_eq!(alpha_a, alpha_b);
     }
 }
