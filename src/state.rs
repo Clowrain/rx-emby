@@ -243,6 +243,26 @@ pub struct EnabledVirtualLibrary {
     pub audience: Vec<String>,
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MediaListRow {
+    pub id: i64,
+    pub media_type: String,
+    pub tmdb_id: Option<i32>,
+    pub title: String,
+    pub sort_title: Option<String>,
+    pub original_title: Option<String>,
+    pub year: Option<i32>,
+    pub premiered_at: Option<String>,
+    pub overview: Option<String>,
+    pub genres: Vec<String>,
+    pub rating: f32,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub num_seasons: Option<i32>,
+    pub num_episodes: Option<i32>,
+}
+
 pub struct CacheLayer {
     /// Key = "{path_hash}:{client_ua}", Value = 网盘直链 raw_url
     pub alist_direct_urls: Cache<String, String>,
@@ -281,6 +301,10 @@ pub struct CacheLayer {
     pub user_hidden_views_cache: Cache<String, Vec<String>>,
     /// 启用的虚拟媒体库缓存（全局短 TTL）。
     pub enabled_vlibs_cache: Cache<String, Vec<EnabledVirtualLibrary>>,
+    /// 智能视图列表页短时缓存与并发合并（Singleflight）：吸收客户端双发与重复 TOAST 扫描。
+    pub vlib_list_cache: Cache<String, Arc<(Vec<MediaListRow>, i64)>>,
+    /// 剧集季/分集刮削入队去抖：同一 work_id 在 10 分钟内至多入队一次。
+    pub season_scrape_debounce: Cache<i64, ()>,
     /// 元数据标签反查映射缓存（prefix:col_expr -> (tag_id -> 原始名称)）。
     pub metadata_tag_map_cache: Cache<String, Arc<std::collections::HashMap<String, String>>>,
 }
@@ -306,6 +330,8 @@ impl CacheLayer {
         self.user_categories_cache.run_pending_tasks().await;
         self.user_hidden_views_cache.run_pending_tasks().await;
         self.enabled_vlibs_cache.run_pending_tasks().await;
+        self.vlib_list_cache.run_pending_tasks().await;
+        self.season_scrape_debounce.run_pending_tasks().await;
         self.metadata_tag_map_cache.run_pending_tasks().await;
     }
 }
@@ -456,6 +482,16 @@ impl AppState {
             .time_to_live(Duration::from_secs(30))
             .build();
 
+        let vlib_list_cache = Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(60))
+            .build();
+
+        let season_scrape_debounce = Cache::builder()
+            .max_capacity(4_096)
+            .time_to_live(Duration::from_secs(600))
+            .build();
+
         let metadata_tag_map_cache = Cache::builder()
             .max_capacity(8)
             .time_to_live(Duration::from_secs(60))
@@ -497,6 +533,8 @@ impl AppState {
                 user_categories_cache: Cache::new(16),
                 user_hidden_views_cache,
                 enabled_vlibs_cache,
+                vlib_list_cache,
+                season_scrape_debounce,
                 metadata_tag_map_cache,
             },
             sessions: DashMap::new(),
@@ -545,6 +583,21 @@ impl AppState {
     /// 清理已断开但未收到 Stopped 信号的过期僵尸会话
     pub fn prune_stale_sessions(&self) {
         self.sessions.retain(|_, s| s.is_active());
+    }
+
+    /// 带 10 分钟内存去抖的剧集季/分集刮削入队，避免客户端打开单部剧时多个接口重复触发 TMDB 刮削。
+    pub async fn try_enqueue_work_seasons(&self, work_id: i64) {
+        if self.caches.season_scrape_debounce.get(&work_id).await.is_some() {
+            return;
+        }
+        self.caches.season_scrape_debounce.insert(work_id, ()).await;
+        if let Err(error) = self
+            .scraper
+            .priority_tx
+            .try_send(ScrapeTask::WorkSeasons(work_id))
+        {
+            tracing::debug!(work_id, %error, "failed to enqueue season metadata prewarm");
+        }
     }
 
     /// 主动触发全部 Moka 缓存的延迟淘汰与失效回收，并归还 glibc 空闲堆页，

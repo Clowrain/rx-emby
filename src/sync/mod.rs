@@ -1338,6 +1338,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
             state.caches.admin_stats_cache.invalidate_all();
             if reparse || added > 0 || deleted > 0 {
                 state.caches.metadata_tag_map_cache.invalidate_all();
+                state.caches.vlib_list_cache.invalidate_all();
             }
             // Newly inserted staging folders are not visible in /Items until scraping verifies them.
             // Only announce a broad library refresh when indexed content was actually removed.

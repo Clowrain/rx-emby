@@ -11,13 +11,7 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
     limit: i64,
 ) -> Result<Value, (StatusCode, String)> {
     let cfg = state.config.load();
-    if let Err(error) = state
-        .scraper
-        .priority_tx
-        .try_send(ScrapeTask::WorkSeasons(work_id))
-    {
-        tracing::debug!(work_id, %error, "failed to enqueue season metadata prewarm");
-    }
+    state.try_enqueue_work_seasons(work_id).await;
 
     let series_poster: Option<String> =
         sqlx::query_scalar("SELECT poster_path FROM media_works WHERE id = $1")
@@ -152,13 +146,7 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     limit: i64,
 ) -> Result<Value, (StatusCode, String)> {
     let cfg = state.config.load();
-    if let Err(error) = state
-        .scraper
-        .priority_tx
-        .try_send(ScrapeTask::WorkSeasons(work_id))
-    {
-        tracing::debug!(work_id, %error, "failed to enqueue season metadata prewarm");
-    }
+    state.try_enqueue_work_seasons(work_id).await;
 
     let media_meta: Option<(Option<i32>, String, String)> =
         sqlx::query_as("SELECT tmdb_id, media_type, title FROM media_works WHERE id = $1")

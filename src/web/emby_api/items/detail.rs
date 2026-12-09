@@ -131,13 +131,7 @@ async fn get_item_detail_inner(
         };
 
         if work.media_type == "tv" {
-            if let Err(error) = state
-                .scraper
-                .priority_tx
-                .try_send(ScrapeTask::WorkSeasons(wid))
-            {
-                tracing::debug!(work_id = wid, %error, "failed to enqueue season metadata prewarm");
-            }
+            state.try_enqueue_work_seasons(wid).await;
         }
 
         let is_fav: bool = sqlx::query_scalar(

@@ -1,5 +1,5 @@
 pub(super) use crate::smart_views::VirtualLibraryRule;
-pub(super) use crate::state::{AppState, ScrapeTask};
+pub(super) use crate::state::AppState;
 pub(super) use crate::web::emby_api::auth::{extract_emby_token, resolve_valid_user_id_with_query};
 pub(super) use crate::web::emby_api::ids::{
     build_search_pattern, numeric_tmdb_id, parse_episode_id, parse_season_id, parse_work_id,
@@ -24,25 +24,7 @@ pub(super) use sqlx::{postgres::PgArguments, Arguments, Encode, Postgres};
 pub(super) use std::{collections::HashSet, sync::Arc};
 pub(super) use uuid::Uuid;
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub(super) struct MediaListRow {
-    pub(super) id: i64,
-    pub(super) media_type: String,
-    pub(super) tmdb_id: Option<i32>,
-    pub(super) title: String,
-    pub(super) sort_title: Option<String>,
-    pub(super) original_title: Option<String>,
-    pub(super) year: Option<i32>,
-    pub(super) premiered_at: Option<String>,
-    pub(super) overview: Option<String>,
-    pub(super) genres: Vec<String>,
-    pub(super) rating: f32,
-    pub(super) poster_path: Option<String>,
-    pub(super) backdrop_path: Option<String>,
-    pub(super) created_at: chrono::DateTime<chrono::Utc>,
-    pub(super) num_seasons: Option<i32>,
-    pub(super) num_episodes: Option<i32>,
-}
+pub(super) use crate::state::MediaListRow;
 
 /// 动态 SQL 构建器：只拼接实际需要的谓词，绑定值与 `$N` 编号严格一一对应，
 /// 避免 `($1 IS NULL OR ...)` 泛化谓词阻断 PostgreSQL 最优查询计划

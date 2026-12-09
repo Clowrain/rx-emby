@@ -111,7 +111,9 @@ pub(super) async fn require_admin_auth(
         .caches
         .token_touch_debounce
         .try_get_with(token.clone(), async {
-            sqlx::query("UPDATE access_tokens SET last_used_at = NOW() WHERE token = $1")
+            sqlx::query(
+                "UPDATE access_tokens SET last_used_at = NOW() WHERE token = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '5 minutes')",
+            )
                 .bind(&token)
                 .execute(&state.db)
                 .await?;

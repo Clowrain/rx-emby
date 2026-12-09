@@ -257,6 +257,7 @@ pub(super) async fn reorder_virtual_libraries(
 
     tx.commit().await.map_err(db_error)?;
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.vlib_list_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     Ok(Json(json!({"status": "ok"})))
 }
@@ -426,6 +427,7 @@ pub(super) async fn save_virtual_library(
     tx.commit().await.map_err(db_error)?;
     state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.vlib_list_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
     invalidate_vlib_image_meta(&state, vlib_id).await;
@@ -741,6 +743,7 @@ pub(super) async fn apply_import_virtual_libraries(
 
     state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.vlib_list_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     cleanup_orphan_custom_covers(&state.db, &custom_covers_dir).await;
     for id in touched_ids {
@@ -798,6 +801,7 @@ pub(super) async fn delete_virtual_library(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.caches.user_hidden_views_cache.invalidate_all();
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.vlib_list_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
 
     let cfg = state.config.load();
@@ -980,6 +984,7 @@ pub(super) async fn queue_metadata_backfill(
             .start_batch("深度元数据补齐", result.rows_affected() as usize);
     }
     invalidate_enabled_vlibs_cache(&state.caches.enabled_vlibs_cache);
+    state.caches.vlib_list_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     state.caches.collage_cache.invalidate_all();
     Ok(Json(

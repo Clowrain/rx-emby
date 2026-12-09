@@ -421,26 +421,84 @@ pub(super) async fn get_user_items_with_default_sort(
 
     sql.push_pagination(limit, offset)?;
 
-    let rows: Vec<MediaListRow> =
-        sqlx::query_as_with::<Postgres, MediaListRow, _>(&sql.sql, sql.args)
-            .fetch_all(&state.db)
-            .await
-            .map_err(|e| {
-                tracing::error!("查询媒体列表失败: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-            })?;
+    let can_cache_vlib = vlib_rule.is_some()
+        && !only_favorite
+        && !only_played
+        && !only_unplayed
+        && user_uses == 0
+        && !sort_key
+            .split(',')
+            .any(|f| f.trim().eq_ignore_ascii_case("Random"))
+        && search_pattern.is_none()
+        && search_tmdb.is_none()
+        && explicit_ids.is_none()
+        && filters.genres.is_none()
+        && filters.studios.is_none()
+        && filters.tags.is_none()
+        && filters.years.is_none()
+        && filters.official_ratings.is_none()
+        && filters.persons.is_none()
+        && filters.artists.is_none()
+        && filters.genre_ids.is_none()
+        && filters.studio_ids.is_none();
 
-    let total = if rows.is_empty() && offset == 0 && limit > 0 {
-        0
-    } else if !rows.is_empty() && (rows.len() as i64) < limit {
-        offset + rows.len() as i64
-    } else {
-        let mut count_sql = DynSql::new("SELECT COUNT(*) FROM media_works m WHERE ");
-        push_media_filters(&mut count_sql, &filters)?;
-        sqlx::query_scalar_with::<Postgres, i64, _>(&count_sql.sql, count_sql.args)
-            .fetch_one(&state.db)
+    let fetch_page = async {
+        let rows: Vec<MediaListRow> =
+            sqlx::query_as_with::<Postgres, MediaListRow, _>(&sql.sql, sql.args)
+                .fetch_all(&state.db)
+                .await
+                .map_err(|e| {
+                    tracing::error!("查询媒体列表失败: {}", e);
+                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                })?;
+
+        let total = if rows.is_empty() && offset == 0 && limit > 0 {
+            0
+        } else if !rows.is_empty() && (rows.len() as i64) < limit {
+            offset + rows.len() as i64
+        } else {
+            let mut count_sql = DynSql::new("SELECT COUNT(*) FROM media_works m WHERE ");
+            push_media_filters(&mut count_sql, &filters)?;
+            sqlx::query_scalar_with::<Postgres, i64, _>(&count_sql.sql, count_sql.args)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        };
+        Ok::<_, (StatusCode, String)>(Arc::new((rows, total)))
+    };
+
+    let (rows, total) = if can_cache_vlib {
+        let key_payload = format!(
+            "{}|{}|{:?}|{:?}|{}|{:?}|{}|{}",
+            q.parent_id.as_deref().unwrap_or(""),
+            rule_json
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            access_scope,
+            media_type_filter,
+            sort_key,
+            sort_order,
+            limit,
+            offset
+        );
+        let cache_key = format!(
+            "vlib:{:016x}",
+            xxhash_rust::xxh3::xxh3_64(key_payload.as_bytes())
+        );
+        let cached = state
+            .caches
+            .vlib_list_cache
+            .try_get_with(cache_key, fetch_page)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (*e).clone())?;
+        (cached.0.clone(), cached.1)
+    } else {
+        let page = fetch_page.await?;
+        match Arc::try_unwrap(page) {
+            Ok(inner) => inner,
+            Err(shared) => (shared.0.clone(), shared.1),
+        }
     };
 
     // 批量加载当前用户的收藏集合与播放历史，填充 UserData
