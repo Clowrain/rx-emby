@@ -70,7 +70,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
         let (stem, _) =
             parser::video_stem_container(&rec.file_name).unwrap_or((&rec.file_name, String::new()));
         let (stem, _) = words::apply(rules, stem, &mut Vec::new());
-        if let Some(ep) = tokens::bare(&stem) {
+        if let Some(ep) = tokens::bare_episode(&stem) {
             numbered.entry(parent.to_owned()).or_default().insert(ep);
         } else if rec.inferred_media_type == "movie" && rec.root_dir.contains("::") {
             *split_dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
@@ -98,7 +98,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                 .rsplit_once('.')
                 .map_or(rec.file_name.as_str(), |(s, _)| s);
             let (stem, offset) = words::apply(rules, stem, &mut Vec::new());
-            if let Some(ep) = tokens::bare(&stem) {
+            if let Some(ep) = tokens::bare_episode(&stem) {
                 rec.inferred_media_type = "tv".into();
                 if rec.inferred_category == "电影" {
                     rec.inferred_category = "电视剧".into();

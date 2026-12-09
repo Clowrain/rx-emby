@@ -111,6 +111,27 @@ pub(super) fn bare(s: &str) -> Option<i32> {
     BARE.is_match(s).then(|| s.parse().ok()).flatten()
 }
 
+/// 识别「纯数字集号」或「数字集号 + 纯画质/语言后缀」（如 `01_4K`、`02.1080p.H265`、`03.国语`）。
+/// 若剥离技术词/语言尾缀后仍残留真实片名文字（如 `01.千与千寻.1080p`），返回 `None`，避免误伤电影合集。
+pub(super) fn bare_episode(s: &str) -> Option<i32> {
+    if let Some(ep) = bare(s) {
+        return Some(ep);
+    }
+    pattern!(
+        BARE_QUALITY_TAG,
+        r"(?i)(^|[\s._-])(?:uhd|fhd|hd|hq|bd|dvd|web|高码率?|高帧率?|\d{2,3}帧|杜比视界?|臻彩|菁彩)($|[\s._-])"
+    );
+    let normalized = s.replace('_', " ");
+    let cleaned = BRACKET_NOISE.replace_all(&normalized, " ");
+    let cleaned = TECH.replace_all(&cleaned, "$1 $2");
+    let cleaned = TECH.replace_all(&cleaned, "$1 $2");
+    let cleaned = BARE_QUALITY_TAG.replace_all(&cleaned, "$1 $2");
+    let cleaned = BARE_QUALITY_TAG.replace_all(&cleaned, "$1 $2");
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = LANG_VERSION_TAIL.replace(&cleaned, "");
+    bare(&cleaned)
+}
+
 pub(super) fn loose(s: &str) -> Option<i32> {
     let cleaned = DATE.replace_all(s, " ");
     let cleaned = SERIES_HINT.replace_all(&cleaned, " ");
