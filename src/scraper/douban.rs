@@ -81,6 +81,15 @@ pub async fn search_douban_candidates(
     Ok(rows
         .iter()
         .filter_map(|row| {
+            // /j/subject_suggest 会混入影人条目（type="celebrity"，URL 为 /celebrity/<id>/），
+            // 仅保留影视条目（/subject/<id>/），避免把影人 ID 当作 subject 请求触发 404。
+            if row["type"].as_str() == Some("celebrity")
+                || row["url"]
+                    .as_str()
+                    .is_some_and(|u| !u.contains("/subject/"))
+            {
+                return None;
+            }
             let id = row["id"].as_str()?.parse::<i64>().ok()?;
             let kind = row["sub_title"].as_str();
             let mtype = if kind.is_some_and(|s| s.contains("电视剧")) {

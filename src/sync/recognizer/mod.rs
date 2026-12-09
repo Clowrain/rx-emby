@@ -183,11 +183,12 @@ impl Recognizer {
                     !left.is_empty() && tokens::title_key(left) == tokens::title_key(right)
                 })
         });
+        let file_title_generic = parser::is_generic_non_title(&file.title);
         let folder_is_work = !folder.title.is_empty()
-            && (names_match || file.title.is_empty() || id_root.is_some() && !leaf.is_empty());
+            && (names_match || file_title_generic || id_root.is_some() && !leaf.is_empty());
         let (preferred, alternate) = if is_tv
             || folder_is_work && tokens::has_chinese(&folder.title)
-            || file.title.is_empty()
+            || file_title_generic
         {
             (&folder, &file)
         } else {
