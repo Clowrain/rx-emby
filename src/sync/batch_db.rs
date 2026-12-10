@@ -3,7 +3,9 @@ use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use tracing::{info, warn};
+#[cfg(test)]
+use tracing::info;
+use tracing::warn;
 
 #[derive(Debug, Default, Clone)]
 pub struct SyncDiffStats {
@@ -825,6 +827,7 @@ pub(super) async fn dry_run_diff(
 }
 
 /// 执行增量差量比对并批量写入同步目录和文件。
+#[cfg(test)]
 pub async fn apply_sync_diff(
     db: &PgPool,
     records: Vec<ParsedStrmRecord>,
@@ -835,6 +838,7 @@ pub async fn apply_sync_diff(
     apply_sync_diff_mode(db, records, total_lines, batch_size, force, false, false).await
 }
 
+#[cfg(test)]
 pub(super) async fn apply_sync_diff_mode(
     db: &PgPool,
     records: Vec<ParsedStrmRecord>,

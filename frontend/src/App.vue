@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
 import {
   LayoutDashboard,
   Film,
@@ -15,9 +15,7 @@ import {
   Cpu,
   ListTodo,
   Menu,
-  Search,
-  Sun,
-  Moon
+  Search
 } from 'lucide-vue-next'
 import {
   adminApi,
@@ -26,7 +24,6 @@ import {
   setUnauthorizedHandler
 } from './api/admin'
 import { confirmState, resolveConfirm } from './composables/useToast'
-import { useTheme } from './composables/useTheme'
 import LoginView from './components/LoginView.vue'
 import AdminSidebar from './components/layout/AdminSidebar.vue'
 import MobileBottomNav from './components/layout/MobileBottomNav.vue'
@@ -36,19 +33,18 @@ import ToastContainer from './components/layout/ToastContainer.vue'
 import ConfirmModal from './components/layout/ConfirmModal.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import OverviewDashboard from './components/OverviewDashboard.vue'
-import PosterWallTab from './components/PosterWallTab.vue'
-import MediaDetailDrawer from './components/MediaDetailDrawer.vue'
-import VirtualLibrariesTab from './components/VirtualLibrariesTab.vue'
-import BaseCoversTab from './components/BaseCoversTab.vue'
-import ActiveSessionsTab from './components/ActiveSessionsTab.vue'
-import UsersAndSessionsTab from './components/UsersAndSessionsTab.vue'
-import TaskCenterTab from './components/TaskCenterTab.vue'
-import SyncAndScrapeTab from './components/SyncAndScrapeTab.vue'
-import ImageCacheTab from './components/ImageCacheTab.vue'
-import HotConfigTab from './components/HotConfigTab.vue'
-import ResourceMonitorTab from './components/ResourceMonitorTab.vue'
 
-const { palette, palettes, resolvedTheme, setPalette, toggleLightDark } = useTheme()
+const PosterWallTab = defineAsyncComponent(() => import('./components/PosterWallTab.vue'))
+const MediaDetailDrawer = defineAsyncComponent(() => import('./components/MediaDetailDrawer.vue'))
+const VirtualLibrariesTab = defineAsyncComponent(() => import('./components/VirtualLibrariesTab.vue'))
+const BaseCoversTab = defineAsyncComponent(() => import('./components/BaseCoversTab.vue'))
+const ActiveSessionsTab = defineAsyncComponent(() => import('./components/ActiveSessionsTab.vue'))
+const UsersAndSessionsTab = defineAsyncComponent(() => import('./components/UsersAndSessionsTab.vue'))
+const TaskCenterTab = defineAsyncComponent(() => import('./components/TaskCenterTab.vue'))
+const SyncAndScrapeTab = defineAsyncComponent(() => import('./components/SyncAndScrapeTab.vue'))
+const ImageCacheTab = defineAsyncComponent(() => import('./components/ImageCacheTab.vue'))
+const HotConfigTab = defineAsyncComponent(() => import('./components/HotConfigTab.vue'))
+const ResourceMonitorTab = defineAsyncComponent(() => import('./components/ResourceMonitorTab.vue'))
 
 const authChecking = ref(true)
 const currentUser = ref(null)
@@ -59,6 +55,7 @@ const commandPaletteOpen = ref(false)
 const drawerMediaId = ref(null)
 const overview = ref(null)
 const refreshingOverview = ref(false)
+const overviewError = ref('')
 const posterInitialCategory = ref('')
 const posterInitialStatus = ref('')
 
@@ -188,10 +185,11 @@ function handleDashboardNavigate({ tab, category = '', status = '' }) {
 
 async function fetchOverview() {
   refreshingOverview.value = true
+  overviewError.value = ''
   try {
     overview.value = await adminApi.getOverview()
-  } catch (_) {
-    // 静默忽略首次加载失败
+  } catch (err) {
+    overviewError.value = err?.message || '总览数据加载失败，请稍后重试'
   } finally {
     refreshingOverview.value = false
   }
@@ -199,6 +197,9 @@ async function fetchOverview() {
 
 function handleGlobalKeydown(e) {
   if (currentUser.value && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    if (!commandPaletteOpen.value && (confirmState.visible || drawerMediaId.value)) {
+      return
+    }
     e.preventDefault()
     commandPaletteOpen.value = !commandPaletteOpen.value
     return
@@ -351,41 +352,22 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- ⌘K 全局直达触发胶囊 -->
+        <!-- ⌘K 全局直达触发胶囊（加宽参考 MoviePilot v3 顶栏搜索条） -->
         <button
           type="button"
           @click="commandPaletteOpen = true"
-          class="hidden md:inline-flex items-center justify-between gap-4 px-3.5 py-1.5 min-w-[210px] rounded-full bg-[var(--rx-surface-well)] border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] rx-ink-3 hover:text-[var(--rx-ink-2)] text-xs cursor-pointer transition-colors"
+          class="hidden md:inline-flex flex-1 max-w-[460px] xl:max-w-[540px] items-center justify-between gap-4 px-4 py-2 rounded-full bg-[var(--rx-surface-well)] border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] hover:bg-[var(--rx-hover-wash)] rx-ink-3 hover:text-[var(--rx-ink-2)] text-xs cursor-pointer transition-colors"
         >
-          <span class="flex items-center gap-2 truncate">
+          <span class="flex items-center gap-2.5 truncate">
             <Search class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span class="truncate">全局直达：搜影视 / 页面…</span>
+            <span class="truncate">全局直达：搜索影视条目、功能页面…</span>
           </span>
-          <span class="px-1.5 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-[var(--rx-surface-solid)] border border-[var(--rx-border)] rx-ink-3 shrink-0">
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[var(--rx-surface-solid)] border border-[var(--rx-border)] rx-ink-3 shrink-0">
             ⌘K
           </span>
         </button>
 
         <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <!-- 顶栏快捷 5 色板切换胶囊 -->
-          <div
-            class="hidden xl:inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[var(--rx-surface-well)] border border-[var(--rx-border)]"
-            role="group"
-            aria-label="快速切换主题色板"
-          >
-            <button
-              v-for="p in palettes"
-              :key="p.key"
-              type="button"
-              @click="setPalette(p.key)"
-              :aria-pressed="palette === p.key"
-              :title="`切换色板：${p.name}`"
-              class="w-3.5 h-3.5 rounded-full border-2 transition-transform cursor-pointer hover:scale-115"
-              :class="palette === p.key ? 'border-[var(--rx-ink)] scale-110' : 'border-transparent'"
-              :style="{ background: p.orb }"
-            ></button>
-          </div>
-
           <button
             type="button"
             @click="switchTab('sessions')"
@@ -431,17 +413,6 @@ onUnmounted(() => {
 
           <button
             type="button"
-            @click="toggleLightDark"
-            class="rx-icon-btn w-9 h-9"
-            :aria-label="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-            :title="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-          >
-            <Sun v-if="resolvedTheme === 'dark'" class="w-4 h-4" aria-hidden="true" />
-            <Moon v-else class="w-4 h-4" aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
             @click="handleLogout"
             class="hidden lg:inline-flex rx-btn rx-btn-danger px-2.5 py-1.5 rounded-full text-xs"
             title="退出登录"
@@ -458,6 +429,8 @@ onUnmounted(() => {
         <OverviewDashboard
           v-if="activeTab === 'overview'"
           :overview="overview"
+          :loading="refreshingOverview"
+          :error="overviewError"
           @navigate="handleDashboardNavigate"
           @refresh="fetchOverview"
         />

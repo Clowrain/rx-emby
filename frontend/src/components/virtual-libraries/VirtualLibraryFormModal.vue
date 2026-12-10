@@ -212,7 +212,7 @@ function toggleAudienceUser(id: string) {
               "
             >
               <img :src="`/covers/${c.key}.jpg`" :alt="c.label" class="w-full h-full object-cover" />
-              <div class="absolute inset-x-0 bottom-0 bg-black/75 px-1.5 py-0.5 text-[10px] text-slate-200 truncate">
+              <div class="rx-cover-caption rx-on-dark absolute inset-x-0 bottom-0 px-1.5 py-0.5 text-[10px] truncate">
                 {{ c.label }}
               </div>
             </button>

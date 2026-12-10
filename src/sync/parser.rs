@@ -62,6 +62,7 @@ pub struct ParsedStrmRecord {
 }
 
 /// 解析单行 strm.txt 文本，返回 None 表示非视频杂项/样片/非法行需拦截过滤
+#[cfg(test)]
 pub fn parse_strm_line(raw_line: &str) -> Option<ParsedStrmRecord> {
     super::recognizer::parse_default(raw_line)
 }
@@ -308,6 +309,7 @@ fn should_extract_from_filename_for_pure_tmdb(
 /// 批量结构 Pass：识别同一父目录下直接挂载了 >= 2 个不同纯 `{tmdb-xxx}` 的非剧集合集容器
 /// （如 `动漫/【合集】迪士尼动画/国语版`、`电影/4K系列/憨豆先生电影5部+短片`、`音乐/演唱会/雅尼音乐会` 等），
 /// 自动从视频文件名回填真实片名与年份；严格排除季目录、带年份的单作品目录及剧集，确保 0 误伤。
+#[cfg(test)]
 pub fn refine_multi_tmdb_collection_titles(records: &mut [ParsedStrmRecord]) {
     super::recognizer::refine_collection_titles(records);
 }

@@ -70,8 +70,8 @@ const scenarioBadgeClass = computed(() => {
 
 const diskBarClass = computed(() => {
   const pct = current.value?.disk_usage_pct || 0
-  if (pct >= 90) return 'from-rose-500 to-amber-500'
-  if (pct >= 75) return 'from-amber-500 to-yellow-400'
+  if (pct >= 90) return 'bg-gradient-to-r from-rose-500 to-amber-500'
+  if (pct >= 75) return 'bg-gradient-to-r from-amber-500 to-yellow-400'
   return 'rx-progress-fill'
 })
 
@@ -330,7 +330,7 @@ onUnmounted(() => {
             </div>
             <div class="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
               <div
-                class="h-full bg-gradient-to-r rounded-full transition-all duration-500"
+                class="h-full rounded-full transition-all duration-500"
                 :class="diskBarClass"
                 :style="{ width: `${Math.min(100, current?.disk_usage_pct || 0)}%` }"
               ></div>

@@ -1,7 +1,8 @@
 <script setup>
-import { Play, X, Activity, HardDrive, ShieldCheck, LogOut, Sun, Moon } from 'lucide-vue-next'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { Play, X, Activity, HardDrive, ShieldCheck, LogOut } from 'lucide-vue-next'
 import BuildVersionBadge from './BuildVersionBadge.vue'
-import { useTheme } from '../../composables/useTheme'
+import ThemeDockControl from './ThemeDockControl.vue'
 
 defineProps({
   navGroups: { type: Array, required: true },
@@ -13,7 +14,23 @@ defineProps({
 
 const emit = defineEmits(['switch-tab', 'close', 'logout'])
 
-const { palette, palettes, activePalette, resolvedTheme, setPalette, toggleLightDark } = useTheme()
+const isDesktop = ref(typeof window === 'undefined' ? true : window.innerWidth >= 1024)
+let desktopMql = null
+
+function updateIsDesktop(e) {
+  isDesktop.value = e.matches
+}
+
+onMounted(() => {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+  desktopMql = window.matchMedia('(min-width: 1024px)')
+  isDesktop.value = desktopMql.matches
+  desktopMql.addEventListener?.('change', updateIsDesktop)
+})
+
+onBeforeUnmount(() => {
+  desktopMql?.removeEventListener?.('change', updateIsDesktop)
+})
 
 function handleSelectTab(key) {
   emit('switch-tab', key)
@@ -38,7 +55,9 @@ function userInitials(username) {
   <!-- 桌面端悬浮液态玻璃侧边栏 + 移动端滑出抽屉 -->
   <aside
     aria-label="导航菜单"
-    class="rx-sidebar w-72 lg:w-[232px] shrink-0 flex flex-col fixed lg:sticky inset-y-0 left-0 lg:top-3 h-dvh lg:h-[calc(100dvh-1.5rem)] lg:rounded-[22px] z-50 lg:z-30 transition-transform duration-200 ease-out overscroll-contain pt-[env(safe-area-inset-top)] lg:pt-0 pb-[env(safe-area-inset-bottom)] lg:pb-0 overflow-hidden"
+    :inert="!isDesktop && !mobileOpen"
+    :aria-hidden="!isDesktop && !mobileOpen ? 'true' : undefined"
+    class="rx-sidebar w-72 lg:w-[232px] shrink-0 flex flex-col fixed lg:sticky inset-y-0 left-0 lg:top-3 h-dvh lg:h-[calc(100dvh-1.5rem)] lg:rounded-[22px] z-50 lg:z-30 transition-transform duration-200 ease-out overscroll-contain pt-[env(safe-area-inset-top)] lg:pt-0 pb-[env(safe-area-inset-bottom)] lg:pb-0"
     :class="mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0'"
   >
     <!-- 品牌 Logo 区 -->
@@ -104,8 +123,9 @@ function userInitials(username) {
     <!-- 分组菜单 -->
     <nav aria-label="主导航" class="flex-1 p-3 space-y-3.5 overflow-y-auto overscroll-contain">
       <div v-for="group in navGroups" :key="group.title" class="space-y-1">
-        <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3 mb-1">
-          {{ group.title }}
+        <div class="px-2.5 flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider rx-ink-3 mb-1">
+          <span class="shrink-0">{{ group.title }}</span>
+          <span class="h-px flex-1 bg-[var(--rx-border)]" aria-hidden="true"></span>
         </div>
         <button
           v-for="item in group.items"
@@ -141,30 +161,13 @@ function userInitials(username) {
       </div>
     </nav>
 
-    <!-- 方案 A 原生内置：主题色板快捷切换条 -->
-    <div class="px-3.5 py-2.5 border-t border-[var(--rx-border)] shrink-0 space-y-2">
-      <div class="flex items-center justify-between text-[10.5px] font-semibold">
-        <span class="rx-ink-3">主题配色</span>
-        <span class="rx-primary-text font-bold">{{ activePalette.name }}</span>
-      </div>
-      <div class="flex items-center justify-between gap-1.5" role="group" aria-label="快捷切换主题色板">
-        <button
-          v-for="p in palettes"
-          :key="p.key"
-          type="button"
-          @click="setPalette(p.key)"
-          :aria-pressed="palette === p.key"
-          :title="`切换主题：${p.name} (${p.note})`"
-          class="w-7 h-7 rounded-full p-[2.5px] border-2 transition-transform cursor-pointer flex items-center justify-center hover:scale-110"
-          :class="palette === p.key ? 'border-[var(--rx-ink)] scale-105' : 'border-transparent'"
-        >
-          <span class="w-full h-full rounded-full block shadow-inner" :style="{ background: p.orb }"></span>
-        </button>
-      </div>
+    <!-- 左下角单行紧凑外观栏：取色盘触发球 + 自动/深色/浅色切换 -->
+    <div class="px-3 py-2 border-t border-[var(--rx-border)] shrink-0">
+      <ThemeDockControl placement="top" />
     </div>
 
-    <!-- 桌面端底部：管理员身份芯片 + 明暗切换 -->
-    <div v-if="currentUser" class="hidden lg:flex px-3.5 py-3 border-t border-[var(--rx-border)] items-center justify-between gap-2 shrink-0">
+    <!-- 桌面端底部：管理员身份芯片 -->
+    <div v-if="currentUser" class="hidden lg:flex px-3.5 py-2.5 border-t border-[var(--rx-border)] items-center justify-between gap-2 shrink-0">
       <div class="flex items-center gap-2.5 min-w-0">
         <div class="rx-brand-icon w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0">
           {{ userInitials(currentUser.username) }}
@@ -174,44 +177,23 @@ function userInitials(username) {
           <div class="text-[10px] rx-ink-3">系统管理员</div>
         </div>
       </div>
-      <button
-        type="button"
-        @click="toggleLightDark"
-        class="rx-icon-btn w-8 h-8 shrink-0"
-        :title="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-        :aria-label="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-      >
-        <Sun v-if="resolvedTheme === 'dark'" class="w-4 h-4" aria-hidden="true" />
-        <Moon v-else class="w-4 h-4" aria-hidden="true" />
-      </button>
     </div>
 
-    <!-- 移动端抽屉底部：明暗切换 + 账号退出 + 版本号 -->
+    <!-- 移动端抽屉底部：账号退出 + 版本号 -->
     <div v-if="currentUser" class="lg:hidden px-3.5 py-3 border-t border-[var(--rx-border)] space-y-2.5 shrink-0">
       <div class="flex items-center justify-between gap-2">
         <span class="rx-badge-primary px-2.5 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 min-w-0">
           <ShieldCheck class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
           <span class="truncate">{{ currentUser.username }}</span>
         </span>
-        <div class="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            @click="toggleLightDark"
-            class="rx-icon-btn w-9 h-9"
-            :aria-label="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-          >
-            <Sun v-if="resolvedTheme === 'dark'" class="w-4 h-4" aria-hidden="true" />
-            <Moon v-else class="w-4 h-4" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            @click="emit('logout')"
-            class="rx-btn rx-btn-danger min-h-[36px] px-3 py-1.5 text-xs"
-          >
-            <LogOut class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>退出</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          @click="emit('logout')"
+          class="rx-btn rx-btn-danger min-h-[36px] px-3 py-1.5 text-xs shrink-0"
+        >
+          <LogOut class="w-3.5 h-3.5" aria-hidden="true" />
+          <span>退出</span>
+        </button>
       </div>
       <BuildVersionBadge variant="footer" />
     </div>

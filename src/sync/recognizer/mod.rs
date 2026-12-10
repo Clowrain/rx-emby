@@ -380,10 +380,12 @@ impl Recognizer {
     }
 }
 
+#[cfg(test)]
 pub(super) fn refine_collection_titles(records: &mut [ParsedStrmRecord]) {
     context::refine_collection_titles(records, &[]);
 }
 
+#[cfg(test)]
 pub(super) fn parse_default(line: &str) -> Option<ParsedStrmRecord> {
     static DEFAULT: once_cell::sync::Lazy<Recognizer> =
         once_cell::sync::Lazy::new(|| Recognizer::new(&RecognizerOptions::default()));

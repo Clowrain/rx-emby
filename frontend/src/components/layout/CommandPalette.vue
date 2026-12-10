@@ -1,7 +1,6 @@
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
-import { Search, Sun, Moon, Monitor, Palette, ArrowRight, Film, Loader2 } from 'lucide-vue-next'
-import { useTheme } from '../../composables/useTheme'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
+import { Search, ArrowRight, Film, Loader2 } from 'lucide-vue-next'
 import { adminApi } from '../../api/admin'
 
 const props = defineProps({
@@ -11,13 +10,100 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'switch-tab', 'open-media'])
 
-const { palette, palettes, themeMode, setPalette, setThemeMode } = useTheme()
-
 const query = ref('')
 const inputRef = ref(null)
+const modalRef = ref(null)
 const mediaResults = ref([])
 const searchingMedia = ref(false)
+const searchError = ref('')
 let searchTimer = null
+let searchAbortController = null
+let searchSeq = 0
+let previouslyFocusedEl = null
+
+function cancelPendingSearch() {
+  searchSeq += 1
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+  if (searchAbortController) {
+    searchAbortController.abort()
+    searchAbortController = null
+  }
+}
+
+function getFocusableElements() {
+  if (!modalRef.value) return []
+  return Array.from(
+    modalRef.value.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )
+  ).filter((el) => el.offsetParent !== null)
+}
+
+function handleDialogKeydown(e) {
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    emit('close')
+    return
+  }
+  if (e.key !== 'Tab') return
+  const focusables = getFocusableElements()
+  if (!focusables.length) {
+    e.preventDefault()
+    return
+  }
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  if (e.shiftKey) {
+    if (document.activeElement === first || !modalRef.value?.contains(document.activeElement)) {
+      e.preventDefault()
+      last.focus()
+    }
+  } else if (document.activeElement === last || !modalRef.value?.contains(document.activeElement)) {
+    e.preventDefault()
+    first.focus()
+  }
+}
+
+function runMediaSearch(trimmed) {
+  cancelPendingSearch()
+  if (!props.open || !trimmed) {
+    mediaResults.value = []
+    searchError.value = ''
+    searchingMedia.value = false
+    return
+  }
+  const seq = searchSeq
+  mediaResults.value = []
+  searchError.value = ''
+  searchingMedia.value = true
+  searchTimer = setTimeout(async () => {
+    const controller = new AbortController()
+    searchAbortController = controller
+    try {
+      const res = await adminApi.listMedia(
+        { keyword: trimmed, limit: 5, offset: 0 },
+        { signal: controller.signal }
+      )
+      if (seq !== searchSeq || !props.open) return
+      mediaResults.value = Array.isArray(res?.items) ? res.items : []
+      searchError.value = ''
+    } catch (err) {
+      if (err?.name === 'AbortError' || seq !== searchSeq || !props.open) return
+      mediaResults.value = []
+      searchError.value = err?.message || '影视搜索失败，请稍后重试'
+    } finally {
+      if (seq === searchSeq && props.open) {
+        searchingMedia.value = false
+      }
+      if (searchAbortController === controller) {
+        searchAbortController = null
+      }
+    }
+  }, 220)
+}
 
 const allPages = computed(() =>
   props.navGroups.flatMap((group) =>
@@ -39,67 +125,36 @@ const filteredPages = computed(() => {
   )
 })
 
-const filteredPalettes = computed(() => {
-  const q = query.value.trim().toLowerCase()
-  if (!q) return palettes
-  return palettes.filter(
-    (p) =>
-      p.name.toLowerCase().includes(q) ||
-      p.en.toLowerCase().includes(q) ||
-      p.note.toLowerCase().includes(q) ||
-      '主题'.includes(q) ||
-      '配色'.includes(q)
-  )
-})
-
-const showThemeModes = computed(() => {
-  const q = query.value.trim().toLowerCase()
-  if (!q) return true
-  return ['深色', '浅色', '暗色', '亮色', '明暗', '模式', '跟随系统', '外观', 'dark', 'light', 'system', 'theme'].some(
-    (kw) => kw.includes(q) || q.includes(kw)
-  )
-})
-
-const hasUpperSections = computed(
-  () => mediaResults.value.length > 0 || filteredPages.value.length > 0 || filteredPalettes.value.length > 0
-)
-
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
+      previouslyFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      cancelPendingSearch()
       query.value = ''
       mediaResults.value = []
+      searchError.value = ''
       searchingMedia.value = false
       nextTick(() => {
         inputRef.value?.focus()
       })
-    } else if (searchTimer) {
-      clearTimeout(searchTimer)
-      searchTimer = null
+    } else {
+      cancelPendingSearch()
+      searchingMedia.value = false
+      if (previouslyFocusedEl && previouslyFocusedEl.isConnected) {
+        previouslyFocusedEl.focus()
+      }
+      previouslyFocusedEl = null
     }
   }
 )
 
 watch(query, (val) => {
-  if (searchTimer) clearTimeout(searchTimer)
-  const trimmed = val.trim()
-  if (!props.open || trimmed.length < 2) {
-    mediaResults.value = []
-    searchingMedia.value = false
-    return
-  }
-  searchingMedia.value = true
-  searchTimer = setTimeout(async () => {
-    try {
-      const res = await adminApi.listMedia({ keyword: trimmed, limit: 5, offset: 0 })
-      mediaResults.value = Array.isArray(res?.items) ? res.items : []
-    } catch {
-      mediaResults.value = []
-    } finally {
-      searchingMedia.value = false
-    }
-  }, 220)
+  runMediaSearch(val.trim())
+})
+
+onBeforeUnmount(() => {
+  cancelPendingSearch()
 })
 
 function handleSelectTab(key) {
@@ -109,16 +164,6 @@ function handleSelectTab(key) {
 
 function handleSelectMedia(media) {
   emit('open-media', media.id)
-  emit('close')
-}
-
-function handleSelectPalette(key) {
-  setPalette(key)
-  emit('close')
-}
-
-function handleSelectThemeMode(mode) {
-  setThemeMode(mode)
   emit('close')
 }
 </script>
@@ -131,8 +176,12 @@ function handleSelectThemeMode(mode) {
     aria-label="全局直达搜索"
     class="rx-overlay fixed inset-0 z-50 flex items-start justify-center pt-[10vh] px-4"
     @click.self="emit('close')"
+    @keydown="handleDialogKeydown"
   >
-    <div class="rx-modal w-full max-w-xl rounded-[20px] overflow-hidden flex flex-col max-h-[76vh]">
+    <div
+      ref="modalRef"
+      class="rx-modal w-full max-w-xl rounded-[20px] overflow-hidden flex flex-col max-h-[76vh]"
+    >
       <!-- Search Input -->
       <div class="flex items-center gap-3 px-4 py-3.5 border-b border-[var(--rx-border)] focus-within:border-[var(--rx-primary)] transition-colors">
         <Search class="w-4 h-4 rx-ink-3 shrink-0" aria-hidden="true" />
@@ -140,13 +189,14 @@ function handleSelectThemeMode(mode) {
           ref="inputRef"
           v-model="query"
           type="text"
-          placeholder="输入影视名称、功能页或主题色板（如：海报墙、任务、冰川钴蓝）…"
+          aria-label="搜索影视名称或功能页面"
+          placeholder="输入影视名称或功能页面（如：海报墙、任务、虚拟库）…"
           class="rx-input-frameless flex-1 bg-transparent border-0 outline-none focus-visible:outline-none text-sm rx-ink placeholder:text-[var(--rx-ink-3)]"
-          @keydown.esc.stop="emit('close')"
         />
         <Loader2 v-if="searchingMedia" class="w-4 h-4 rx-primary-text animate-spin shrink-0" aria-hidden="true" />
         <button
           type="button"
+          aria-label="关闭全局搜索"
           @click="emit('close')"
           class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold rx-well rx-ink-3 hover:text-[var(--rx-ink)] cursor-pointer"
         >
@@ -204,88 +254,30 @@ function handleSelectThemeMode(mode) {
           </button>
         </div>
 
-        <!-- Theme Palettes -->
-        <div v-if="filteredPalettes.length" class="space-y-1.5">
-          <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3 flex items-center gap-1.5">
-            <Palette class="w-3 h-3" aria-hidden="true" />
-            <span>快速切换主题色板</span>
+        <div aria-live="polite" class="space-y-1">
+          <div v-if="searchingMedia" class="px-2.5 py-2 text-xs rx-ink-3 flex items-center gap-2">
+            <Loader2 class="w-3.5 h-3.5 rx-primary-text animate-spin shrink-0" aria-hidden="true" />
+            <span>正在检索「{{ query.trim() }}」相关影视条目…</span>
           </div>
-          <div class="grid grid-cols-2 sm:grid-cols-5 gap-1.5 px-1">
-            <button
-              v-for="p in filteredPalettes"
-              :key="p.key"
-              type="button"
-              @click="handleSelectPalette(p.key)"
-              class="flex items-center gap-2 px-2.5 py-2 rounded-xl border text-left text-xs font-semibold transition-all cursor-pointer"
-              :class="
-                palette === p.key
-                  ? 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary)] text-[var(--rx-primary)]'
-                  : 'bg-[var(--rx-surface-well)] border-[var(--rx-border)] text-[var(--rx-ink-2)] hover:border-[var(--rx-border-strong)]'
-              "
-            >
-              <span class="w-3.5 h-3.5 rounded-full shrink-0" :style="{ background: p.orb }"></span>
-              <span class="truncate">{{ p.name }}</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- Light / Dark / System Mode -->
-        <div
-          v-if="showThemeModes"
-          class="space-y-1.5"
-          :class="{ 'pt-2 border-t border-[var(--rx-border)]': hasUpperSections }"
-        >
-          <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3">
-            外观明暗模式
-          </div>
-          <div class="grid grid-cols-3 gap-1.5 px-1">
+          <div
+            v-else-if="searchError"
+            class="rx-well px-3 py-2.5 flex items-center justify-between gap-3 text-xs"
+          >
+            <span class="rx-danger-text truncate">影视搜索失败：{{ searchError }}</span>
             <button
               type="button"
-              @click="handleSelectThemeMode('system')"
-              class="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors"
-              :class="
-                themeMode === 'system'
-                  ? 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary)] text-[var(--rx-primary)]'
-                  : 'bg-[var(--rx-surface-well)] border-[var(--rx-border)] text-[var(--rx-ink-2)] hover:border-[var(--rx-border-strong)]'
-              "
+              @click="runMediaSearch(query.trim())"
+              class="rx-btn rx-btn-soft px-2.5 py-1 text-[11px] shrink-0"
             >
-              <Monitor class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>跟随系统</span>
-            </button>
-            <button
-              type="button"
-              @click="handleSelectThemeMode('dark')"
-              class="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors"
-              :class="
-                themeMode === 'dark'
-                  ? 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary)] text-[var(--rx-primary)]'
-                  : 'bg-[var(--rx-surface-well)] border-[var(--rx-border)] text-[var(--rx-ink-2)] hover:border-[var(--rx-border-strong)]'
-              "
-            >
-              <Moon class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>深色模式</span>
-            </button>
-            <button
-              type="button"
-              @click="handleSelectThemeMode('light')"
-              class="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors"
-              :class="
-                themeMode === 'light'
-                  ? 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary)] text-[var(--rx-primary)]'
-                  : 'bg-[var(--rx-surface-well)] border-[var(--rx-border)] text-[var(--rx-ink-2)] hover:border-[var(--rx-border-strong)]'
-              "
-            >
-              <Sun class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>浅色模式</span>
+              重试
             </button>
           </div>
-        </div>
-
-        <div
-          v-if="!filteredPages.length && !filteredPalettes.length && !mediaResults.length && !showThemeModes && !searchingMedia"
-          class="py-8 text-center text-xs rx-ink-3"
-        >
-          未找到与「{{ query }}」匹配的页面、色板或影视条目
+          <div
+            v-else-if="!filteredPages.length && !mediaResults.length"
+            class="py-8 text-center text-xs rx-ink-3"
+          >
+            未找到与「{{ query }}」匹配的页面或影视条目
+          </div>
         </div>
       </div>
     </div>

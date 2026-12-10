@@ -66,7 +66,7 @@ onUnmounted(() => {
     type="button"
     @click="copyBuildInfo"
     :aria-label="`复制构建版本信息：${buildInfo.diagnosticText}`"
-    class="w-full text-left pt-2.5 mt-1 border-t border-[var(--rx-border)] group cursor-pointer rounded-lg px-1.5 py-1.5 -mx-1.5 hover:bg-[var(--rx-surface-hover)] transition-colors"
+    class="w-full text-left pt-2.5 mt-1 border-t border-[var(--rx-border)] group cursor-pointer rounded-lg px-1.5 py-1.5 -mx-1.5 hover:bg-[var(--rx-hover-wash)] transition-colors"
   >
     <div class="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
       <span class="flex items-center gap-1.5 min-w-0 rx-ink-2">

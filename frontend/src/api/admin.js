@@ -85,9 +85,9 @@ export const adminApi = {
   },
 
   // 1. 海报墙与刮削纠偏
-  listMedia(params) {
+  listMedia(params, options = {}) {
     const qs = new URLSearchParams(params).toString()
-    return requestJson(`/api/admin/media?${qs}`)
+    return requestJson(`/api/admin/media?${qs}`, options)
   },
   getMediaDetail(id) {
     return requestJson(`/api/admin/media/${id}/detail`)

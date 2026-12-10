@@ -1,30 +1,8 @@
 <template>
   <div class="min-h-dvh flex flex-col items-center justify-center px-4 py-10 relative overflow-hidden">
-    <!-- 顶部快捷明暗与色板切换胶囊 -->
-    <div class="fixed top-4 right-4 z-20 flex items-center gap-2">
-      <div class="rx-topbar flex items-center gap-1.5 px-2.5 py-1.5 rounded-full" role="group" aria-label="切换主题色板">
-        <button
-          v-for="p in palettes"
-          :key="p.key"
-          type="button"
-          @click="setPalette(p.key)"
-          :aria-pressed="palette === p.key"
-          :title="p.name"
-          class="w-4 h-4 rounded-full border-2 transition-transform cursor-pointer hover:scale-115"
-          :class="palette === p.key ? 'border-[var(--rx-ink)] scale-110' : 'border-transparent'"
-          :style="{ background: p.orb }"
-        ></button>
-      </div>
-      <button
-        type="button"
-        @click="toggleLightDark"
-        class="rx-topbar rx-icon-btn w-9 h-9"
-        :aria-label="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-        :title="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
-      >
-        <Sun v-if="resolvedTheme === 'dark'" class="w-4 h-4" aria-hidden="true" />
-        <Moon v-else class="w-4 h-4" aria-hidden="true" />
-      </button>
+    <!-- 顶部单行快捷取色盘与明暗切换 -->
+    <div class="fixed top-4 right-4 z-20 rx-topbar px-2 py-1.5 rounded-full">
+      <ThemeDockControl placement="bottom" compact />
     </div>
 
     <main class="w-full max-w-md relative z-10">
@@ -113,7 +91,7 @@
                 :aria-pressed="showPassword"
                 :aria-label="showPassword ? '隐藏密码' : '显示密码'"
                 @click="showPassword = !showPassword"
-                class="cursor-pointer absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg rx-ink-3 hover:text-[var(--rx-ink)] hover:bg-[var(--rx-surface-hover)] disabled:opacity-50 transition-colors"
+                class="cursor-pointer absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg rx-ink-3 hover:text-[var(--rx-ink)] hover:bg-[var(--rx-hover-wash)] disabled:opacity-50 transition-colors"
               >
                 <EyeOff v-if="showPassword" class="w-4 h-4" aria-hidden="true" />
                 <Eye v-else class="w-4 h-4" aria-hidden="true" />
@@ -148,10 +126,10 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { Play, ShieldCheck, Eye, EyeOff, AlertCircle, Lock, Sun, Moon, Loader2 } from 'lucide-vue-next'
+import { Play, ShieldCheck, Eye, EyeOff, AlertCircle, Lock, Loader2 } from 'lucide-vue-next'
 import { adminApi, setAdminToken } from '../api/admin'
-import { useTheme } from '../composables/useTheme'
 import BuildVersionBadge from './layout/BuildVersionBadge.vue'
+import ThemeDockControl from './layout/ThemeDockControl.vue'
 
 const props = defineProps({
   notice: {
@@ -161,8 +139,6 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['logged-in'])
-
-const { palette, palettes, resolvedTheme, setPalette, toggleLightDark } = useTheme()
 
 const username = ref('')
 const password = ref('')

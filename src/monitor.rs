@@ -224,7 +224,7 @@ pub async fn collect_and_record(state: &AppState) -> anyhow::Result<ResourceSamp
 
     let image_cache_mb = {
         let cached = *state.monitor.cached_image_cache_mb.lock().await;
-        if let Some((mb, at)) = cached.filter(|(_, at)| at.elapsed() < Duration::from_secs(IMAGE_CACHE_SUM_TTL_SECS)) {
+        if let Some((mb, _)) = cached.filter(|(_, at)| at.elapsed() < Duration::from_secs(IMAGE_CACHE_SUM_TTL_SECS)) {
             mb
         } else {
             let cache_bytes: i64 =

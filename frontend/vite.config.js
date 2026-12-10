@@ -57,7 +57,19 @@ export default defineConfig({
   build: {
     outDir: '../web_ui',
     emptyOutDir: true,
-    assetsDir: 'assets'
+    assetsDir: 'assets',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/vue') || id.includes('node_modules/@vue')) {
+            return 'vendor-vue'
+          }
+          if (id.includes('node_modules/lucide-vue-next')) {
+            return 'vendor-icons'
+          }
+        }
+      }
+    }
   },
   server: {
     port: 5173,

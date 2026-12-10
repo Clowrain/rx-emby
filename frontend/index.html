@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark" data-palette="indigo" class="dark">
+<html lang="zh-CN" data-theme="dark" data-accent="#10b981" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="color-scheme" content="dark light" />
-  <meta name="theme-color" content="#080a13" />
+  <meta name="theme-color" content="#08110e" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -17,24 +17,17 @@
     (function () {
       try {
         var mode = localStorage.getItem('rx_emby_theme_mode') || 'system';
-        var palette = localStorage.getItem('rx_emby_palette') || 'indigo';
-        var validPalettes = {
-          indigo: ['#080a13', '#f0f2fa'],
-          cobalt: ['#070b14', '#eef4fb'],
-          coral: ['#0e0a0c', '#faf3f0'],
-          rose: ['#0d0912', '#f9f2f7'],
-          amber: ['#0c0b0e', '#f7f4ee']
-        };
-        if (!validPalettes[palette]) palette = 'indigo';
+        var accent = localStorage.getItem('rx_emby_accent_color') || '#10b981';
+        if (!/^#[0-9a-fA-F]{6}$/.test(accent)) accent = '#10b981';
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         var theme = mode === 'dark' || mode === 'light' ? mode : (prefersDark ? 'dark' : 'light');
         var root = document.documentElement;
         root.dataset.theme = theme;
-        root.dataset.palette = palette;
+        root.dataset.accent = accent.toLowerCase();
         root.classList.toggle('dark', theme === 'dark');
         root.style.colorScheme = theme;
         var tc = document.querySelector('meta[name="theme-color"]');
-        if (tc) tc.setAttribute('content', validPalettes[palette][theme === 'dark' ? 0 : 1]);
+        if (tc) tc.setAttribute('content', theme === 'dark' ? '#08110e' : '#f2f7f5');
       } catch (e) {}
     })();
   </script>
