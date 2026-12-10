@@ -36,11 +36,6 @@ function handleSelectTab(key) {
   emit('switch-tab', key)
   emit('close')
 }
-
-function userInitials(username) {
-  const text = String(username || 'AD').trim()
-  return text.slice(0, 2).toUpperCase()
-}
 </script>
 
 <template>
@@ -162,21 +157,8 @@ function userInitials(username) {
     </nav>
 
     <!-- 左下角单行紧凑外观栏：取色盘触发球 + 自动/深色/浅色切换 -->
-    <div class="px-3 py-2 border-t border-[var(--rx-border)] shrink-0">
+    <div class="px-3 py-2.5 border-t border-[var(--rx-border)] shrink-0">
       <ThemeDockControl placement="top" />
-    </div>
-
-    <!-- 桌面端底部：管理员身份芯片 -->
-    <div v-if="currentUser" class="hidden lg:flex px-3.5 py-2.5 border-t border-[var(--rx-border)] items-center justify-between gap-2 shrink-0">
-      <div class="flex items-center gap-2.5 min-w-0">
-        <div class="rx-brand-icon w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0">
-          {{ userInitials(currentUser.username) }}
-        </div>
-        <div class="min-w-0">
-          <div class="text-xs font-bold rx-ink truncate">{{ currentUser.username }}</div>
-          <div class="text-[10px] rx-ink-3">系统管理员</div>
-        </div>
-      </div>
     </div>
 
     <!-- 移动端抽屉底部：账号退出 + 版本号 -->

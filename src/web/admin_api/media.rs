@@ -1,5 +1,6 @@
 use crate::{
     scraper::{promote_folder_manually, scrape_single_folder, scrape_work_seasons_by_id},
+    smart_views::VirtualLibraryRule,
     state::{AppState, ScrapeTask},
 };
 use axum::{
@@ -35,6 +36,7 @@ async fn invalidate_work_image_meta(state: &AppState, work_id: i64) {
 #[derive(Deserialize, Default)]
 pub(super) struct AdminMediaQuery {
     category: Option<String>,
+    vlib_id: Option<i32>,
     keyword: Option<String>,
     media_type: Option<String>,
     sort_by: Option<String>,
@@ -76,37 +78,37 @@ fn build_admin_media_order_clause(sort_by: Option<&str>, is_asc: bool) -> &'stat
     match sort_by.unwrap_or("updated_at") {
         "created_at" => {
             if is_asc {
-                "w.created_at ASC, w.id ASC"
+                "m.created_at ASC, m.id ASC"
             } else {
-                "w.created_at DESC, w.id DESC"
+                "m.created_at DESC, m.id DESC"
             }
         }
         "year" => {
             if is_asc {
-                "COALESCE(NULLIF(w.premiered_at, ''), CASE WHEN w.year IS NOT NULL THEN w.year::text || '-01-01' ELSE NULL END) ASC NULLS LAST, w.id ASC"
+                "COALESCE(NULLIF(m.premiered_at, ''), CASE WHEN m.year IS NOT NULL THEN m.year::text || '-01-01' ELSE NULL END) ASC NULLS LAST, m.id ASC"
             } else {
-                "COALESCE(NULLIF(w.premiered_at, ''), CASE WHEN w.year IS NOT NULL THEN w.year::text || '-01-01' ELSE NULL END) DESC NULLS LAST, w.id DESC"
+                "COALESCE(NULLIF(m.premiered_at, ''), CASE WHEN m.year IS NOT NULL THEN m.year::text || '-01-01' ELSE NULL END) DESC NULLS LAST, m.id DESC"
             }
         }
         "rating" => {
             if is_asc {
-                "w.rating ASC, w.id ASC"
+                "m.rating ASC, m.id ASC"
             } else {
-                "w.rating DESC, w.id DESC"
+                "m.rating DESC, m.id DESC"
             }
         }
         "title" => {
             if is_asc {
-                "w.title ASC, w.id ASC"
+                "m.title ASC, m.id ASC"
             } else {
-                "w.title DESC, w.id DESC"
+                "m.title DESC, m.id DESC"
             }
         }
         _ => {
             if is_asc {
-                "w.updated_at ASC, w.id ASC"
+                "m.updated_at ASC, m.id ASC"
             } else {
-                "w.updated_at DESC, w.id DESC"
+                "m.updated_at DESC, m.id DESC"
             }
         }
     }
@@ -159,38 +161,69 @@ pub(super) async fn list_admin_media(
         .unwrap_or(false);
     let order_clause = build_admin_media_order_clause(q.sort_by.as_deref(), is_asc);
 
-    let total: i64 = sqlx::query_scalar(
+    let (rule_json, vlib_clause) = if let Some(vid) = q.vlib_id {
+        let row: Option<Value> =
+            sqlx::query_scalar("SELECT filter_rules FROM virtual_libraries WHERE id = $1")
+                .bind(vid)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let Some(rules) = row else {
+            return Err((StatusCode::NOT_FOUND, "智能视图不存在".into()));
+        };
+        let rule: VirtualLibraryRule = serde_json::from_value(rules).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("智能视图规则损坏：{}", e),
+            )
+        })?;
+        rule.validate()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let serialized = serde_json::to_value(&rule)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let predicate = rule.sql_predicate("$5::jsonb");
+        (Some(serialized), format!("AND ({predicate})"))
+    } else {
+        (None, "AND ($5::jsonb IS NULL)".to_string())
+    };
+
+    let count_sql = format!(
         r#"
         SELECT COUNT(*)
-        FROM media_works w
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)
-          AND ($1::text IS NULL OR w.category = $1)
-          AND ($2::text IS NULL OR w.media_type = $2)
-          AND ($3::text IS NULL OR w.title ILIKE $3 ESCAPE '\' OR w.original_title ILIKE $3 ESCAPE '\' OR ($4::int4 IS NOT NULL AND w.tmdb_id = $4))
+        FROM media_works m
+        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+          AND ($1::text IS NULL OR m.category = $1)
+          AND ($2::text IS NULL OR m.media_type = $2)
+          AND ($3::text IS NULL OR m.title ILIKE $3 ESCAPE '\' OR m.original_title ILIKE $3 ESCAPE '\' OR ($4::int4 IS NOT NULL AND m.tmdb_id = $4))
+          {vlib_clause}
         "#,
-    )
-    .bind(&q.category)
-    .bind(&q.media_type)
-    .bind(&kw)
-    .bind(kw_tmdb_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    );
+
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(&q.category)
+        .bind(&q.media_type)
+        .bind(&kw)
+        .bind(kw_tmdb_id)
+        .bind(&rule_json)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let sql = format!(
         r#"
         SELECT
-            w.id, w.media_type, w.tmdb_id, w.metadata_source, w.external_id, w.title, w.year, w.rating, w.category,
-            w.is_locked, w.poster_path, w.updated_at,
-            (SELECT COUNT(*) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = w.id AND f.is_ignored = FALSE) AS episode_count,
-            (SELECT COUNT(*) FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE) AS folder_count
-        FROM media_works w
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)
-          AND ($1::text IS NULL OR w.category = $1)
-          AND ($2::text IS NULL OR w.media_type = $2)
-          AND ($3::text IS NULL OR w.title ILIKE $3 ESCAPE '\' OR w.original_title ILIKE $3 ESCAPE '\' OR ($4::int4 IS NOT NULL AND w.tmdb_id = $4))
+            m.id, m.media_type, m.tmdb_id, m.metadata_source, m.external_id, m.title, m.year, m.rating, m.category,
+            m.is_locked, m.poster_path, m.updated_at,
+            (SELECT COUNT(*) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = m.id AND f.is_ignored = FALSE) AS episode_count,
+            (SELECT COUNT(*) FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE) AS folder_count
+        FROM media_works m
+        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+          AND ($1::text IS NULL OR m.category = $1)
+          AND ($2::text IS NULL OR m.media_type = $2)
+          AND ($3::text IS NULL OR m.title ILIKE $3 ESCAPE '\' OR m.original_title ILIKE $3 ESCAPE '\' OR ($4::int4 IS NOT NULL AND m.tmdb_id = $4))
+          {vlib_clause}
         ORDER BY {order_clause}
-        LIMIT $5 OFFSET $6
+        LIMIT $6 OFFSET $7
         "#,
     );
 
@@ -199,6 +232,7 @@ pub(super) async fn list_admin_media(
         .bind(&q.media_type)
         .bind(&kw)
         .bind(kw_tmdb_id)
+        .bind(&rule_json)
         .bind(limit)
         .bind(offset)
         .fetch_all(&state.db)

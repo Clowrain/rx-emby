@@ -41,7 +41,8 @@ import StagingInspectorDrawer from './poster-wall/StagingInspectorDrawer.vue'
 
 const props = defineProps({
   initialCategory: { type: String, default: '' },
-  initialStatus: { type: String, default: '' }
+  initialStatus: { type: String, default: '' },
+  initialVlibId: { type: [Number, String], default: null }
 })
 
 const emit = defineEmits(['open-detail'])
@@ -55,6 +56,7 @@ const scrapingId = ref(null)
 const binding = ref(false)
 const items = ref([])
 const stagingFolders = ref([])
+const virtualLibraries = ref([])
 
 const categoryTabs = [
   { value: '', label: '全部媒体', icon: LayoutGrid },
@@ -89,9 +91,15 @@ const filters = reactive({
   stagingState: 'pending',
   reasonKind: '',
   category: props.initialCategory || '',
+  vlibId: props.initialVlibId ? Number(props.initialVlibId) : null,
   keyword: '',
   sortBy: 'updated_at',
   sortOrder: 'desc'
+})
+
+const activeVirtualLibrary = computed(() => {
+  if (!filters.vlibId) return null
+  return virtualLibraries.value.find((v) => Number(v.id) === Number(filters.vlibId)) || null
 })
 
 const reasonCounts = ref(null)
@@ -124,12 +132,39 @@ function displayTitle(item) {
 
 function switchViewMode(mode) {
   filters.viewMode = mode
+  if (mode !== 'works') {
+    filters.vlibId = null
+  }
   resetAndLoad()
 }
 
 function selectCategory(val) {
   filters.category = val
+  filters.vlibId = null
   resetAndLoad()
+}
+
+function selectVirtualLibrary(id) {
+  const nextId = id ? Number(id) : null
+  filters.vlibId = filters.vlibId === nextId ? null : nextId
+  if (filters.vlibId) {
+    filters.viewMode = 'works'
+    filters.category = ''
+  }
+  resetAndLoad()
+}
+
+async function loadVirtualLibraries() {
+  try {
+    const res = await adminApi.listVirtualLibraries()
+    if (Array.isArray(res?.libraries)) {
+      virtualLibraries.value = res.libraries
+    } else if (Array.isArray(res)) {
+      virtualLibraries.value = res
+    }
+  } catch {
+    // 忽略智能视图列表加载失败
+  }
 }
 
 function selectStagingTab(st) {
@@ -170,6 +205,7 @@ async function loadData({ silent = false } = {}) {
         sort_order: filters.sortOrder
       }
       if (filters.category !== '') params.category = filters.category
+      if (filters.vlibId) params.vlib_id = String(filters.vlibId)
       if (filters.keyword.trim() !== '') params.keyword = filters.keyword.trim()
 
       const data = await adminApi.listMedia(params)
@@ -183,6 +219,7 @@ async function loadData({ silent = false } = {}) {
         scrape_state: filters.stagingState
       }
       if (filters.category !== '') params.category = filters.category
+      if (filters.vlibId) params.vlib_id = String(filters.vlibId)
       if (filters.keyword.trim() !== '') params.keyword = filters.keyword.trim()
       if (filters.reasonKind !== '') params.reason_kind = filters.reasonKind
 
@@ -511,8 +548,14 @@ async function handleConvertLocalFromModal() {
   }
 }
 
-function applyInitialFilters(cat, st) {
+function applyInitialFilters(cat, st, vlibId) {
   filters.category = cat || ''
+  filters.vlibId = vlibId ? Number(vlibId) : null
+  if (filters.vlibId) {
+    filters.viewMode = 'works'
+    filters.category = ''
+    return
+  }
   if (st === '0' || st === 'pending') {
     filters.viewMode = 'staging'
     filters.stagingState = 'pending'
@@ -531,15 +574,16 @@ function applyInitialFilters(cat, st) {
 }
 
 watch(
-  () => [props.initialCategory, props.initialStatus],
-  ([cat, st]) => {
-    applyInitialFilters(cat, st)
+  () => [props.initialCategory, props.initialStatus, props.initialVlibId],
+  ([cat, st, vlibId]) => {
+    applyInitialFilters(cat, st, vlibId)
     resetAndLoad()
   }
 )
 
 onMounted(() => {
-  applyInitialFilters(props.initialCategory, props.initialStatus)
+  loadVirtualLibraries()
+  applyInitialFilters(props.initialCategory, props.initialStatus, props.initialVlibId)
   loadData()
 })
 </script>
@@ -587,10 +631,10 @@ onMounted(() => {
             :key="cat.value"
             type="button"
             @click="selectCategory(cat.value)"
-            :aria-pressed="filters.category === cat.value"
+            :aria-pressed="!filters.vlibId && filters.category === cat.value"
             class="cursor-pointer px-3 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5"
             :class="
-              filters.category === cat.value
+              !filters.vlibId && filters.category === cat.value
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
             "
@@ -631,6 +675,44 @@ onMounted(() => {
             <span>搜索</span>
           </button>
         </div>
+      </div>
+
+      <!-- 智能视图快捷过滤条（仅正式作品库模式） -->
+      <div
+        v-if="filters.viewMode === 'works' && virtualLibraries.length"
+        role="group"
+        aria-label="智能视图过滤"
+        class="flex flex-wrap items-center gap-1.5 pt-3 border-t border-[var(--rx-border)]"
+      >
+        <span class="text-[11px] rx-ink-3 font-medium inline-flex items-center gap-1 mr-0.5 shrink-0">
+          <Sparkles class="w-3.5 h-3.5 rx-primary-text" aria-hidden="true" />
+          <span>智能视图</span>
+        </span>
+        <button
+          v-for="v in virtualLibraries"
+          :key="v.id"
+          type="button"
+          @click="selectVirtualLibrary(v.id)"
+          :aria-pressed="Number(filters.vlibId) === Number(v.id)"
+          class="cursor-pointer px-2.5 py-1 rounded-full text-xs font-medium transition-colors border"
+          :class="
+            Number(filters.vlibId) === Number(v.id)
+              ? 'bg-[var(--rx-primary)] text-[var(--rx-on-primary)] border-transparent shadow-xs'
+              : 'bg-[var(--rx-surface-well)] rx-ink-2 border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] hover:text-[var(--rx-primary)]'
+          "
+        >
+          {{ v.name }}
+        </button>
+        <button
+          v-if="filters.vlibId"
+          type="button"
+          @click="selectVirtualLibrary(null)"
+          class="cursor-pointer px-2 py-1 rounded-full text-[11px] rx-ink-3 hover:text-[var(--rx-ink)] inline-flex items-center gap-0.5"
+          :title="activeVirtualLibrary ? `退出「${activeVirtualLibrary.name}」视图` : '退出智能视图'"
+        >
+          <X class="w-3 h-3" aria-hidden="true" />
+          <span>清除</span>
+        </button>
       </div>
 
       <!-- 第二行：Staging 子状态筛选 / 排序 / 分页 -->

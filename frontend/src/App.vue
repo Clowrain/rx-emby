@@ -58,6 +58,7 @@ const refreshingOverview = ref(false)
 const overviewError = ref('')
 const posterInitialCategory = ref('')
 const posterInitialStatus = ref('')
+const posterInitialVlibId = ref(null)
 
 const tabMetas = {
   overview: {
@@ -172,14 +173,16 @@ function switchTab(key) {
   if (key !== 'poster') {
     posterInitialCategory.value = ''
     posterInitialStatus.value = ''
+    posterInitialVlibId.value = null
   }
   activeTab.value = key
   fetchOverview()
 }
 
-function handleDashboardNavigate({ tab, category = '', status = '' }) {
+function handleDashboardNavigate({ tab, category = '', status = '', vlibId = null }) {
   posterInitialCategory.value = category
   posterInitialStatus.value = status
+  posterInitialVlibId.value = vlibId
   activeTab.value = tab
 }
 
@@ -244,6 +247,11 @@ async function verifySession() {
   } finally {
     authChecking.value = false
   }
+}
+
+function userInitials(username) {
+  const text = String(username || 'AD').trim()
+  return text.slice(0, 2).toUpperCase()
 }
 
 function handleLoggedIn(user) {
@@ -411,15 +419,34 @@ onUnmounted(() => {
             <RefreshCw class="w-4 h-4" :class="{ 'animate-spin rx-primary-text': refreshingOverview }" aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            @click="handleLogout"
-            class="hidden lg:inline-flex rx-btn rx-btn-danger px-2.5 py-1.5 rounded-full text-xs"
-            title="退出登录"
+          <!-- 右上角管理员身份胶囊 + 退出 -->
+          <div
+            v-if="currentUser"
+            class="hidden lg:inline-flex items-center gap-1 pl-1.5 pr-1 py-1 rounded-full bg-[var(--rx-surface-well)] border border-[var(--rx-border)]"
           >
-            <LogOut class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>退出</span>
-          </button>
+            <button
+              type="button"
+              @click="switchTab('users')"
+              class="inline-flex items-center gap-2 pr-1.5 rounded-full hover:text-[var(--rx-primary)] transition-colors cursor-pointer"
+              :title="`当前管理员：${currentUser.username}（点击管理用户与设备）`"
+            >
+              <span class="rx-brand-icon w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0">
+                {{ userInitials(currentUser.username) }}
+              </span>
+              <span class="text-xs font-semibold rx-ink max-w-[96px] truncate">
+                {{ currentUser.username }}
+              </span>
+            </button>
+            <button
+              type="button"
+              @click="handleLogout"
+              class="rx-icon-btn w-7 h-7 hover:text-[var(--rx-danger)] hover:border-[var(--rx-danger-border)]"
+              aria-label="退出登录"
+              title="退出登录"
+            >
+              <LogOut class="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -433,11 +460,13 @@ onUnmounted(() => {
           :error="overviewError"
           @navigate="handleDashboardNavigate"
           @refresh="fetchOverview"
+          @open-detail="drawerMediaId = $event"
         />
         <PosterWallTab
           v-else-if="activeTab === 'poster'"
           :initial-category="posterInitialCategory"
           :initial-status="posterInitialStatus"
+          :initial-vlib-id="posterInitialVlibId"
           @open-detail="drawerMediaId = $event"
         />
         <VirtualLibrariesTab v-else-if="activeTab === 'vlib'" @open-tasks="switchTab('tasks')" />
