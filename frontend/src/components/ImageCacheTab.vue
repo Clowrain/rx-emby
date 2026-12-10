@@ -51,9 +51,9 @@
           </span>
         </div>
 
-        <div class="h-2.5 w-full bg-slate-950 rounded-full overflow-hidden border border-slate-800">
+        <div class="rx-progress-track h-2.5 w-full">
           <div
-            class="h-full bg-gradient-to-r from-emerald-500 to-amber-500 rounded-full transition-all duration-500"
+            class="rx-progress-fill h-full"
             :style="{ width: cacheStats.usage_percent || '1%' }"
           ></div>
         </div>

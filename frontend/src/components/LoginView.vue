@@ -1,31 +1,52 @@
 <template>
-  <div class="min-h-dvh flex items-center justify-center bg-[#060911] text-slate-100 px-4 py-10 relative overflow-hidden">
-    <!-- 背景氛围光晕 -->
-    <div
-      class="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[560px] h-[360px] rounded-full bg-emerald-500/10 blur-3xl"
-      aria-hidden="true"
-    />
+  <div class="min-h-dvh flex flex-col items-center justify-center px-4 py-10 relative overflow-hidden">
+    <!-- 顶部快捷明暗与色板切换胶囊 -->
+    <div class="fixed top-4 right-4 z-20 flex items-center gap-2">
+      <div class="rx-topbar flex items-center gap-1.5 px-2.5 py-1.5 rounded-full" role="group" aria-label="切换主题色板">
+        <button
+          v-for="p in palettes"
+          :key="p.key"
+          type="button"
+          @click="setPalette(p.key)"
+          :aria-pressed="palette === p.key"
+          :title="p.name"
+          class="w-4 h-4 rounded-full border-2 transition-transform cursor-pointer hover:scale-115"
+          :class="palette === p.key ? 'border-[var(--rx-ink)] scale-110' : 'border-transparent'"
+          :style="{ background: p.orb }"
+        ></button>
+      </div>
+      <button
+        type="button"
+        @click="toggleLightDark"
+        class="rx-topbar rx-icon-btn w-9 h-9"
+        :aria-label="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
+        :title="resolvedTheme === 'dark' ? '切换至浅色模式' : '切换至深色模式'"
+      >
+        <Sun v-if="resolvedTheme === 'dark'" class="w-4 h-4" aria-hidden="true" />
+        <Moon v-else class="w-4 h-4" aria-hidden="true" />
+      </button>
+    </div>
 
     <main class="w-full max-w-md relative z-10">
       <section
         aria-labelledby="login-heading"
-        class="bg-[#0b101d]/95 border border-slate-800/80 rounded-2xl shadow-2xl shadow-black/60 p-8 space-y-6 backdrop-blur-md"
+        class="rx-card p-7 sm:p-8 space-y-6"
       >
         <!-- 品牌标题区 -->
         <div class="flex items-center gap-3.5">
-          <div class="w-11 h-11 rounded-xl bg-gradient-to-br from-emerald-500 to-cyan-600 flex items-center justify-center shadow-lg shadow-emerald-950/80 ring-1 ring-white/15 shrink-0">
-            <Play class="w-5 h-5 text-white fill-current ml-0.5" aria-hidden="true" />
+          <div class="rx-brand-icon w-11 h-11 rounded-[14px] flex items-center justify-center shrink-0">
+            <Play class="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
           </div>
           <div>
             <div class="flex items-center gap-2">
-              <h1 id="login-heading" class="font-bold text-xl tracking-tight text-white">
+              <h1 id="login-heading" class="font-extrabold text-xl tracking-tight rx-ink">
                 RX-Emby 管理后台
               </h1>
-              <span class="px-1.5 py-0.5 text-[10px] font-semibold font-mono rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+              <span class="rx-badge-primary px-1.5 py-0.5 text-[10px] font-bold font-mono rounded-md leading-none">
                 PRO
               </span>
             </div>
-            <p class="text-xs text-slate-400 mt-0.5">
+            <p class="text-xs rx-ink-3 mt-0.5">
               仅限系统管理员权限角色登录访问
             </p>
           </div>
@@ -36,17 +57,17 @@
           v-if="displayError"
           role="alert"
           aria-live="polite"
-          class="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-rose-950/70 border border-rose-500/40 text-rose-200 text-xs leading-relaxed"
+          class="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-[var(--rx-danger-soft)] border border-[var(--rx-danger-border)] text-[var(--rx-danger)] text-xs leading-relaxed"
         >
-          <AlertCircle class="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
           <span>{{ displayError }}</span>
         </div>
 
         <!-- 登录表单 -->
         <form method="post" class="space-y-4" @submit.prevent="handleSubmit">
           <div class="space-y-1.5">
-            <label for="admin-username" class="block text-xs font-medium text-slate-300">
-              管理员用户名 <span class="text-rose-400" aria-hidden="true">*</span>
+            <label for="admin-username" class="block text-xs font-semibold rx-ink-2">
+              管理员用户名 <span class="rx-danger-text" aria-hidden="true">*</span>
             </label>
             <input
               ref="usernameInputRef"
@@ -60,15 +81,16 @@
               spellcheck="false"
               enterkeyhint="next"
               required
+              :disabled="submitting"
               placeholder="请输入管理员账号（默认 admin）"
               :aria-invalid="Boolean(errorMsg)"
-              class="w-full min-h-12 px-3.5 py-2.5 rounded-xl bg-slate-950/90 border border-slate-700/80 text-base sm:text-sm text-white placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:outline-offset-2 focus:border-emerald-500 transition-colors"
+              class="rx-input w-full min-h-12 px-3.5 py-2.5 text-base sm:text-sm"
               @input="clearError"
             />
           </div>
 
           <div class="space-y-1.5">
-            <label for="admin-password" class="block text-xs font-medium text-slate-300">
+            <label for="admin-password" class="block text-xs font-semibold rx-ink-2">
               登录密码
             </label>
             <div class="relative">
@@ -79,17 +101,19 @@
                 :type="showPassword ? 'text' : 'password'"
                 autocomplete="current-password"
                 enterkeyhint="done"
+                :disabled="submitting"
                 placeholder="若未设置初始密码可留空"
                 :aria-invalid="Boolean(errorMsg)"
-                class="w-full min-h-12 pl-3.5 pr-11 py-2.5 rounded-xl bg-slate-950/90 border border-slate-700/80 text-base sm:text-sm text-white placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:outline-offset-2 focus:border-emerald-500 transition-colors"
+                class="rx-input w-full min-h-12 pl-3.5 pr-11 py-2.5 text-base sm:text-sm"
                 @input="clearError"
               />
               <button
                 type="button"
+                :disabled="submitting"
                 :aria-pressed="showPassword"
                 :aria-label="showPassword ? '隐藏密码' : '显示密码'"
                 @click="showPassword = !showPassword"
-                class="cursor-pointer absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 focus-visible:outline-2 focus-visible:outline-emerald-400 transition-colors"
+                class="cursor-pointer absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg rx-ink-3 hover:text-[var(--rx-ink)] hover:bg-[var(--rx-surface-hover)] disabled:opacity-50 transition-colors"
               >
                 <EyeOff v-if="showPassword" class="w-4 h-4" aria-hidden="true" />
                 <Eye v-else class="w-4 h-4" aria-hidden="true" />
@@ -100,16 +124,17 @@
           <button
             type="submit"
             :disabled="submitting"
-            class="cursor-pointer w-full min-h-12 mt-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-60 disabled:cursor-not-allowed text-sm font-semibold text-white shadow-lg shadow-emerald-950/60 focus-visible:outline-2 focus-visible:outline-emerald-400 focus-visible:outline-offset-2 transition-all flex items-center justify-center gap-2"
+            class="rx-btn rx-btn-primary w-full min-h-12 mt-2 px-4 py-2.5 text-sm font-semibold"
           >
-            <ShieldCheck v-if="!submitting" class="w-4 h-4" aria-hidden="true" />
+            <Loader2 v-if="submitting" class="w-4 h-4 animate-spin" aria-hidden="true" />
+            <ShieldCheck v-else class="w-4 h-4" aria-hidden="true" />
             <span>{{ submitting ? '正在验证权限…' : '登录管理后台' }}</span>
           </button>
         </form>
 
-        <div class="pt-3 border-t border-slate-800/70 flex items-center justify-between text-[11px] text-slate-500">
+        <div class="pt-3 border-t border-[var(--rx-border)] flex items-center justify-between text-[11px] rx-ink-3">
           <span class="flex items-center gap-1.5">
-            <Lock class="w-3.5 h-3.5 text-emerald-500/80" aria-hidden="true" />
+            <Lock class="w-3.5 h-3.5 rx-primary-text" aria-hidden="true" />
             <span>系统管理员身份校验已启用</span>
           </span>
           <span>普通用户仅限客户端播放</span>
@@ -123,8 +148,9 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { Play, ShieldCheck, Eye, EyeOff, AlertCircle, Lock } from 'lucide-vue-next'
+import { Play, ShieldCheck, Eye, EyeOff, AlertCircle, Lock, Sun, Moon, Loader2 } from 'lucide-vue-next'
 import { adminApi, setAdminToken } from '../api/admin'
+import { useTheme } from '../composables/useTheme'
 import BuildVersionBadge from './layout/BuildVersionBadge.vue'
 
 const props = defineProps({
@@ -135,6 +161,8 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['logged-in'])
+
+const { palette, palettes, resolvedTheme, setPalette, toggleLightDark } = useTheme()
 
 const username = ref('')
 const password = ref('')

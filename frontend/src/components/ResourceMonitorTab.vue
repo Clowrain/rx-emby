@@ -72,7 +72,7 @@ const diskBarClass = computed(() => {
   const pct = current.value?.disk_usage_pct || 0
   if (pct >= 90) return 'from-rose-500 to-amber-500'
   if (pct >= 75) return 'from-amber-500 to-yellow-400'
-  return 'from-emerald-500 to-cyan-400'
+  return 'rx-progress-fill'
 })
 
 function buildSparklinePoints(values, width = 320, height = 72) {
@@ -231,7 +231,7 @@ onUnmounted(() => {
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <!-- 1. RX-Emby 应用进程 -->
         <div class="card p-5 rounded-2xl relative overflow-hidden space-y-4">
-          <div class="absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-emerald-500/80 to-transparent"></div>
+          <div class="absolute inset-x-0 top-0 h-0.5" style="background: var(--rx-primary-grad)"></div>
           <div class="flex items-center justify-between">
             <div>
               <h2 class="text-sm font-semibold text-white">RX-Emby 服务进程</h2>
@@ -366,7 +366,7 @@ onUnmounted(() => {
             >
               <polyline
                 fill="none"
-                stroke="#10b981"
+                stroke="var(--rx-primary)"
                 stroke-width="2"
                 stroke-linecap="round"
                 stroke-linejoin="round"
@@ -399,7 +399,7 @@ onUnmounted(() => {
             >
               <polyline
                 fill="none"
-                stroke="#06b6d4"
+                stroke="var(--rx-accent-2)"
                 stroke-width="2"
                 stroke-linecap="round"
                 stroke-linejoin="round"

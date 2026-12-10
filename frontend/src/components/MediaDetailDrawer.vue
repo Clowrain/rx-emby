@@ -4,11 +4,11 @@
     role="dialog"
     aria-modal="true"
     aria-labelledby="drawer-media-title"
-    class="fixed inset-0 bg-black/75 backdrop-blur-xs z-50 flex justify-end"
+    class="rx-overlay fixed inset-0 z-50 flex justify-end"
   >
     <div @click="$emit('close')" class="flex-1"></div>
-    <div class="w-full max-w-3xl bg-[#0b101b] sm:border-l border-slate-800 h-full flex flex-col shadow-2xl overscroll-contain">
-      <div class="px-4 sm:px-6 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 sm:py-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#080c16]/90 shrink-0">
+    <div class="rx-drawer w-full max-w-3xl sm:border-l h-full flex flex-col overscroll-contain">
+      <div class="px-4 sm:px-6 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 sm:py-4 border-b border-[var(--rx-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[var(--rx-topbar-bg)] backdrop-blur-md shrink-0">
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="flex flex-wrap items-center gap-2 min-w-0">
             <h2 id="drawer-media-title" class="text-base sm:text-lg font-bold text-white truncate">

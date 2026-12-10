@@ -1,24 +1,24 @@
 <template>
   <section class="space-y-6">
-    <div class="card p-4 sm:p-6 rounded-2xl flex flex-wrap gap-3 sm:gap-4 items-center justify-between">
+    <div class="rx-card p-4 sm:p-6 flex flex-wrap gap-3 sm:gap-4 items-center justify-between">
       <div>
-        <h2 class="text-base font-bold text-white flex items-center gap-2">
-          <ImageIcon class="w-4 h-4 text-emerald-400" aria-hidden="true" />
+        <h2 class="text-base font-bold rx-ink flex items-center gap-2">
+          <ImageIcon class="w-4 h-4 rx-primary-text" aria-hidden="true" />
           <span>基础媒体库客户端封面</span>
         </h2>
-        <p class="text-xs text-slate-400 mt-1">
+        <p class="text-xs rx-ink-3 mt-1">
           自定义电影、电视剧、动漫、纪录片与综艺的 16:9 客户端首页封面，支持动态剧照拼贴或内置精选图。
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2.5 sm:gap-3">
-        <span class="text-xs text-slate-400">动态封面默认缓存 24 小时，按最新发布时间更新</span>
+        <span class="text-xs rx-ink-3">动态封面默认缓存 24 小时，按最新发布时间更新</span>
         <button
           type="button"
           :disabled="refreshingCovers"
           @click="handleRefreshDynamicCovers"
-          class="cursor-pointer min-h-[38px] lg:min-h-0 disabled:opacity-50 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors"
+          class="rx-btn min-h-[38px] lg:min-h-0"
         >
-          <RefreshCw class="w-3.5 h-3.5 text-emerald-400" :class="refreshingCovers ? 'animate-spin' : ''" aria-hidden="true" />
+          <RefreshCw class="w-3.5 h-3.5 rx-primary-text" :class="refreshingCovers ? 'animate-spin' : ''" aria-hidden="true" />
           <span>{{ refreshingCovers ? '刷新中…' : '刷新动态封面' }}</span>
         </button>
       </div>
@@ -34,7 +34,7 @@
           type="button"
           :aria-label="`设置 ${lib.name} 客户端封面`"
           @click="openBaseCoverModal(lib)"
-          class="cursor-pointer text-left group relative bg-slate-950 aspect-video overflow-hidden"
+          class="cursor-pointer text-left group relative bg-slate-950 aspect-video overflow-hidden rx-on-dark"
         >
           <img
             :src="coverImageUrl(lib.id, lib.cover_image, lib.id)"
@@ -59,7 +59,7 @@
           <button
             type="button"
             @click="openBaseCoverModal(lib)"
-            class="cursor-pointer shrink-0 min-h-[38px] lg:min-h-0 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-emerald-300 transition-colors inline-flex items-center gap-1.5"
+            class="rx-btn rx-btn-soft shrink-0 min-h-[38px] lg:min-h-0 px-3 py-1.5 text-xs"
           >
             <Pencil class="w-3.5 h-3.5" aria-hidden="true" />
             <span>更换封面</span>
@@ -74,10 +74,10 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="base-cover-modal-title"
-      class="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-3 sm:p-4"
+      class="rx-overlay fixed inset-0 flex items-center justify-center z-50 p-3 sm:p-4"
       @click.self="!baseSaving && (baseModal.visible = false)"
     >
-      <div class="card p-4 sm:p-6 rounded-2xl max-w-2xl w-full space-y-4 max-h-[90dvh] overflow-y-auto overscroll-contain">
+      <div class="rx-modal p-4 sm:p-6 rounded-[20px] max-w-2xl w-full space-y-4 max-h-[90dvh] overflow-y-auto overscroll-contain">
         <div class="flex items-center justify-between border-b border-slate-800 pb-3">
           <h3 id="base-cover-modal-title" class="text-base font-bold text-white flex items-center gap-2">
             <ImageIcon class="w-4 h-4 text-emerald-400" aria-hidden="true" />
@@ -152,25 +152,25 @@
               "
             >
               <img :src="`/covers/${c.key}.jpg`" :alt="c.label" class="w-full h-full object-cover" />
-              <div class="absolute inset-x-0 bottom-0 bg-black/75 px-1.5 py-0.5 text-[10px] text-slate-200 truncate">
+              <div class="absolute inset-x-0 bottom-0 bg-black/75 px-1.5 py-0.5 text-[10px] text-white rx-on-dark truncate">
                 {{ c.label }}
               </div>
             </button>
           </div>
         </div>
 
-        <div class="flex justify-end gap-2.5 pt-3 border-t border-slate-800">
+        <div class="flex justify-end gap-2.5 pt-3 border-t border-[var(--rx-border)]">
           <button
             type="button"
             @click="baseModal.visible = false"
-            class="cursor-pointer bg-slate-800 hover:bg-slate-700 px-4 py-2 rounded-xl text-xs font-medium transition-colors"
+            class="rx-btn px-4 py-2 text-xs"
           >
             取消
           </button>
           <button
             type="button"
             @click="submitBaseCoverModal" :disabled="baseSaving"
-            class="cursor-pointer bg-emerald-600 hover:bg-emerald-500 px-5 py-2 rounded-xl text-xs font-semibold text-white transition-colors disabled:opacity-50"
+            class="rx-btn rx-btn-primary px-5 py-2 text-xs font-semibold"
           >
             {{ baseSaving ? '正在保存…' : '保存并生效' }}
           </button>

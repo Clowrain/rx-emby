@@ -9,40 +9,40 @@ import { confirmState, resolveConfirm } from '../../composables/useToast'
     role="dialog"
     aria-modal="true"
     aria-labelledby="confirm-dialog-title"
-    class="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-4"
+    class="rx-overlay fixed inset-0 flex items-center justify-center z-50 p-4"
     @click.self="resolveConfirm(false)"
   >
-    <div class="card p-6 rounded-2xl max-w-md w-full space-y-4">
-      <div class="flex items-start gap-3">
+    <div class="rx-modal p-6 rounded-[20px] max-w-md w-full space-y-4">
+      <div class="flex items-start gap-3.5">
         <div
-          class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
-          :class="confirmState.danger ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30' : 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'"
+          class="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border"
+          :class="
+            confirmState.danger
+              ? 'bg-[var(--rx-danger-soft)] text-[var(--rx-danger)] border-[var(--rx-danger-border)]'
+              : 'bg-[var(--rx-primary-soft)] text-[var(--rx-primary)] border-[var(--rx-primary-border)]'
+          "
         >
           <AlertTriangle v-if="confirmState.danger" class="w-5 h-5" aria-hidden="true" />
           <Info v-else class="w-5 h-5" aria-hidden="true" />
         </div>
-        <div class="space-y-1">
-          <h2 id="confirm-dialog-title" class="text-base font-bold text-white">{{ confirmState.title }}</h2>
-          <p class="text-sm text-slate-300 leading-relaxed">{{ confirmState.message }}</p>
+        <div class="space-y-1 min-w-0">
+          <h2 id="confirm-dialog-title" class="text-base font-bold rx-ink">{{ confirmState.title }}</h2>
+          <p class="text-sm rx-ink-2 leading-relaxed">{{ confirmState.message }}</p>
         </div>
       </div>
       <div class="flex justify-end gap-2.5 pt-2">
         <button
           type="button"
           @click="resolveConfirm(false)"
-          class="cursor-pointer px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition-colors"
+          class="rx-btn px-4 py-2 text-xs"
         >
           {{ confirmState.cancelText }}
         </button>
         <button
           type="button"
           @click="resolveConfirm(true)"
-          class="cursor-pointer px-4 py-2 rounded-xl text-xs font-semibold text-white transition-colors"
-          :class="
-            confirmState.danger
-              ? 'bg-rose-600 hover:bg-rose-500'
-              : 'bg-emerald-600 hover:bg-emerald-500'
-          "
+          class="rx-btn px-4 py-2 text-xs font-semibold"
+          :class="confirmState.danger ? 'rx-btn-danger-solid' : 'rx-btn-primary'"
         >
           {{ confirmState.confirmText }}
         </button>

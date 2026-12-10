@@ -1,17 +1,17 @@
 <template>
   <div
     v-if="visible"
-    class="border-b border-slate-800/80 bg-[#0a101d]/95 backdrop-blur-md px-4 sm:px-6 lg:px-8 py-2.5 transition-colors"
+    class="rx-card rounded-none lg:rounded-[16px] border-x-0 lg:border-x border-[var(--rx-primary-border)] px-4 sm:px-5 py-2.5 transition-colors"
     role="region"
     aria-label="后台刮削任务进度"
   >
-    <div v-if="showResumeBanner" class="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-2.5 text-xs text-slate-300">
-        <span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
+    <div v-if="showResumeBanner" class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 text-xs rx-ink-2">
+        <span class="rx-badge">
           已取消
         </span>
         <span>
-          后台刮削已中止，待刮削队列中仍有 <strong class="text-white font-mono">{{ status.pending_remaining }}</strong> 项等待处理。
+          后台刮削已中止，待刮削队列中仍有 <strong class="rx-ink font-mono">{{ status.pending_remaining }}</strong> 项等待处理。
         </span>
       </div>
       <div class="flex items-center gap-2">
@@ -19,7 +19,7 @@
           type="button"
           :disabled="busyAction !== null"
           @click="handleResume"
-          class="cursor-pointer disabled:opacity-50 px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium flex items-center gap-1 transition-colors"
+          class="rx-btn rx-btn-primary px-3 py-1 text-[11px]"
         >
           <Play class="w-3 h-3" aria-hidden="true" />
           <span>重新开始刮削</span>
@@ -27,38 +27,34 @@
         <button
           type="button"
           @click="dismissedCancelledBanner = true"
-          class="cursor-pointer px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
+          class="rx-btn px-2.5 py-1 text-[11px]"
         >
           暂不提示
         </button>
       </div>
     </div>
 
-    <div v-else class="max-w-[1600px] mx-auto flex flex-col gap-2">
+    <div v-else class="flex flex-col gap-2">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2.5 min-w-0">
           <span
-            class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold border"
-            :class="
-              isPaused
-                ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-            "
+            class="rx-badge text-[11px]"
+            :class="isPaused ? 'rx-badge-warn' : 'rx-badge-live'"
           >
             <span
               class="w-1.5 h-1.5 rounded-full"
-              :class="isPaused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'"
+              :class="isPaused ? 'bg-[var(--rx-warn)]' : 'bg-[var(--rx-signal)] animate-pulse'"
             ></span>
             <span>{{ isPaused ? '已暂停' : '刮削中' }}</span>
           </span>
 
-          <span class="text-xs font-semibold text-slate-100 truncate">
+          <span class="text-xs font-semibold rx-ink truncate">
             {{ taskTitle }}
           </span>
 
           <span
             v-if="status.current_item"
-            class="text-[11px] text-slate-400 truncate max-w-[320px] hidden sm:inline"
+            class="text-[11px] rx-ink-3 font-mono truncate max-w-[320px] hidden sm:inline"
             :title="status.current_item"
           >
             正在处理：{{ status.current_item }}
@@ -66,15 +62,15 @@
         </div>
 
         <div class="flex items-center gap-3 tabular-nums">
-          <div class="text-[11px] text-slate-300 flex items-center gap-2 font-mono">
+          <div class="text-[11px] rx-ink-2 flex items-center gap-2 font-mono">
             <template v-if="status.batch_total > 0">
               <span>
-                <strong class="text-white">{{ status.batch_done }}</strong> / {{ status.batch_total }}
-                <span class="text-emerald-300 ml-1">({{ displayPercent }}%)</span>
+                <strong class="rx-ink">{{ status.batch_done }}</strong> / {{ status.batch_total }}
+                <span class="rx-primary-text font-semibold ml-1">({{ displayPercent }}%)</span>
               </span>
-              <span class="text-slate-600">|</span>
-              <span class="text-emerald-400">成功 {{ status.batch_succeeded }}</span>
-              <span class="text-amber-400">失败/存疑 {{ status.batch_failed }}</span>
+              <span class="rx-ink-3 opacity-50">|</span>
+              <span class="rx-primary-text">成功 {{ status.batch_succeeded }}</span>
+              <span class="rx-warn-text">失败/存疑 {{ status.batch_failed }}</span>
             </template>
             <template v-else>
               <span>队列待处理：{{ status.pending_remaining || 0 }} 项</span>
@@ -87,7 +83,7 @@
               type="button"
               :disabled="busyAction !== null"
               @click="handlePause"
-              class="cursor-pointer disabled:opacity-50 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[11px] font-medium flex items-center gap-1 transition-colors"
+              class="rx-btn rx-btn-warn px-2.5 py-1 text-[11px]"
             >
               <Pause class="w-3 h-3" aria-hidden="true" />
               <span>暂停</span>
@@ -97,7 +93,7 @@
               type="button"
               :disabled="busyAction !== null"
               @click="handleResume"
-              class="cursor-pointer disabled:opacity-50 px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 text-[11px] font-medium flex items-center gap-1 transition-colors"
+              class="rx-btn rx-btn-soft px-2.5 py-1 text-[11px]"
             >
               <Play class="w-3 h-3" aria-hidden="true" />
               <span>继续</span>
@@ -106,7 +102,7 @@
               type="button"
               :disabled="busyAction !== null"
               @click="handleCancel"
-              class="cursor-pointer disabled:opacity-50 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-[11px] font-medium flex items-center gap-1 transition-colors"
+              class="rx-btn rx-btn-danger px-2.5 py-1 text-[11px]"
             >
               <X class="w-3 h-3" aria-hidden="true" />
               <span>取消</span>
@@ -114,7 +110,7 @@
             <button
               type="button"
               @click="$emit('open-tasks')"
-              class="cursor-pointer px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition-colors"
+              class="rx-btn px-2.5 py-1 text-[11px]"
             >
               任务中心
             </button>
@@ -122,17 +118,17 @@
         </div>
       </div>
 
-      <div class="w-full h-1.5 rounded-full bg-slate-800/90 overflow-hidden">
+      <div class="rx-progress-track w-full h-1.5">
         <div
           v-if="status.batch_total > 0"
           class="h-full rounded-full transition-all duration-300"
-          :class="isPaused ? 'bg-amber-400/80' : 'bg-gradient-to-r from-emerald-500 to-cyan-400'"
+          :class="isPaused ? 'bg-[var(--rx-warn)]' : 'rx-progress-fill'"
           :style="{ width: `${displayPercent}%` }"
         ></div>
         <div
           v-else
-          class="h-full w-1/3 rounded-full"
-          :class="isPaused ? 'bg-amber-400/60' : 'bg-emerald-500/80 animate-pulse'"
+          class="h-full w-1/3 rounded-full animate-pulse"
+          :class="isPaused ? 'bg-[var(--rx-warn)]' : 'rx-progress-fill'"
         ></div>
       </div>
     </div>

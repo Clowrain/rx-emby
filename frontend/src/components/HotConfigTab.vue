@@ -1,7 +1,79 @@
 <template>
-  <section class="space-y-6">
-    <div class="card p-4 rounded-2xl flex flex-wrap gap-2 items-center">
-      <div role="tablist" aria-label="系统核心设置分组" class="flex flex-wrap gap-2">
+  <section class="space-y-5">
+    <!-- 方案 A 原生：外观与主题色板设置卡 -->
+    <div class="rx-card p-5 sm:p-6 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold rx-ink flex items-center gap-2">
+            <Palette class="w-4 h-4 rx-primary-text" aria-hidden="true" />
+            <span>外观与主题配色</span>
+          </h2>
+          <p class="text-xs rx-ink-3 mt-0.5">
+            自由切换明暗模式与 5 套非翡翠绿主题色板，自动持久化保存并全站实时生效。
+          </p>
+        </div>
+
+        <!-- 三段明暗模式开关 -->
+        <div class="rx-tabs" role="radiogroup" aria-label="明暗主题模式">
+          <button
+            v-for="mode in themeModes"
+            :key="mode.key"
+            type="button"
+            role="radio"
+            :aria-checked="themeMode === mode.key"
+            @click="setThemeMode(mode.key)"
+            class="rx-tab inline-flex items-center gap-1.5"
+            :class="{ 'rx-tab-active': themeMode === mode.key }"
+          >
+            <Monitor v-if="mode.key === 'system'" class="w-3.5 h-3.5" aria-hidden="true" />
+            <Moon v-else-if="mode.key === 'dark'" class="w-3.5 h-3.5" aria-hidden="true" />
+            <Sun v-else class="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{{ mode.label }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 5 套精选色板预览卡 -->
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5" role="radiogroup" aria-label="主题色板预设">
+        <button
+          v-for="p in palettes"
+          :key="p.key"
+          type="button"
+          role="radio"
+          :aria-checked="palette === p.key"
+          @click="setPalette(p.key)"
+          class="cursor-pointer rounded-2xl border p-3 text-left transition-all flex flex-col gap-2"
+          :class="
+            palette === p.key
+              ? 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary)] shadow-sm'
+              : 'bg-[var(--rx-surface-well)] border-[var(--rx-border)] hover:border-[var(--rx-border-strong)]'
+          "
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span
+              class="w-7 h-7 rounded-full shadow-md shrink-0 ring-1 ring-white/25"
+              :style="{ background: p.orb }"
+            ></span>
+            <span
+              v-if="palette === p.key"
+              class="rx-badge rx-badge-primary text-[10px] py-0 px-1.5"
+            >
+              当前
+            </span>
+          </div>
+          <div>
+            <div class="text-xs font-bold" :class="palette === p.key ? 'rx-primary-text' : 'rx-ink'">
+              {{ p.name }}
+            </div>
+            <div class="text-[10.5px] rx-ink-3 mt-0.5 truncate">{{ p.note }}</div>
+          </div>
+        </button>
+      </div>
+    </div>
+
+    <!-- 系统核心热配置分组切换 -->
+    <div class="rx-card p-3.5 sm:p-4 flex flex-wrap gap-2 items-center">
+      <div role="tablist" aria-label="系统核心设置分组" class="rx-tabs">
         <button
           v-for="sec in sections"
           :key="sec.key"
@@ -9,14 +81,10 @@
           role="tab"
           :aria-selected="activeSection === sec.key"
           @click="activeSection = sec.key"
-          class="cursor-pointer px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-2"
-          :class="
-            activeSection === sec.key
-              ? 'bg-emerald-600 text-white shadow-sm'
-              : 'bg-slate-900/90 text-slate-400 hover:text-slate-200 border border-slate-800'
-          "
+          class="rx-tab inline-flex items-center gap-2"
+          :class="{ 'rx-tab-active': activeSection === sec.key }"
         >
-          <component :is="sec.icon" class="w-3.5 h-3.5 shrink-0" :stroke-width="1.85" aria-hidden="true" />
+          <component :is="sec.icon" class="w-3.5 h-3.5 shrink-0" :stroke-width="1.9" aria-hidden="true" />
           <span>{{ sec.title }}</span>
         </button>
       </div>
@@ -38,11 +106,14 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { Link2, Crosshair, FileJson } from 'lucide-vue-next'
+import { Link2, Crosshair, FileJson, Palette, Sun, Moon, Monitor } from 'lucide-vue-next'
+import { useTheme } from '../composables/useTheme'
 import ConfigGroupPanel from './ConfigGroupPanel.vue'
 import AssetMigrationPanel from './recognizer/AssetMigrationPanel.vue'
 
 defineEmits(['saved'])
+
+const { themeMode, themeModes, palette, palettes, setThemeMode, setPalette } = useTheme()
 
 const activeSection = ref('alist')
 

@@ -2,11 +2,11 @@
   <Teleport to="body">
     <div
       v-if="folder"
-      class="fixed inset-0 z-50 flex justify-end bg-slate-950/70 backdrop-blur-xs"
+      class="rx-overlay fixed inset-0 z-50 flex justify-end"
       @click.self="emit('close')"
     >
       <aside
-        class="w-full max-w-2xl bg-slate-900 sm:border-l border-slate-800 h-full flex flex-col shadow-2xl overscroll-contain"
+        class="rx-drawer w-full max-w-2xl sm:border-l h-full flex flex-col overscroll-contain"
         role="dialog"
         aria-modal="true"
         aria-label="目录刮削与校验排查"

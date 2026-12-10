@@ -38,8 +38,8 @@
         >
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2 min-w-0">
-              <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0"></span>
-              <span class="font-bold text-white text-sm truncate">{{ s.playing_title }}</span>
+              <span class="rx-pulse-dot" aria-hidden="true"></span>
+              <span class="font-bold rx-ink text-sm truncate">{{ s.playing_title }}</span>
             </div>
             <span
               class="px-2 py-0.5 rounded-md text-[10px] font-medium shrink-0 flex items-center gap-1"
@@ -61,9 +61,9 @@
             </span>
             <span class="text-slate-500">心跳: {{ s.idle_sec }}s 前</span>
           </div>
-          <div v-if="s.duration_sec > 0" class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+          <div v-if="s.duration_sec > 0" class="rx-progress-track w-full h-1.5">
             <div
-              class="h-full bg-emerald-400 transition-all duration-300"
+              class="rx-progress-fill h-full"
               :style="{ width: Math.min(100, Math.round((s.position_sec / s.duration_sec) * 100)) + '%' }"
             ></div>
           </div>

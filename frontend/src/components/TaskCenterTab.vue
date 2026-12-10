@@ -24,9 +24,9 @@
               <span class="truncate">{{ activeProgress.message }}</span>
               <span>{{ activeProgress.percent }}%</span>
             </div>
-            <div class="h-1.5 w-full bg-slate-900 rounded-full overflow-hidden border border-slate-800">
+            <div class="rx-progress-track h-1.5 w-full">
               <div
-                class="h-full bg-gradient-to-r from-sky-500 via-cyan-400 to-emerald-400 rounded-full transition-all duration-300"
+                class="rx-progress-fill h-full"
                 :style="{ width: `${activeProgress.percent}%` }"
               ></div>
             </div>
@@ -89,16 +89,16 @@
                 {{ scrapeStatus.batch_done }} / {{ scrapeStatus.batch_total }} ({{ scrapePercent }}%)
               </span>
             </div>
-            <div class="w-full h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+            <div class="rx-progress-track w-full h-1.5">
               <div
                 v-if="scrapeStatus.batch_total > 0"
                 class="h-full rounded-full transition-all duration-300"
-                :class="scrapeStatus.status === 'paused' ? 'bg-amber-400' : 'bg-gradient-to-r from-emerald-500 to-cyan-400'"
+                :class="scrapeStatus.status === 'paused' ? 'bg-[var(--rx-warn)]' : 'rx-progress-fill'"
                 :style="{ width: `${scrapePercent}%` }"
               ></div>
               <div
                 v-else-if="scrapeStatus.status === 'running'"
-                class="h-full w-1/3 rounded-full bg-emerald-500/80 animate-pulse"
+                class="rx-progress-fill h-full w-1/3 animate-pulse"
               ></div>
             </div>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
@@ -245,7 +245,7 @@
           class="w-full text-sm text-left"
           style="--label-2: '任务名称'; --label-3: '开始时间'; --label-4: '结束时间'; --label-5: '进度'; --label-6: '成功'; --label-7: '失败/存疑'; --label-8: '状态'"
         >
-          <thead class="bg-[#090d16] text-xs text-slate-400 border-b border-slate-800">
+          <thead class="bg-[var(--rx-surface-well)] text-xs rx-ink-3 border-b border-[var(--rx-border)]">
             <tr>
               <th scope="col" class="px-5 py-3.5 font-semibold whitespace-nowrap">任务序号</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">任务名称</th>
@@ -297,7 +297,7 @@
           class="w-full text-sm text-left"
           style="--label-2: '启动时间'; --label-3: '总耗时'; --label-4: '扫描行数'; --label-5: '新增视频源'; --label-6: '移除失效源'; --label-7: '新增影视条目'; --label-8: '执行状态'"
         >
-          <thead class="bg-[#090d16] text-xs text-slate-400 border-b border-slate-800">
+          <thead class="bg-[var(--rx-surface-well)] text-xs rx-ink-3 border-b border-[var(--rx-border)]">
             <tr>
               <th scope="col" class="px-5 py-3.5 font-semibold whitespace-nowrap">批次号</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">启动时间</th>
