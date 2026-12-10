@@ -61,23 +61,23 @@
           </span>
         </div>
 
-        <div class="flex items-center gap-3 tabular-nums">
-          <div class="text-[11px] rx-ink-2 flex items-center gap-2 font-mono">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-2 tabular-nums w-full sm:w-auto">
+          <div class="text-[11px] rx-ink-2 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
             <template v-if="status.batch_total > 0">
-              <span>
+              <span class="whitespace-nowrap">
                 <strong class="rx-ink">{{ status.batch_done }}</strong> / {{ status.batch_total }}
                 <span class="rx-primary-text font-semibold ml-1">({{ displayPercent }}%)</span>
               </span>
               <span class="rx-ink-3 opacity-50">|</span>
-              <span class="rx-primary-text">成功 {{ status.batch_succeeded }}</span>
-              <span class="rx-warn-text">失败/存疑 {{ status.batch_failed }}</span>
+              <span class="rx-primary-text whitespace-nowrap">成功 {{ status.batch_succeeded }}</span>
+              <span class="rx-warn-text whitespace-nowrap">失败/存疑 {{ status.batch_failed }}</span>
             </template>
             <template v-else>
-              <span>队列待处理：{{ status.pending_remaining || 0 }} 项</span>
+              <span class="whitespace-nowrap">队列待处理：{{ status.pending_remaining || 0 }} 项</span>
             </template>
           </div>
 
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
             <button
               v-if="!isPaused"
               type="button"

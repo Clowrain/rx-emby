@@ -77,7 +77,7 @@
             <tr v-for="u in users" :key="u.id" class="hover:bg-slate-900/40 transition-colors">
               <th scope="row" class="px-6 py-3.5 font-normal whitespace-nowrap">
                 <div class="flex items-center gap-3">
-                  <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-slate-700 to-slate-800 border border-slate-600 flex items-center justify-center text-xs font-bold text-emerald-300 uppercase shrink-0">
+                  <div class="w-8 h-8 rounded-lg bg-[var(--rx-primary-soft)] border border-[var(--rx-primary-border)] flex items-center justify-center text-xs font-bold rx-primary-text uppercase shrink-0">
                     {{ u.username.slice(0, 2) }}
                   </div>
                   <div>

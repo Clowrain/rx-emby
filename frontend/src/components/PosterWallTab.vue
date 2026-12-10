@@ -568,7 +568,7 @@ onMounted(() => {
           class="cursor-pointer min-h-[40px] lg:min-h-0 px-3 sm:px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center justify-center gap-2"
           :class="
             filters.viewMode === 'staging'
-              ? 'bg-indigo-600 text-white shadow-sm'
+              ? 'bg-indigo-600 text-white rx-on-dark shadow-sm'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
           "
         >
@@ -711,7 +711,7 @@ onMounted(() => {
           仅展示已通过校验并入库的正式作品（点击卡片可查看关联目录并调整多版本权重）
         </div>
 
-        <div class="flex flex-wrap items-center gap-3 tabular-nums shrink-0">
+        <div class="flex flex-wrap items-center justify-between sm:justify-end gap-2 sm:gap-3 tabular-nums min-w-0 max-w-full w-full sm:w-auto">
           <div
             v-if="filters.viewMode === 'works'"
             class="flex items-center gap-1.5 bg-slate-950/70 border border-slate-800 rounded-lg px-2 py-1"
@@ -739,11 +739,11 @@ onMounted(() => {
             </button>
           </div>
 
-          <span class="text-xs text-slate-400">
+          <span class="text-xs text-slate-400 whitespace-nowrap">
             共 <strong class="text-white font-mono">{{ total.toLocaleString() }}</strong> 项 · 第
             <strong class="text-emerald-400 font-mono">{{ currentPage }}</strong> / {{ totalPages }} 页
           </span>
-          <div class="flex gap-1.5">
+          <div class="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               @click="prevPage(false)"

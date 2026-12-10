@@ -52,6 +52,18 @@ const filteredPalettes = computed(() => {
   )
 })
 
+const showThemeModes = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  if (!q) return true
+  return ['深色', '浅色', '暗色', '亮色', '明暗', '模式', '跟随系统', '外观', 'dark', 'light', 'system', 'theme'].some(
+    (kw) => kw.includes(q) || q.includes(kw)
+  )
+})
+
+const hasUpperSections = computed(
+  () => mediaResults.value.length > 0 || filteredPages.value.length > 0 || filteredPalettes.value.length > 0
+)
+
 watch(
   () => props.open,
   (isOpen) => {
@@ -80,7 +92,7 @@ watch(query, (val) => {
   searchingMedia.value = true
   searchTimer = setTimeout(async () => {
     try {
-      const res = await adminApi.getMediaList({ q: trimmed, page: 1, limit: 5 })
+      const res = await adminApi.listMedia({ keyword: trimmed, limit: 5, offset: 0 })
       mediaResults.value = Array.isArray(res?.items) ? res.items : []
     } catch {
       mediaResults.value = []
@@ -122,14 +134,14 @@ function handleSelectThemeMode(mode) {
   >
     <div class="rx-modal w-full max-w-xl rounded-[20px] overflow-hidden flex flex-col max-h-[76vh]">
       <!-- Search Input -->
-      <div class="flex items-center gap-3 px-4 py-3.5 border-b border-[var(--rx-border)]">
+      <div class="flex items-center gap-3 px-4 py-3.5 border-b border-[var(--rx-border)] focus-within:border-[var(--rx-primary)] transition-colors">
         <Search class="w-4 h-4 rx-ink-3 shrink-0" aria-hidden="true" />
         <input
           ref="inputRef"
           v-model="query"
           type="text"
           placeholder="输入影视名称、功能页或主题色板（如：海报墙、任务、冰川钴蓝）…"
-          class="flex-1 bg-transparent border-0 outline-none text-sm rx-ink placeholder:text-[var(--rx-ink-3)]"
+          class="rx-input-frameless flex-1 bg-transparent border-0 outline-none focus-visible:outline-none text-sm rx-ink placeholder:text-[var(--rx-ink-3)]"
           @keydown.esc.stop="emit('close')"
         />
         <Loader2 v-if="searchingMedia" class="w-4 h-4 rx-primary-text animate-spin shrink-0" aria-hidden="true" />
@@ -218,7 +230,11 @@ function handleSelectThemeMode(mode) {
         </div>
 
         <!-- Light / Dark / System Mode -->
-        <div class="space-y-1.5 pt-1 border-t border-[var(--rx-border)]">
+        <div
+          v-if="showThemeModes"
+          class="space-y-1.5"
+          :class="{ 'pt-2 border-t border-[var(--rx-border)]': hasUpperSections }"
+        >
           <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3">
             外观明暗模式
           </div>
@@ -266,7 +282,7 @@ function handleSelectThemeMode(mode) {
         </div>
 
         <div
-          v-if="!filteredPages.length && !filteredPalettes.length && !mediaResults.length && !searchingMedia"
+          v-if="!filteredPages.length && !filteredPalettes.length && !mediaResults.length && !showThemeModes && !searchingMedia"
           class="py-8 text-center text-xs rx-ink-3"
         >
           未找到与「{{ query }}」匹配的页面、色板或影视条目

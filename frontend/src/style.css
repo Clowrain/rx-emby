@@ -333,8 +333,7 @@ body {
 /* ==========================================================================
    Reusable Semantic Surfaces & Components (MP-V3 Liquid Glass)
    ========================================================================== */
-.card,
-.rx-card {
+:where(.card, .rx-card) {
   background: var(--rx-surface);
   border: 1px solid var(--rx-border);
   border-radius: var(--rx-r-card);
@@ -345,18 +344,16 @@ body {
   transition: border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
 }
 
-.card-interactive,
-.rx-card-interactive {
+:where(.card-interactive, .rx-card-interactive) {
   transition: border-color 180ms ease, transform 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
 }
 
-.card-interactive:hover,
-.rx-card-interactive:hover {
+:where(.card-interactive, .rx-card-interactive):hover {
   border-color: var(--rx-primary-border);
   transform: translateY(-1px);
 }
 
-.rx-card-hero {
+:where(.rx-card-hero) {
   background: linear-gradient(135deg, var(--rx-primary-soft) 0%, var(--rx-surface) 64%);
   border: 1px solid var(--rx-primary-border);
   border-radius: var(--rx-r-card);
@@ -366,14 +363,14 @@ body {
   color: var(--rx-ink);
 }
 
-.rx-well {
+:where(.rx-well) {
   background: var(--rx-surface-well);
   border: 1px solid var(--rx-border);
   border-radius: var(--rx-r-ctrl);
   color: var(--rx-ink);
 }
 
-.rx-sidebar {
+:where(.rx-sidebar) {
   background: var(--rx-sidebar-bg);
   border: 1px solid var(--rx-border);
   backdrop-filter: var(--rx-blur);
@@ -381,7 +378,7 @@ body {
   box-shadow: var(--rx-specular), var(--rx-shadow);
 }
 
-.rx-topbar {
+:where(.rx-topbar) {
   background: var(--rx-topbar-bg);
   border: 1px solid var(--rx-border);
   backdrop-filter: var(--rx-blur);
@@ -389,7 +386,7 @@ body {
   box-shadow: var(--rx-specular), var(--rx-shadow);
 }
 
-.rx-footer {
+:where(.rx-footer) {
   background: var(--rx-topbar-bg);
   border: 1px solid var(--rx-border);
   backdrop-filter: var(--rx-blur);
@@ -397,15 +394,14 @@ body {
   box-shadow: var(--rx-specular), var(--rx-shadow);
 }
 
-.rx-modal,
-.rx-drawer {
+:where(.rx-modal, .rx-drawer) {
   background: var(--rx-surface-solid);
   border: 1px solid var(--rx-border-strong);
   box-shadow: var(--rx-specular), var(--rx-shadow-lg);
   color: var(--rx-ink);
 }
 
-.rx-overlay {
+:where(.rx-overlay) {
   background: var(--rx-overlay);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -428,8 +424,8 @@ body {
   box-shadow: 0 6px 18px -4px var(--rx-primary-shadow);
 }
 
-/* Buttons */
-.rx-btn {
+/* Buttons (0-specificity base via :where so Tailwind utilities like hidden/p-0/px-2 always win) */
+:where(.rx-btn) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -445,14 +441,14 @@ body {
   transition: all 150ms ease;
   white-space: nowrap;
 }
-.rx-btn:hover:not(:disabled) {
+:where(.rx-btn):hover:not(:disabled) {
   border-color: var(--rx-border-strong);
   background: var(--rx-surface-hover);
 }
-.rx-btn:active:not(:disabled) {
+:where(.rx-btn):active:not(:disabled) {
   transform: scale(0.98);
 }
-.rx-btn:disabled {
+:where(.rx-btn):disabled {
   opacity: 0.52;
   cursor: not-allowed;
 }
@@ -512,7 +508,7 @@ body {
   background: var(--rx-danger);
 }
 
-.rx-icon-btn {
+:where(.rx-icon-btn) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -523,12 +519,12 @@ body {
   cursor: pointer;
   transition: all 150ms ease;
 }
-.rx-icon-btn:hover:not(:disabled) {
+:where(.rx-icon-btn):hover:not(:disabled) {
   border-color: var(--rx-primary-border);
   color: var(--rx-primary);
   background: var(--rx-surface-hover);
 }
-.rx-icon-btn:disabled {
+:where(.rx-icon-btn):disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -558,7 +554,7 @@ body {
 }
 
 /* Badges & Chips */
-.rx-badge {
+:where(.rx-badge) {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -593,7 +589,7 @@ body {
 }
 
 /* Segmented Pill Tabs */
-.rx-tabs {
+:where(.rx-tabs) {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
@@ -603,7 +599,7 @@ body {
   background: var(--rx-surface-well);
   border: 1px solid var(--rx-border);
 }
-.rx-tab {
+:where(.rx-tab) {
   border: 1px solid transparent;
   background: transparent;
   color: var(--rx-ink-3);
@@ -828,8 +824,7 @@ html[data-theme="light"] .bg-black\/75 {
 }
 
 /* Light-mode surface & ink adaptation for Tailwind slate utilities */
-html[data-theme="light"] :not(.rx-media-scrim) > .text-white,
-html[data-theme="light"] .text-white:not(.rx-on-dark):not(.rx-btn-primary):not(.rx-btn-danger-solid) {
+html[data-theme="light"] .text-white:not(.rx-on-dark):not(.rx-btn-primary):not(.rx-btn-danger-solid):not(.bg-indigo-600):not(.bg-indigo-500):not(.bg-sky-600):not(.bg-rose-600):not(.bg-amber-600):not(.bg-emerald-600):not(.bg-emerald-500) {
   color: var(--rx-ink);
 }
 html[data-theme="light"] .text-slate-100:not(.rx-on-dark),
@@ -855,6 +850,9 @@ html[data-theme="light"] .bg-slate-950\/90,
 html[data-theme="light"] .bg-slate-950\/80,
 html[data-theme="light"] .bg-slate-950\/70,
 html[data-theme="light"] .bg-slate-950\/60,
+html[data-theme="light"] .bg-slate-950\/50,
+html[data-theme="light"] .bg-slate-950\/40,
+html[data-theme="light"] .bg-slate-950\/30,
 html[data-theme="light"] .bg-slate-900,
 html[data-theme="light"] .bg-slate-900\/95,
 html[data-theme="light"] .bg-slate-900\/90,
@@ -862,18 +860,23 @@ html[data-theme="light"] .bg-slate-900\/80,
 html[data-theme="light"] .bg-slate-900\/70,
 html[data-theme="light"] .bg-slate-900\/60,
 html[data-theme="light"] .bg-slate-900\/50,
+html[data-theme="light"] .bg-slate-900\/40,
 html[data-theme="light"] .bg-slate-800,
 html[data-theme="light"] .bg-slate-800\/90,
 html[data-theme="light"] .bg-slate-800\/80,
 html[data-theme="light"] .bg-slate-800\/70,
-html[data-theme="light"] .bg-slate-800\/60 {
+html[data-theme="light"] .bg-slate-800\/60,
+html[data-theme="light"] .bg-slate-800\/50,
+html[data-theme="light"] .bg-slate-800\/40 {
   background-color: var(--rx-surface-well);
 }
 html[data-theme="light"] .hover\:bg-slate-800:hover,
 html[data-theme="light"] .hover\:bg-slate-700:hover,
+html[data-theme="light"] .hover\:bg-slate-900:hover,
 html[data-theme="light"] .hover\:bg-slate-900\/75:hover,
 html[data-theme="light"] .hover\:bg-slate-900\/60:hover,
-html[data-theme="light"] .hover\:bg-slate-900\/50:hover {
+html[data-theme="light"] .hover\:bg-slate-900\/50:hover,
+html[data-theme="light"] .hover\:bg-slate-900\/40:hover {
   background-color: var(--rx-surface-hover);
 }
 html[data-theme="light"] .border-slate-900,
@@ -892,47 +895,129 @@ html[data-theme="light"] .divide-slate-800\/70 > :not([hidden]) ~ :not([hidden])
 html[data-theme="light"] .divide-slate-800 > :not([hidden]) ~ :not([hidden]) {
   border-color: var(--rx-border);
 }
+html[data-theme="light"] .text-amber-400,
 html[data-theme="light"] .text-amber-300,
 html[data-theme="light"] .text-amber-200 {
   color: #b45309;
 }
+html[data-theme="light"] .text-rose-400,
 html[data-theme="light"] .text-rose-300,
 html[data-theme="light"] .text-rose-200 {
   color: #be123c;
 }
+html[data-theme="light"] .text-sky-400,
 html[data-theme="light"] .text-sky-300,
+html[data-theme="light"] .text-sky-200,
+html[data-theme="light"] .text-cyan-400,
 html[data-theme="light"] .text-cyan-300,
-html[data-theme="light"] .text-cyan-400 {
+html[data-theme="light"] .text-cyan-200 {
   color: #0369a1;
 }
+html[data-theme="light"] .text-indigo-400,
 html[data-theme="light"] .text-indigo-300,
-html[data-theme="light"] .text-violet-300 {
+html[data-theme="light"] .text-indigo-200,
+html[data-theme="light"] .text-violet-300,
+html[data-theme="light"] .text-violet-200 {
   color: var(--rx-primary);
 }
 html[data-theme="light"] .bg-rose-950,
+html[data-theme="light"] .bg-rose-950\/80,
 html[data-theme="light"] .bg-rose-950\/70,
 html[data-theme="light"] .bg-rose-950\/60,
 html[data-theme="light"] .bg-rose-950\/50,
-html[data-theme="light"] .bg-rose-950\/40 {
+html[data-theme="light"] .bg-rose-950\/40,
+html[data-theme="light"] .bg-rose-950\/30,
+html[data-theme="light"] .bg-rose-950\/20,
+html[data-theme="light"] .hover\:bg-rose-900:hover,
+html[data-theme="light"] .hover\:bg-rose-900\/80:hover {
   background-color: var(--rx-danger-soft);
 }
 html[data-theme="light"] .bg-amber-950,
+html[data-theme="light"] .bg-amber-950\/80,
 html[data-theme="light"] .bg-amber-950\/70,
 html[data-theme="light"] .bg-amber-950\/60,
 html[data-theme="light"] .bg-amber-950\/50,
-html[data-theme="light"] .bg-amber-950\/40 {
+html[data-theme="light"] .bg-amber-950\/40,
+html[data-theme="light"] .bg-amber-950\/30,
+html[data-theme="light"] .bg-amber-950\/25,
+html[data-theme="light"] .bg-amber-950\/20,
+html[data-theme="light"] .bg-amber-950\/15 {
   background-color: var(--rx-warn-soft);
 }
 html[data-theme="light"] .bg-sky-950,
+html[data-theme="light"] .bg-sky-950\/90,
+html[data-theme="light"] .bg-sky-950\/80,
+html[data-theme="light"] .bg-sky-950\/70,
 html[data-theme="light"] .bg-sky-950\/60,
+html[data-theme="light"] .bg-sky-950\/50,
+html[data-theme="light"] .bg-sky-950\/40,
+html[data-theme="light"] .bg-sky-950\/35,
+html[data-theme="light"] .bg-sky-950\/25,
+html[data-theme="light"] .bg-sky-600\/25,
+html[data-theme="light"] .bg-sky-600\/20,
+html[data-theme="light"] .bg-sky-500\/20,
+html[data-theme="light"] .bg-sky-500\/25 {
+  background-color: rgba(2, 132, 199, 0.12);
+}
+html[data-theme="light"] .hover\:bg-sky-900:hover,
+html[data-theme="light"] .hover\:bg-sky-600\/40:hover,
+html[data-theme="light"] .hover\:bg-sky-600\/35:hover {
+  background-color: rgba(2, 132, 199, 0.20);
+}
 html[data-theme="light"] .bg-indigo-950,
-html[data-theme="light"] .bg-indigo-950\/60 {
+html[data-theme="light"] .bg-indigo-950\/90,
+html[data-theme="light"] .bg-indigo-950\/80,
+html[data-theme="light"] .bg-indigo-950\/70,
+html[data-theme="light"] .bg-indigo-950\/60,
+html[data-theme="light"] .bg-indigo-950\/50,
+html[data-theme="light"] .bg-indigo-950\/40,
+html[data-theme="light"] .bg-indigo-950\/30,
+html[data-theme="light"] .bg-indigo-600\/25,
+html[data-theme="light"] .bg-indigo-500\/15,
+html[data-theme="light"] .bg-indigo-500\/20,
+html[data-theme="light"] .hover\:bg-indigo-900:hover,
+html[data-theme="light"] .hover\:bg-indigo-600\/40:hover,
+html[data-theme="light"] .hover\:bg-indigo-500\/25:hover {
   background-color: var(--rx-primary-soft);
 }
 
-/* Preserve white text on explicitly dark media overlays & primary solid buttons */
-.rx-on-dark,
-.rx-on-dark * {
+/* Preserve crisp high-contrast dark surfaces & light text on media/poster overlays (.rx-on-dark) in light mode */
+html[data-theme="light"] .rx-on-dark.bg-slate-950,
+html[data-theme="light"] .rx-on-dark .bg-slate-950\/90,
+html[data-theme="light"] .rx-on-dark .bg-slate-950\/85,
+html[data-theme="light"] .rx-on-dark .bg-slate-950\/80,
+html[data-theme="light"] .rx-on-dark .bg-slate-950\/70,
+html[data-theme="light"] .rx-on-dark .bg-slate-900\/90,
+html[data-theme="light"] .rx-on-dark .bg-slate-900\/80 {
+  background-color: rgba(10, 14, 26, 0.86) !important;
+}
+html[data-theme="light"] .rx-on-dark .bg-amber-950\/85 {
+  background-color: rgba(69, 26, 3, 0.90) !important;
+}
+html[data-theme="light"] .rx-on-dark .bg-emerald-950\/90 {
+  background-color: rgba(2, 44, 34, 0.90) !important;
+}
+html[data-theme="light"] .rx-on-dark,
+html[data-theme="light"] .rx-on-dark .text-white,
+html[data-theme="light"] .rx-on-dark .text-slate-100 {
+  color: #f8fafc !important;
+}
+html[data-theme="light"] .rx-on-dark .text-slate-300 {
+  color: #cbd5e1 !important;
+}
+html[data-theme="light"] .rx-on-dark .text-amber-300,
+html[data-theme="light"] .rx-on-dark .text-amber-400 {
+  color: #fcd34d !important;
+}
+html[data-theme="light"] .rx-on-dark .text-indigo-300 {
+  color: #a5b4fc !important;
+}
+html[data-theme="light"] .rx-on-dark .text-emerald-300 {
+  color: #6ee7b7 !important;
+}
+
+/* Preserve white text on explicitly dark media overlays & solid accent buttons */
+:where(.rx-on-dark, .rx-on-dark *) {
   color: #ffffff;
 }
 .rx-btn-primary,
@@ -943,6 +1028,12 @@ html[data-theme="light"] .bg-indigo-950\/60 {
 .rx-btn-danger-solid * {
   color: #ffffff !important;
 }
+html[data-theme="light"] .bg-indigo-600.text-white,
+html[data-theme="light"] .bg-indigo-600.text-white *,
+html[data-theme="light"] .bg-sky-600.text-white,
+html[data-theme="light"] .bg-rose-600.text-white {
+  color: #ffffff !important;
+}
 
 /* ==========================================================================
    Accessibility: Focus Ring, Skip Link, Responsive Table, Truncation
@@ -950,6 +1041,10 @@ html[data-theme="light"] .bg-indigo-950\/60 {
 :where(a:any-link, button, input, select, textarea, [tabindex]:not([tabindex="-1"])):focus-visible {
   outline: 2px solid var(--rx-primary);
   outline-offset: 2px;
+}
+
+.rx-input-frameless:focus-visible {
+  outline: none;
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {

@@ -292,7 +292,7 @@ onUnmounted(() => {
           ]"
         >
           <div>
-            <div class="relative aspect-video bg-slate-950 border-b border-slate-800/80 overflow-hidden group">
+            <div class="relative aspect-video bg-slate-950 border-b border-slate-800/80 overflow-hidden group rx-on-dark">
               <div
                 draggable="true"
                 @dragstart="handleDragStart(v, $event)"

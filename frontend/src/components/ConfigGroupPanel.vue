@@ -12,7 +12,7 @@
         type="button"
         @click="handleSave"
         :disabled="saving || loading"
-        class="cursor-pointer bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white px-5 py-2 rounded-xl text-xs font-semibold transition-colors shadow-lg shadow-emerald-950/60 flex items-center gap-1.5"
+        class="rx-btn rx-btn-primary px-5 py-2 text-xs"
       >
         <Check class="w-3.5 h-3.5" aria-hidden="true" />
         <span>{{ saving ? '正在保存…' : '保存并立即生效' }}</span>
