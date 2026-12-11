@@ -1519,14 +1519,22 @@ pub(crate) async fn refresh_work_counts(
 }
 
 pub(super) async fn refresh_sync_dirs(conn: &mut sqlx::PgConnection, folders: &[i64]) -> Result<()> {
+    if folders.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
-        r#"WITH RECURSIVE paths(folder_id, sub_dir) AS (
-               SELECT folder_id, sub_dir FROM sync_files WHERE folder_id = ANY($1)
+        r#"WITH RECURSIVE leaf AS (
+               SELECT folder_id, sub_dir, COUNT(*)::int AS cnt
+               FROM sync_files
+               WHERE folder_id = ANY($1)
+               GROUP BY folder_id, sub_dir
+           ), paths(folder_id, sub_dir, cnt) AS (
+               SELECT folder_id, sub_dir, cnt FROM leaf
                UNION ALL
-               SELECT folder_id, regexp_replace(sub_dir, '/?[^/]+$', '')
+               SELECT folder_id, regexp_replace(sub_dir, '/?[^/]+$', ''), cnt
                FROM paths WHERE sub_dir <> '' AND sub_dir <> '/'
            ), counts AS (
-               SELECT folder_id, sub_dir, COUNT(*)::int AS file_count,
+               SELECT folder_id, sub_dir, SUM(cnt)::int AS file_count,
                       CASE WHEN trim(both '/' FROM sub_dir) = '' THEN 0
                            ELSE cardinality(string_to_array(trim(both '/' FROM sub_dir), '/'))
                       END::smallint AS depth
