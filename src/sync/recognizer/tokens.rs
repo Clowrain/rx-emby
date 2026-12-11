@@ -25,7 +25,7 @@ pattern!(
 );
 pattern!(
     BRACKET_NOISE,
-    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|繁简|音轨|菜单|花絮|官译|国配|dts|truehd|atmos|lpcm|hevc|uhd|bluray|bdremux|bdrip|remux|1080p|2160p|4k|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb|ttg|cmct|ourbits|hdhome|audies|ubits|pter|wiki|hdchina|beitai|mteam)[^\]】]*[\]】]"
+    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|繁简|音轨|菜单|花絮|官译|国配|dts|truehd|atmos|lpcm|ac3|hevc|uhd|bluray|bdremux|bdrip|remux|1080p|2160p|4k|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb|ttg|cmct|ourbits|hdhome|audies|ubits|pter|wiki|hdchina|beitai|mteam)[^\]】]*[\]】]"
 );
 pattern!(
     DISC_EXTRA_DESC,
@@ -37,7 +37,7 @@ pattern!(
 );
 pattern!(
     LANG_VERSION_TAIL,
-    r"(?:[\s._\-\(\[（【]+(?:国粤双语|国粤|国语版?|粤语版?|台配|中字|简繁中字|中日双语|中英双语|双语|原声|无字幕|未删减版?|导演剪辑版?|加长版?|修复版?|台版|港版|日版|高清版?|蓝光版?)[\)\]）】]*)+$"
+    r"(?:[\s._\-\(\[（【]+(?:国粤双语|国粤|国语版?|粤语版?|台配|中字|简繁中字|中日双语|中英双语|双语|原声|无字幕|未删减版?|导演剪辑版?|加长版?|修复版?|珍藏版|典藏版|收藏版|电视剧|台版|港版|日版|高清版?|蓝光版?)[\)\]）】]*)+$"
 );
 pattern!(
     DATE,
@@ -53,11 +53,11 @@ pattern!(
 );
 pattern!(
     PAIR,
-    r"(?i)(?:(?-u:\b)|(\p{Han}))S(\d{1,2})E(\d{1,4})(?:[ ._-]*E\d{1,4})*(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)SE(\d{1,2})[._-](\d{1,3})(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)S(0\d|[12]\d)(0[1-9]|[1-9]\d)(?:$|([^\dA-Za-z]))|(?i)(?:^|([^\dA-Za-z]))(\d{1,2})x(\d{1,3})(?:$|([^\dA-Za-z]))"
+    r"(?i)(?:(?-u:\b)|(\p{Han}))S(\d{1,2})E(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})*(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)SE(\d{1,2})[._-](\d{1,3})(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)S(0\d|[12]\d)(0[1-9]|[1-9]\d)(?:$|([^\dA-Za-z]))|(?i)(?:^|([^\dA-Za-z]))(\d{1,2})x(\d{1,3})(?:$|([^\dA-Za-z]))"
 );
 pattern!(
     EP,
-    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4})?(?:$|([^\dA-Za-z]))|\[(\d{1,4})(?:v\d+)?\]|(?:^|([\s.]))-\s*(\d{1,3})(?:v\d+)?(?:$|([^\dA-Za-z]))|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期]"
+    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})?(?:$|([^\dA-Za-z]))|\[(\d{1,4})(?:v\d+)?\]|(?:^|([\s.]))-\s*(\d{1,3})(?:v\d+)?(?:$|([^\dA-Za-z]))|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期]"
 );
 pattern!(
     DISC_PART_EP,
@@ -85,7 +85,7 @@ pattern!(
 );
 pattern!(
     TITLES,
-    r"^(.+?\p{Han}.*?)\s+([A-Za-z][A-Za-z0-9 .’'&:\-]+)$"
+    r"^(.+?\p{Han}.*?)\s+([A-Za-z][A-Za-z0-9 .’'&:：\-]+)$"
 );
 pattern!(
     REVERSE_TITLES,
@@ -246,7 +246,7 @@ pub(super) fn scan(s: &str) -> Tokens {
         };
         let sn = number(sv)?;
         let en = number(ev)?;
-        ((0..=50).contains(&sn) && (1..=999).contains(&en)).then_some((sn, en))
+        ((0..=50).contains(&sn) && (1..=2000).contains(&en)).then_some((sn, en))
     });
     let mut season = pair_cap.map(|(sn, _)| sn);
     let mut episode = pair_cap.map(|(_, en)| en);
@@ -263,17 +263,25 @@ pub(super) fn scan(s: &str) -> Tokens {
     });
     let had_explicit_ep = episode.is_some();
     episode = episode.or_else(|| {
-        EP.captures(&s)
-            .and_then(|c| {
-                [1, 3, 5, 7]
-                    .into_iter()
-                    .filter_map(|idx| c.get(idx))
-                    .find_map(|m| number(m.as_str()))
-            })
-            .filter(|&n| (1..=2000).contains(&n))
+        EP.captures_iter(&s).find_map(|c| {
+            if let Some(m) = c.get(3) {
+                let n = number(m.as_str())?;
+                return ((1..=2000).contains(&n) && !(1900..=2099).contains(&n)).then_some(n);
+            }
+            [1, 5, 7]
+                .into_iter()
+                .filter_map(|idx| c.get(idx))
+                .find_map(|m| number(m.as_str()))
+                .filter(|&n| (1..=2000).contains(&n))
+        })
     });
     let has_explicit_ep = had_explicit_ep || episode.is_some();
     let s = EP.replace_all(&s, |c: &regex::Captures| {
+        if let Some(m) = c.get(3) {
+            if number(m.as_str()).is_some_and(|n| (1900..=2099).contains(&n)) {
+                return c[0].to_owned();
+            }
+        }
         let pre = c.get(4).map_or("", |m| m.as_str());
         let post = c.get(2).or_else(|| c.get(6)).map_or("", |m| m.as_str());
         format!("{pre} {post}")

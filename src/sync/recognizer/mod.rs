@@ -227,7 +227,18 @@ impl Recognizer {
                 .then(|| alternate.english.clone())
                 .flatten()
         });
-        let year = file.year.or(folder.year);
+        // 第 2 季及以后的独立季目录/文件（如 `中国好声音 第12季（2023）`）所带年份为该季播出年，非剧集首播年
+        let folder_year = if is_tv && folder.season.is_some_and(|s| s > 1) {
+            None
+        } else {
+            folder.year
+        };
+        let file_year = if is_tv && file.season.is_some_and(|s| s > 1) {
+            None
+        } else {
+            file.year
+        };
+        let year = file_year.or(folder_year);
         let right_tmdb_id = file.tmdb.or(parent_tmdb);
         let mut left_tmdb_id = None;
         let left = if self.ignore_left {
@@ -300,7 +311,7 @@ impl Recognizer {
             id_root.trim_start_matches('/').to_owned()
         } else if is_tv && !leaf.is_empty() && folder.season.is_some() {
             let above = root.rsplit_once('/').map_or("", |(above, _)| above);
-            context::movie_key(above.trim_start_matches('/'), &clean_title, folder.year)
+            context::movie_key(above.trim_start_matches('/'), &clean_title, folder_year)
         } else if is_tv || folder_is_work {
             let root = root.trim_start_matches('/');
             if root.is_empty() || leaf.is_empty() {
