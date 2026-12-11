@@ -17,7 +17,7 @@ static VIDEO_EXTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     .collect()
 });
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct ParsedStrmRecord {
     pub subtitles: Vec<String>,
     /// 影视根目录唯一键（用于聚合同一部电影或电视剧）

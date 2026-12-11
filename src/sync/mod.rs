@@ -838,8 +838,10 @@ fn bucket_index_for_line(line: &str) -> Option<usize> {
         .map(|(_, url)| url.trim())
         .unwrap_or(trimmed);
     let clean = parser::extract_clean_alist_path(raw)?;
-    let top = clean.trim_start_matches('/').split('/').next()?;
-    Some((xxh3_64(top.as_bytes()) as usize) % SYNC_BUCKET_COUNT)
+    let Some((top, _)) = clean.trim_start_matches('/').split_once('/') else {
+        return Some(0);
+    };
+    Some(1 + (xxh3_64(top.as_bytes()) as usize) % (SYNC_BUCKET_COUNT - 1))
 }
 
 struct PartitionSummary {

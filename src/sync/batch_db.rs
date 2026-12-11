@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-use xxhash_rust::xxh3::{xxh3_64, Xxh3};
+use xxhash_rust::xxh3::Xxh3;
 use tracing::warn;
 
 #[derive(Debug, Default, Clone)]
@@ -63,7 +63,7 @@ pub(super) fn deduplicate_paths(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStr
         match slots.entry(rec.path_hash) {
             std::collections::hash_map::Entry::Occupied(slot) => {
                 let prev = &mut unique[*slot.get()];
-                if record_rank(&rec) > record_rank(prev) {
+                if (record_rank(&rec), &rec) > (record_rank(prev), &*prev) {
                     *prev = rec;
                 }
             }
@@ -73,6 +73,7 @@ pub(super) fn deduplicate_paths(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStr
             }
         }
     }
+    unique.sort_unstable_by_key(|rec| rec.path_hash);
     unique
 }
 
@@ -103,18 +104,11 @@ enum DedupSlot {
 /// 1. 相同物理 path_hash 择优保留（优先带 tmdb_id、非 刮削失败/ 前缀、评分更高）
 /// 2. 同逻辑目录同集数下末级文件名一致时保留高权重版本
 pub fn deduplicate_records(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmRecord> {
-    let mut seen_hashes: HashMap<i64, usize> = HashMap::with_capacity(records.len());
+    let records = deduplicate_paths(records);
     let mut seen_same_file: HashMap<u64, DedupSlot> = HashMap::with_capacity(records.len());
     let mut result: Vec<ParsedStrmRecord> = Vec::with_capacity(records.len());
 
     for rec in records {
-        if let Some(&existing_idx) = seen_hashes.get(&rec.path_hash) {
-            if record_rank(&rec) > record_rank(&result[existing_idx]) {
-                result[existing_idx] = rec;
-            }
-            continue;
-        }
-
         let fp = same_file_hash(&rec);
         let existing_same = seen_same_file.get(&fp).and_then(|slot| match slot {
             DedupSlot::One(idx) => is_same_logical_file(&result[*idx], &rec).then_some(*idx),
@@ -125,17 +119,14 @@ pub fn deduplicate_records(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmReco
         });
 
         if let Some(existing_idx) = existing_same {
-            if record_rank(&rec) > record_rank(&result[existing_idx]) {
-                let old_hash = result[existing_idx].path_hash;
-                seen_hashes.remove(&old_hash);
-                seen_hashes.insert(rec.path_hash, existing_idx);
+            let prev = &result[existing_idx];
+            if (record_rank(&rec), &rec) > (record_rank(prev), prev) {
                 result[existing_idx] = rec;
             }
             continue;
         }
 
         let idx = result.len();
-        seen_hashes.insert(rec.path_hash, idx);
         match seen_same_file.entry(fp) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(DedupSlot::One(idx));
@@ -213,6 +204,7 @@ async fn local_links(
     conn: &mut sqlx::PgConnection,
     records: &[ParsedStrmRecord],
     previous: &HashMap<i64, PreviousFile>,
+    empty_start: bool,
 ) -> Result<HashMap<i64, LocalLink>> {
     let input: Vec<_> = records
         .iter()
@@ -233,8 +225,7 @@ async fn local_links(
             })
         })
         .collect();
-    let rows: Vec<LocalLink> = sqlx::query_as(
-        r#"SELECT i.path_hash,
+    let query = r#"SELECT i.path_hash,
                   COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id, c.work_id) AS work_id,
                   CASE WHEN locked.work_id IS NOT NULL OR m.work_id IS NOT NULL THEN 1
                        WHEN d.work_id IS NOT NULL THEN 2 WHEN mt.id IS NOT NULL THEN 3
@@ -248,7 +239,7 @@ async fn local_links(
                   (m.lookup_key IS NOT NULL OR d.episode_offset IS NOT NULL) AS manual
            FROM jsonb_to_recordset($1::jsonb) AS i(path_hash bigint, key text, root_dir text, dir_key bigint, title text,
                english text, year int, media_type text, tmdb_id int, old_work_id bigint, old_manual boolean)
-           LEFT JOIN sync_folders f ON f.dir_key = i.dir_key
+           {folder_join}
            LEFT JOIN LATERAL (
              SELECT CASE WHEN f.is_locked THEN f.work_id WHEN i.old_manual THEN i.old_work_id END AS work_id
            ) locked ON true
@@ -281,11 +272,18 @@ async fn local_links(
              ORDER BY (rc.media_type = i.media_type) DESC, rc.updated_at DESC, rc.id DESC LIMIT 1
            ) p ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id) IS NULL
            LEFT JOIN LATERAL (
-             SELECT min(w.id) AS id FROM media_works w
-             WHERE w.media_type = i.media_type AND w.year = i.year
-               AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
-               AND (lower(w.title) IN (lower(i.title), lower(i.english))
-                    OR lower(w.original_title) IN (lower(i.title), lower(i.english)))
+             SELECT min(candidate.id) AS id FROM (
+               SELECT w.id FROM media_works w
+               WHERE w.media_type = i.media_type AND w.year = i.year
+                 AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
+                 AND lower(w.title) IN (lower(i.title), lower(i.english))
+               UNION
+               SELECT w.id FROM media_works w
+               WHERE w.media_type = i.media_type AND w.year = i.year
+                 AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
+                 AND w.original_title IS NOT NULL
+                 AND lower(w.original_title) IN (lower(i.title), lower(i.english))
+             ) candidate
              HAVING count(*) = 1
            ) t ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id) IS NULL
            LEFT JOIN LATERAL (
@@ -300,11 +298,17 @@ async fn local_links(
              HAVING count(DISTINCT rc.work_id) = 1
            ) c ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id) IS NULL
            LEFT JOIN media_works target
-             ON target.id = COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id, c.work_id)"#,
-    )
-    .bind(serde_json::json!(input))
-    .fetch_all(conn)
-    .await?;
+             ON target.id = COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id, c.work_id)"#;
+    let folder_join = if empty_start {
+        "CROSS JOIN (SELECT NULL::bigint AS work_id, FALSE AS is_locked, NULL::text AS inferred_media_type) f"
+    } else {
+        "LEFT JOIN sync_folders f ON f.dir_key = i.dir_key"
+    };
+    let query = query.replace("{folder_join}", folder_join);
+    let rows: Vec<LocalLink> = sqlx::query_as(&query)
+        .bind(serde_json::json!(input))
+        .fetch_all(conn)
+        .await?;
     Ok(rows.into_iter().map(|row| (row.path_hash, row)).collect())
 }
 
@@ -468,8 +472,10 @@ pub(crate) async fn remembered_episode_numbers(
         .iter()
         .map(|rule| (rule.root_dir, Some(work_id)))
         .collect();
-    let mut numbers =
-        dated_episode_numbers(conn, &records, &works, &previous, &links, false, &edited).await?;
+    let mut numbers = dated_episode_numbers(
+        conn, &records, &works, &previous, &links, false, DateReconciliation::Remembered,
+    )
+    .await?;
     for record in &records {
         if let Some(link) = links.get(&record.path_hash) {
             numbers
@@ -519,6 +525,12 @@ fn subtitle_similarity(left: &str, right: &str) -> usize {
     100 * (len - row[right.len()]) / len
 }
 
+enum DateReconciliation {
+    Sync { empty_start: bool },
+    Remembered,
+    Preview,
+}
+
 async fn dated_episode_numbers<'a>(
     conn: &mut sqlx::PgConnection,
     records: impl IntoIterator<Item = &'a ParsedStrmRecord>,
@@ -526,7 +538,7 @@ async fn dated_episode_numbers<'a>(
     previous: &HashMap<i64, PreviousFile>,
     links: &HashMap<i64, LocalLink>,
     incremental: bool,
-    edited: &[i64],
+    reconciliation: DateReconciliation,
 ) -> Result<HashMap<i64, EpisodeNumber>> {
     static EXPLICIT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(r"(?i)(?:(?-u:\b)EP?\d+|第\s*\d+\s*[集期话話回])").unwrap()
@@ -567,29 +579,29 @@ async fn dated_episode_numbers<'a>(
         return Ok(HashMap::new());
     }
 
-    // 也为全量索引中已消失但仍受人工保护的文件预留集号。
-    let roots: Vec<_> = pending
-        .iter()
-        .map(|r| r.root_dir.as_str())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let protected: Vec<(String, i32, i32)> = sqlx::query_as(
-        "SELECT f.root_dir, sf.season_number::int, sf.episode_number::int
-         FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
-         WHERE f.root_dir = ANY($1) AND ($2 OR f.is_locked OR ((sf.flags & 2) <> 0))
-           AND NOT (sf.path_hash = ANY($3))",
-    )
-    .bind(&roots)
-    .bind(incremental)
-    .bind(edited)
-    .fetch_all(&mut *conn)
-    .await?;
-    let protected_by_root: HashMap<&str, &str> = roots.iter().map(|root| (*root, *root)).collect();
-    for (root, season, episode) in &protected {
-        used.entry((protected_by_root[root.as_str()], *season))
-            .or_default()
-            .insert(*episode);
+    if !matches!(reconciliation, DateReconciliation::Sync { empty_start: true }) {
+        // 为已消失但仍受人工保护的文件预留集号。
+        let roots: HashSet<_> = pending.iter().map(|r| r.root_dir.as_str()).collect();
+        let dir_keys: Vec<_> = roots.iter().map(|root| compute_dir_key(root)).collect();
+        let protected: Vec<(String, i32, i32, i64)> = sqlx::query_as(
+            "SELECT f.root_dir, sf.season_number::int, sf.episode_number::int, sf.path_hash
+             FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
+             WHERE f.dir_key = ANY($1) AND ($2 OR f.is_locked OR ((sf.flags & 2) <> 0))",
+        )
+        .bind(dir_keys)
+        .bind(incremental)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (root, season, episode, path_hash) in protected {
+            let edited = match reconciliation {
+                DateReconciliation::Sync { .. } => previous.contains_key(&path_hash),
+                DateReconciliation::Remembered => links.contains_key(&path_hash),
+                DateReconciliation::Preview => false,
+            };
+            if let Some(&root) = roots.get(root.as_str()).filter(|_| !edited) {
+                used.entry((root, season)).or_default().insert(episode);
+            }
+        }
     }
 
     let episodes: Vec<DatedEpisode> = sqlx::query_as(
@@ -599,9 +611,16 @@ async fn dated_episode_numbers<'a>(
     .bind(work_ids.into_iter().collect::<Vec<_>>())
     .fetch_all(conn)
     .await?;
-    let mut by_work: HashMap<i64, Vec<&DatedEpisode>> = HashMap::new();
+    let mut by_date: HashMap<(i64, &str), Vec<&DatedEpisode>> = HashMap::new();
+    let mut by_season: HashMap<(i64, i32), Vec<i32>> = HashMap::new();
     for episode in &episodes {
-        by_work.entry(episode.work_id).or_default().push(episode);
+        if let Some(date) = episode.air_date.as_deref() {
+            by_date.entry((episode.work_id, date)).or_default().push(episode);
+        }
+        by_season
+            .entry((episode.work_id, episode.season_number))
+            .or_default()
+            .push(episode.episode_number);
     }
     pending.sort_unstable_by_key(|r| (&r.air_date, &r.file_name, r.path_hash));
     let mut numbers = HashMap::new();
@@ -614,14 +633,14 @@ async fn dated_episode_numbers<'a>(
         let season = override_season.unwrap_or(if r.is_special { 0 } else { r.season_number });
         let work_id = work_by_root.get(root).copied().flatten();
         let official = work_id
-            .and_then(|id| by_work.get(&id))
+            .zip(r.air_date.as_deref())
+            .and_then(|key| by_date.get(&key))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let mut best = None;
         let mut tie = false;
         for ep in official {
-            if ep.air_date.as_deref() != r.air_date.as_deref()
-                || (ep.season_number == 0) != (season == 0)
+            if (ep.season_number == 0) != (season == 0)
                 || override_season.is_some_and(|n| n != ep.season_number)
             {
                 continue;
@@ -659,12 +678,9 @@ async fn dated_episode_numbers<'a>(
         }
         let occupied = used.entry((root, season)).or_default();
         if reserved_seasons.insert((root, season)) {
-            occupied.extend(
-                official
-                    .iter()
-                    .filter(|ep| ep.season_number == season)
-                    .map(|ep| ep.episode_number),
-            );
+            if let Some(episodes) = work_id.and_then(|id| by_season.get(&(id, season))) {
+                occupied.extend(episodes.iter().copied());
+            }
         }
         if let Some(old) = previous.get(&r.path_hash).filter(|old| {
             old.work_id == work_id
@@ -731,7 +747,7 @@ pub(super) async fn dry_run_diff(
     for chunk in records.chunks(1000) {
         let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
         let old = previous_files(&mut tx, &hashes).await?;
-        links.extend(local_links(&mut tx, chunk, &old).await?);
+        links.extend(local_links(&mut tx, chunk, &old, false).await?);
         previous.extend(old);
     }
     let protected = |r: &ParsedStrmRecord| {
@@ -774,7 +790,7 @@ pub(super) async fn dry_run_diff(
         &previous,
         &links,
         false,
-        &[],
+        DateReconciliation::Preview,
     )
     .await?;
     for rec in records {
@@ -862,13 +878,66 @@ fn relative_sub_dir(record: &ParsedStrmRecord) -> &str {
     let (parent, _) = record.alist_path.rsplit_once('/').unwrap_or(("", ""));
     let root = physical_root_dir(&record.root_dir).trim_matches('/');
     let relative = parent.trim_start_matches('/');
-    if root.is_empty() {
+    // 真实目录也可能包含逻辑根分隔符，保存绝对父路径便于还原。
+    if root != record.root_dir
+        && (relative == record.root_dir
+            || relative.strip_prefix(record.root_dir.as_str()).is_some_and(|tail| tail.starts_with('/')))
+    {
+        parent
+    } else if root.is_empty() {
         relative
+    } else if parent.is_empty() {
+        "/"
     } else if relative == root {
         ""
     } else {
         relative.strip_prefix(root).and_then(|tail| tail.strip_prefix('/')).unwrap_or(parent)
     }
+}
+
+fn record_digest(record: &ParsedStrmRecord) -> u64 {
+    fn string(hash: &mut Xxh3, value: &str) {
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+
+    let mut hash = Xxh3::new();
+    for value in [
+        relative_sub_dir(record),
+        &record.root_dir,
+        &record.raw_folder_name,
+        &record.clean_title,
+        &record.inferred_media_type,
+        &record.inferred_category,
+        &record.alist_path,
+        &record.file_name,
+        &record.container,
+        &record.version_tag,
+    ] {
+        string(&mut hash, value);
+    }
+    for value in [&record.en_title, &record.imdb_id, &record.air_date, &record.sub_title] {
+        hash.update(&[u8::from(value.is_some())]);
+        if let Some(value) = value {
+            string(&mut hash, value);
+        }
+    }
+    for value in [record.year, record.tmdb_id] {
+        hash.update(&[u8::from(value.is_some())]);
+        if let Some(value) = value {
+            hash.update(&value.to_le_bytes());
+        }
+    }
+    for value in [record.season_number, record.episode_number, record.priority_score] {
+        hash.update(&value.to_le_bytes());
+    }
+    hash.update(&record.path_hash.to_le_bytes());
+    hash.update(&[u8::from(record.is_special), u8::from(record.has_noise_prefix)]);
+    hash.update(&(record.subtitles.len() as u64).to_le_bytes());
+    for subtitle in &record.subtitles {
+        string(&mut hash, subtitle);
+    }
+    hash.digest()
 }
 
 /// 流式分桶同步会话：将全量对账拆分为“按目录桶逐批 UPSERT + PG 临时表反连接删旧”，
@@ -890,7 +959,7 @@ pub(super) struct SyncStreamSession<'a> {
     new_folders_count: i32,
     touched_folder_ids: HashSet<i64>,
     inserted_file_folder_ids: HashSet<i64>,
-    inserted_file_path_hashes: Vec<i64>,
+    written_files: usize,
 }
 
 impl<'a> SyncStreamSession<'a> {
@@ -917,12 +986,21 @@ impl<'a> SyncStreamSession<'a> {
             .fetch_one(&mut *tx)
             .await
             .context("查询现有 sync_files 总数失败")?;
-        sqlx::query(
-            "CREATE TEMP TABLE sync_seen_hashes (path_hash BIGINT PRIMARY KEY) ON COMMIT DROP",
-        )
-        .execute(&mut *tx)
-        .await
-        .context("创建流式同步临时对账表失败")?;
+        if existing_count > 0 || reparse {
+            sqlx::query(
+                "CREATE TEMP TABLE sync_seen_hashes (path_hash BIGINT PRIMARY KEY) ON COMMIT DROP",
+            )
+            .execute(&mut *tx)
+            .await
+            .context("创建流式同步临时对账表失败")?;
+        }
+        if existing_count > 0 && !reparse {
+            sqlx::query(
+                "CREATE TEMP TABLE sync_inserted_hashes (path_hash BIGINT PRIMARY KEY) ON COMMIT DROP",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
 
         Ok(Self {
             tx,
@@ -941,16 +1019,19 @@ impl<'a> SyncStreamSession<'a> {
             new_folders_count: 0,
             touched_folder_ids: HashSet::new(),
             inserted_file_folder_ids: HashSet::new(),
-            inserted_file_path_hashes: Vec::new(),
+            written_files: 0,
         })
     }
 
     pub(super) async fn process_bucket(&mut self, mut records: Vec<ParsedStrmRecord>) -> Result<()> {
-        let root_level = records.extract_if(.., |record| {
-            // 无物理父目录的逻辑根可跨顶级路径，最后统一计算指纹。
-            physical_root_dir(&record.root_dir).is_empty()
-        });
-        self.root_level_records.extend(root_level);
+        // 顶层季目录也可能生成无父目录的逻辑根，需要合并到同一次写入。
+        self.root_level_records.extend(records.extract_if(.., |record| {
+            let (parent, _) = record.alist_path.rsplit_once('/').unwrap_or(("", ""));
+            let parent = parent.trim_start_matches('/');
+            let root_is_physical = parent == record.root_dir
+                || parent.strip_prefix(record.root_dir.as_str()).is_some_and(|tail| tail.starts_with('/'));
+            parent.is_empty() || (!root_is_physical && physical_root_dir(&record.root_dir).is_empty())
+        }));
         self.process_records(records).await
     }
 
@@ -961,19 +1042,16 @@ impl<'a> SyncStreamSession<'a> {
         self.total_valid_records += records.len();
 
         records.sort_unstable_by(|a, b| {
-            (&a.root_dir, relative_sub_dir(a), &a.file_name, a.path_hash)
-                .cmp(&(&b.root_dir, relative_sub_dir(b), &b.file_name, b.path_hash))
+            (&a.root_dir, &a.alist_path, a.path_hash)
+                .cmp(&(&b.root_dir, &b.alist_path, b.path_hash))
         });
         let mut fingerprints = HashMap::new();
-        let mut leaf = Vec::new();
         for files in records.chunk_by(|a, b| a.root_dir == b.root_dir) {
             let dir_key = compute_dir_key(&files[0].root_dir);
             let mut directory = Xxh3::new();
+            directory.update(b"v2");
             for record in files {
-                leaf.clear();
-                // 索引只有路径和字幕，未知的文件大小在指纹中固定为 null。
-                serde_json::to_writer(&mut leaf, &(relative_sub_dir(record), None::<i64>, record))?;
-                directory.update(&xxh3_64(&leaf).to_le_bytes());
+                directory.update(&record_digest(record).to_le_bytes());
             }
             // 0 表示目录尚无可用于完整对账的指纹。
             let content_hash = directory.digest() as i64;
@@ -987,15 +1065,18 @@ impl<'a> SyncStreamSession<'a> {
         records.retain(|record| !self.unchanged_dirs.contains(&compute_dir_key(&record.root_dir)));
         let to_insert = records;
         let reparse = self.reparse;
-        let bucket_hashes: Vec<i64> = to_insert.iter().map(|r| r.path_hash).collect();
-        for chunk in bucket_hashes.chunks(10_000) {
-            sqlx::query(
-                "INSERT INTO sync_seen_hashes (path_hash) SELECT UNNEST($1::bigint[]) ON CONFLICT DO NOTHING",
-            )
-            .bind(chunk)
-            .execute(&mut *self.tx)
-            .await
-            .context("写入流式对账临时表失败")?;
+        let empty_start = !reparse && self.existing_count == 0 && self.existing_fingerprints.is_empty();
+        if self.existing_count > 0 || reparse {
+            for chunk in to_insert.chunks(10_000) {
+                let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
+                sqlx::query(
+                    "INSERT INTO sync_seen_hashes (path_hash) SELECT UNNEST($1::bigint[]) ON CONFLICT DO NOTHING",
+                )
+                .bind(hashes)
+                .execute(&mut *self.tx)
+                .await
+                .context("写入流式对账临时表失败")?;
+            }
         }
 
         if !to_insert.is_empty() {
@@ -1008,7 +1089,7 @@ impl<'a> SyncStreamSession<'a> {
                     let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
                     previous_files(&mut self.tx, &hashes).await?
                 };
-                links.extend(local_links(&mut self.tx, chunk, &old).await?);
+                links.extend(local_links(&mut self.tx, chunk, &old, empty_start).await?);
                 previous.extend(old);
             }
             let eligible = |r: &ParsedStrmRecord| {
@@ -1046,15 +1127,17 @@ impl<'a> SyncStreamSession<'a> {
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })
                 }).collect();
-                let dir_keys: Vec<_> = chunk.iter().map(|r| compute_dir_key(&r.root_dir)).collect();
-                let previous_work_ids: Vec<Option<i64>> = sqlx::query_scalar(
-                    "SELECT work_id FROM sync_folders WHERE dir_key = ANY($1)
-                     ORDER BY id FOR NO KEY UPDATE",
-                )
-                .bind(&dir_keys)
-                .fetch_all(&mut *self.tx)
-                .await?;
-                self.affected_work_ids.extend(previous_work_ids.into_iter().flatten());
+                if !empty_start {
+                    let dir_keys: Vec<_> = chunk.iter().map(|r| compute_dir_key(&r.root_dir)).collect();
+                    let previous_work_ids: Vec<Option<i64>> = sqlx::query_scalar(
+                        "SELECT work_id FROM sync_folders WHERE dir_key = ANY($1)
+                         ORDER BY id FOR NO KEY UPDATE",
+                    )
+                    .bind(&dir_keys)
+                    .fetch_all(&mut *self.tx)
+                    .await?;
+                    self.affected_work_ids.extend(previous_work_ids.into_iter().flatten());
+                }
 
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
                     r#"INSERT INTO sync_folders (dir_key, content_hash, file_count, root_dir, raw_folder_name, clean_title, year,
@@ -1134,13 +1217,20 @@ impl<'a> SyncStreamSession<'a> {
                 &previous,
                 &links,
                 !reparse,
-                &bucket_hashes,
+                DateReconciliation::Sync { empty_start },
             )
             .await?;
 
             for chunk in to_insert.chunks(self.batch_size) {
+                let mut protected = Vec::new();
                 let files: Vec<_> = chunk.iter().filter_map(|r| {
                     let folder = root_to_folder_id.get(&r.root_dir)?;
+                    if !eligible(r) {
+                        protected.push(serde_json::json!({
+                            "path_hash": r.path_hash, "subtitles": r.subtitles,
+                        }));
+                        return None;
+                    }
                     let link = links.get(&r.path_hash);
                     let (season, episode) = dated.get(&r.path_hash).copied()
                         .unwrap_or_else(|| adjusted_numbers(r, link));
@@ -1153,7 +1243,6 @@ impl<'a> SyncStreamSession<'a> {
                         "version_tag": r.version_tag, "version_flags": encode_version_flags(&r.version_tag),
                         "priority_score": r.priority_score, "air_date": r.air_date,
                         "sub_title": r.sub_title, "flags": flags, "subtitles": r.subtitles,
-                        "preserve": !eligible(r),
                     }))
                 }).collect();
                 let written: Vec<(i64, i64)> = sqlx::query_as(
@@ -1166,8 +1255,8 @@ impl<'a> SyncStreamSession<'a> {
                        FROM jsonb_to_recordset($1::jsonb) AS x(folder_id bigint, season smallint,
                            episode smallint, sub_dir text, path_hash bigint, file_name text,
                            container text, version_tag text, priority_score smallint, air_date text,
-                           sub_title text, flags smallint, version_flags int, subtitles text[], preserve bool)
-                       WHERE NOT preserve
+                           sub_title text, flags smallint, version_flags int, subtitles text[])
+                       WHERE true
                        ON CONFLICT (path_hash) DO UPDATE SET
                            folder_id = EXCLUDED.folder_id, sub_dir = EXCLUDED.sub_dir,
                            file_name = EXCLUDED.file_name, container = EXCLUDED.container,
@@ -1192,6 +1281,8 @@ impl<'a> SyncStreamSession<'a> {
                 .fetch_all(&mut *self.tx)
                 .await
                 .context("批量 UPSERT sync_files 失败")?;
+                self.written_files += written.len();
+                let mut inserted_hashes = Vec::new();
                 for (fid, ph) in written {
                     if let Some(old) = previous.get(&ph) {
                         if old.folder_id != fid {
@@ -1199,12 +1290,20 @@ impl<'a> SyncStreamSession<'a> {
                         }
                     } else {
                         self.inserted_file_folder_ids.insert(fid);
-                        if !reparse {
-                            self.inserted_file_path_hashes.push(ph);
+                        if self.existing_count > 0 && !reparse {
+                            inserted_hashes.push(ph);
                         }
                     }
                 }
-                let protected: Vec<_> = files.iter().filter(|file| file["preserve"].as_bool() == Some(true)).collect();
+                if !inserted_hashes.is_empty() {
+                    sqlx::query(
+                        "INSERT INTO sync_inserted_hashes (path_hash)
+                         SELECT UNNEST($1::bigint[]) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(inserted_hashes)
+                    .execute(&mut *self.tx)
+                    .await?;
+                }
                 if !protected.is_empty() {
                     sqlx::query(
                         "UPDATE sync_files sf SET subtitles = x.subtitles
@@ -1225,6 +1324,11 @@ impl<'a> SyncStreamSession<'a> {
 
     pub(super) async fn finish(mut self, total_lines: i32) -> Result<SyncDiffStats> {
         let root_level = std::mem::take(&mut self.root_level_records);
+        let root_level = if self.reparse {
+            deduplicate_paths(root_level)
+        } else {
+            deduplicate_records(root_level)
+        };
         self.process_records(root_level).await?;
         if self.truncated {
             warn!(
@@ -1240,21 +1344,52 @@ impl<'a> SyncStreamSession<'a> {
             ));
         }
 
+        if self.existing_count == 0
+            || self.written_files >= 50_000
+            || (!self.dirty_folder_ids.is_empty()
+                && self.dirty_folder_ids.len() >= self.existing_fingerprints.len().div_ceil(4))
+        {
+            sqlx::query("ANALYZE sync_folders, sync_files")
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        if self.reparse || (!self.truncated && self.existing_count > 0) {
+            sqlx::query("ANALYZE sync_seen_hashes")
+                .execute(&mut *self.tx)
+                .await?;
+        }
+
         let to_delete: Vec<i64> = if self.truncated || self.existing_count == 0 {
             Vec::new()
         } else {
+            sqlx::query(
+                "CREATE TEMP TABLE sync_unchanged_dirs (dir_key BIGINT PRIMARY KEY) ON COMMIT DROP",
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            let unchanged: Vec<_> = self.unchanged_dirs.iter().copied().collect();
+            for chunk in unchanged.chunks(10_000) {
+                sqlx::query("INSERT INTO sync_unchanged_dirs SELECT UNNEST($1::bigint[])")
+                    .bind(chunk)
+                    .execute(&mut *self.tx)
+                    .await?;
+            }
+            sqlx::query("ANALYZE sync_unchanged_dirs")
+                .execute(&mut *self.tx)
+                .await?;
             sqlx::query_scalar(
                 r#"
                 SELECT sf.path_hash
                 FROM sync_files sf
                 JOIN sync_folders f ON f.id = sf.folder_id
                 LEFT JOIN sync_seen_hashes s ON s.path_hash = sf.path_hash
-                WHERE s.path_hash IS NULL AND NOT (f.dir_key = ANY($2))
+                WHERE s.path_hash IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM sync_unchanged_dirs u WHERE u.dir_key = f.dir_key
+                )
                   AND (NOT $1 OR (NOT f.is_locked AND (sf.flags & 2) = 0 AND sf.priority_override IS NULL))
                 "#,
             )
             .bind(self.reparse)
-            .bind(self.unchanged_dirs.iter().copied().collect::<Vec<_>>())
             .fetch_all(&mut *self.tx)
             .await
             .context("查询待清理失效 sync_files 失败")?
@@ -1416,17 +1551,20 @@ impl<'a> SyncStreamSession<'a> {
 
             // 策略 A：仅当本次新增文件带来了该作品下此前不存在的 (season_number, episode_number) 新集时，
             // 才推进 media_works.updated_at，避免老剧/老电影洗版或补多版本将旧作品顶上首页。
-            // 首次空库全量同步（existing_count == 0）跳过对比几十万元素的 ANY($1)，且保留历史 media_works 原有 updated_at 顺序。
-            if self.existing_count > 0 && !self.inserted_file_path_hashes.is_empty() {
+            // 首次空库同步保留已有作品的 updated_at 顺序。
+            if self.existing_count > 0 {
+                sqlx::query("ANALYZE sync_inserted_hashes")
+                    .execute(&mut *self.tx)
+                    .await?;
                 sqlx::query(
                     r#"
                     UPDATE media_works SET updated_at = NOW()
                     WHERE id IN (
                         SELECT DISTINCT f.work_id
                         FROM sync_files sf_new
+                        JOIN sync_inserted_hashes n ON n.path_hash = sf_new.path_hash
                         JOIN sync_folders f ON f.id = sf_new.folder_id
-                        WHERE sf_new.path_hash = ANY($1)
-                          AND f.work_id IS NOT NULL
+                        WHERE f.work_id IS NOT NULL
                           AND f.is_ignored = FALSE
                           AND NOT EXISTS (
                               SELECT 1
@@ -1436,12 +1574,13 @@ impl<'a> SyncStreamSession<'a> {
                                 AND f_old.is_ignored = FALSE
                                 AND sf_old.season_number = sf_new.season_number
                                 AND sf_old.episode_number = sf_new.episode_number
-                                AND NOT (sf_old.path_hash = ANY($1))
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM sync_inserted_hashes i WHERE i.path_hash = sf_old.path_hash
+                                )
                           )
                     )
                     "#,
                 )
-                .bind(&self.inserted_file_path_hashes)
                 .execute(&mut *self.tx)
                 .await
                 .context("推进新增分集作品的 updated_at 失败")?;

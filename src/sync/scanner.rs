@@ -45,18 +45,14 @@ impl SubtitleIndex {
                 continue;
             };
             let stem = file.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(file);
+            let prefix = format!("{folder}/{stem}.");
             record.subtitles = self
                 .folders
                 .get(folder)
                 .into_iter()
-                .flatten()
-                .filter(|path| {
-                    let name = path.rsplit('/').next().unwrap_or_default();
-                    let sub_stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
-                    sub_stem == stem
-                        || sub_stem
-                            .strip_prefix(stem)
-                            .is_some_and(|suffix| suffix.starts_with('.'))
+                .flat_map(|paths| {
+                    let start = paths.partition_point(|path| path.as_str() < prefix.as_str());
+                    paths[start..].iter().take_while(|path| path.starts_with(&prefix))
                 })
                 .cloned()
                 .collect();
