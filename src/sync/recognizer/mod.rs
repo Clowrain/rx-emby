@@ -136,7 +136,11 @@ impl Recognizer {
             if parser::is_pure_tmdb_segment(&repaired_seg) {
                 id_root.get_or_insert(root);
             }
+            let is_pure_year_dir = repaired_seg.len() == 4
+                && repaired_seg.bytes().all(|b| b.is_ascii_digit())
+                && matches!(repaired_seg.parse::<i32>(), Ok(1900..=2099));
             if token.title.is_empty()
+                || is_pure_year_dir
                 || tokens::range(&repaired_seg)
                 || parser::is_auxiliary_subdir(&repaired_seg)
                 || token.special.is_some()

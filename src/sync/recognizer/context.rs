@@ -37,8 +37,23 @@ fn effective_series_root(mut path: &str) -> &str {
 }
 
 pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
-    static INDEX: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"^[A-Z]\s+([\u{4e00}-\u{9fa5}].*)").expect("固定索引表达式"));
+    static INDEX: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"^([A-Z0-9])\s+([\u{4e00}-\u{9fa5}A-Za-z0-9].*)").expect("固定索引表达式")
+    });
+    let is_index_leaf = |leaf: &str| -> bool {
+        let Some(caps) = INDEX.captures(leaf) else {
+            return false;
+        };
+        let prefix = caps.get(1).and_then(|m| m.as_str().chars().next());
+        let rest_first = caps.get(2).and_then(|m| m.as_str().chars().next());
+        match (prefix, rest_first) {
+            // 汉字开头：字母索引目录（如 `Z 中国好声音`、`M 毛雪汪`）
+            (Some(p), Some(r)) if p.is_ascii_uppercase() && ('\u{4e00}'..='\u{9fa5}').contains(&r) => true,
+            // 非汉字开头：仅当索引字符与片名首字符一致（如 `O Offer尽调局`、`1 100万个约定`），避免误伤 `A Quiet Place` / `I Robot`
+            (Some(p), Some(r)) => p.eq_ignore_ascii_case(&r),
+            _ => false,
+        }
+    };
     // 匹配「共享片名前缀 + 1~4 位集号 + 可选副标题」，覆盖 `烏龍派出所318兩津當電影導演` 等无分隔符长篇命名
     static PREFIXED_EP: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"^([^\d]{2,32}?)0*(\d{1,4})(?:$|[^\d].*)").expect("固定前缀集号表达式")
@@ -51,6 +66,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     let mut prefixed: HashMap<(String, String), HashSet<i32>> = HashMap::new();
     let mut doc_leading: HashMap<String, HashSet<i32>> = HashMap::new();
     let mut split_dir_counts: HashMap<String, usize> = HashMap::new();
+    let mut tv_dir_counts: HashMap<String, usize> = HashMap::new();
     let mut indexed: HashMap<String, HashSet<String>> = HashMap::new();
 
     let extract_doc_leading = |stem: &str| -> Option<i32> {
@@ -82,6 +98,9 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
         let (stem, _) =
             parser::video_stem_container(&rec.file_name).unwrap_or((&rec.file_name, String::new()));
         let (stem, _) = words::apply(rules, stem, &mut Vec::new());
+        if rec.inferred_media_type == "tv" {
+            *tv_dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
+        }
         if let Some(ep) = tokens::bare_episode(&stem) {
             numbered.entry(parent.to_owned()).or_default().insert(ep);
         } else if rec.inferred_media_type == "movie" && rec.root_dir.contains("::") {
@@ -99,7 +118,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
             }
         }
         for (p, leaf) in directories(parent) {
-            if INDEX.is_match(leaf) {
+            if is_index_leaf(leaf) {
                 indexed.entry(p.into()).or_default().insert(leaf.into());
             }
         }
@@ -115,7 +134,10 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                 .rsplit_once('.')
                 .map_or(rec.file_name.as_str(), |(s, _)| s);
             let (stem, offset) = words::apply(rules, stem, &mut Vec::new());
-            if let Some(ep) = tokens::bare_episode(&stem) {
+            if rec.inferred_media_type == "tv" {
+            *tv_dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
+        }
+        if let Some(ep) = tokens::bare_episode(&stem) {
                 rec.inferred_media_type = "tv".into();
                 if rec.inferred_category == "电影" {
                     rec.inferred_category = "电视剧".into();
@@ -153,7 +175,10 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                     "电影" | "电视剧" | "动漫" | "综艺" | "纪录片" | "儿童" | "刮削失败" | "每日更新"
                 );
             let is_series_dir_by_category = is_non_collection_leaf
-                && split_dir_counts.get(parent).copied().unwrap_or(0) >= 3
+                && !rec.file_name.contains("剧场版")
+                && !rec.file_name.contains("大电影")
+                && (split_dir_counts.get(parent).copied().unwrap_or(0) >= 3
+                    || tv_dir_counts.get(parent).copied().unwrap_or(0) >= 2)
                 && (matches!(rec.inferred_category.as_str(), "电视剧" | "综艺")
                     || (rec.inferred_category == "动漫"
                         && !parent_leaf.contains("电影")

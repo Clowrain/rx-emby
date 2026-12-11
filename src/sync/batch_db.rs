@@ -1002,8 +1002,12 @@ impl<'a> SyncStreamSession<'a> {
             let mut previous = HashMap::new();
             let mut links = HashMap::new();
             for chunk in to_insert.chunks(self.batch_size) {
-                let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
-                let old = previous_files(&mut self.tx, &hashes).await?;
+                let old = if self.existing_count == 0 {
+                    HashMap::new()
+                } else {
+                    let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
+                    previous_files(&mut self.tx, &hashes).await?
+                };
                 links.extend(local_links(&mut self.tx, chunk, &old).await?);
                 previous.extend(old);
             }
