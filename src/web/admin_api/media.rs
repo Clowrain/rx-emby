@@ -1,7 +1,10 @@
+use crate::sync::batch_db::refresh_work_counts;
 use crate::{
     scraper::{promote_folder_manually, scrape_single_folder, scrape_work_seasons_by_id},
     smart_views::VirtualLibraryRule,
     state::{AppState, ScrapeTask},
+    sync::{encode_version_flags, FLAG_MANUAL_OVERRIDE},
+    web::emby_api::items::sql::DynSql,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -10,16 +13,59 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::{postgres::PgRow, FromRow, Row};
 use std::sync::Arc;
 
-async fn invalidate_admin_stats(state: &AppState) {
-    state
-        .caches
-        .admin_stats_cache
-        .invalidate(&"overview".to_string())
-        .await;
+fn db_error(error: sqlx::Error) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+fn escape_like(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+async fn fetch_page<T: for<'r> FromRow<'r, PgRow>>(
+    db: &sqlx::PgPool,
+    mut sql: DynSql,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<T>, i64), (StatusCode, String)> {
+    let after = sql.bind(offset)?;
+    let size = sql.bind(limit)?;
+    // Keep the first row as a source of the total even when the page starts past the end.
+    sql.push(&format!(
+        ") SELECT * FROM filtered WHERE row_index = 1 OR (row_index > {after} AND row_index - {after} <= {size}) ORDER BY row_index"
+    ));
+    let rows = sqlx::query_with(&sql.sql, sql.args).fetch_all(db).await.map_err(db_error)?;
+    let total = rows.first().map(|row| row.get("total_count")).unwrap_or(0);
+    let items = rows.iter().skip(if offset > 0 { 1 } else { 0 })
+        .map(T::from_row).collect::<Result<_, _>>().map_err(db_error)?;
+    Ok((items, total))
+}
+
+fn clear_admin_caches(state: &AppState) {
+    state.caches.admin_stats_cache.invalidate_all();
     state.caches.smart_view_options_cache.invalidate_all();
     state.caches.vlib_count_cache.invalidate_all();
+    super::recognizer::invalidate_directory_cache();
+}
+
+fn invalidate_admin_stats(state: &AppState) {
+    clear_admin_caches(state);
+    crate::scraper::invalidate_admin_stats(state);
+}
+
+pub(super) async fn repair_counts(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    sqlx::query("SET LOCAL statement_timeout = '300s'")
+        .execute(&mut *tx).await.map_err(db_error)?;
+    sqlx::query("SELECT repair_all_counts_and_snapshot()")
+        .execute(&mut *tx).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    clear_admin_caches(&state);
+    Ok(Json(json!({ "status": "ok" })))
 }
 
 async fn invalidate_work_image_meta(state: &AppState, work_id: i64) {
@@ -144,16 +190,6 @@ pub(super) async fn list_admin_media(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let kw = kw_raw.map(|s| {
-        format!(
-            "%{}%",
-            s.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        )
-    });
-    let kw_tmdb_id: Option<i32> = kw_raw.and_then(|s| s.parse::<i32>().ok());
-
     let is_asc = q
         .sort_order
         .as_deref()
@@ -161,7 +197,31 @@ pub(super) async fn list_admin_media(
         .unwrap_or(false);
     let order_clause = build_admin_media_order_clause(q.sort_by.as_deref(), is_asc);
 
-    let (rule_json, vlib_clause) = if let Some(vid) = q.vlib_id {
+    let mut sql = DynSql::new(&format!(
+        "WITH filtered AS (
+            SELECT m.id, m.media_type, m.tmdb_id, m.metadata_source, m.external_id,
+                   m.title, m.year, m.rating, m.category, m.is_locked, m.poster_path, m.updated_at,
+                   m.active_file_count::bigint AS episode_count, m.active_folder_count::bigint AS folder_count,
+                   COUNT(*) OVER() AS total_count, row_number() OVER (ORDER BY {order_clause}) AS row_index
+            FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
+            WHERE m.active_folder_count > 0"
+    ));
+    for (column, value) in [("category", q.category), ("media_type", q.media_type)] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            let param = sql.bind(value)?;
+            sql.push(&format!(" AND m.{column} = {param}"));
+        }
+    }
+    if let Some(keyword) = kw_raw {
+        let pattern = sql.bind(format!("%{}%", escape_like(keyword)))?;
+        sql.push(&format!(r" AND (m.title ILIKE {pattern} ESCAPE '\' OR m.original_title ILIKE {pattern} ESCAPE '\'"));
+        if let Ok(id) = keyword.parse::<i32>() {
+            let param = sql.bind(id)?;
+            sql.push(&format!(" OR m.tmdb_id = {param}"));
+        }
+        sql.push(")");
+    }
+    if let Some(vid) = q.vlib_id {
         let row: Option<Value> =
             sqlx::query_scalar("SELECT filter_rules FROM virtual_libraries WHERE id = $1")
                 .bind(vid)
@@ -181,64 +241,11 @@ pub(super) async fn list_admin_media(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let serialized = serde_json::to_value(&rule)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let predicate = rule.sql_predicate("$5::jsonb");
-        (Some(serialized), format!("AND ({predicate})"))
-    } else {
-        (None, "AND ($5::jsonb IS NULL)".to_string())
-    };
-
-    let count_sql = format!(
-        r#"
-        SELECT COUNT(*)
-        FROM media_works m
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
-          AND ($1::text IS NULL OR m.category = $1)
-          AND ($2::text IS NULL OR m.media_type = $2)
-          AND ($3::text IS NULL OR m.title ILIKE $3 ESCAPE '\' OR m.original_title ILIKE $3 ESCAPE '\' OR ($4::int4 IS NOT NULL AND m.tmdb_id = $4))
-          {vlib_clause}
-        "#,
-    );
-
-    let total: i64 = sqlx::query_scalar(&count_sql)
-        .bind(&q.category)
-        .bind(&q.media_type)
-        .bind(&kw)
-        .bind(kw_tmdb_id)
-        .bind(&rule_json)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let sql = format!(
-        r#"
-        SELECT
-            m.id, m.media_type, m.tmdb_id, m.metadata_source, m.external_id, m.title, m.year, m.rating, m.category,
-            m.is_locked, m.poster_path, m.updated_at,
-            (SELECT COUNT(*) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = m.id AND f.is_ignored = FALSE) AS episode_count,
-            (SELECT COUNT(*) FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE) AS folder_count
-        FROM media_works m
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
-          AND ($1::text IS NULL OR m.category = $1)
-          AND ($2::text IS NULL OR m.media_type = $2)
-          AND ($3::text IS NULL OR m.title ILIKE $3 ESCAPE '\' OR m.original_title ILIKE $3 ESCAPE '\' OR ($4::int4 IS NOT NULL AND m.tmdb_id = $4))
-          {vlib_clause}
-        ORDER BY {order_clause}
-        LIMIT $6 OFFSET $7
-        "#,
-    );
-
-    let items: Vec<AdminWorkRow> = sqlx::query_as(&sql)
-        .bind(&q.category)
-        .bind(&q.media_type)
-        .bind(&kw)
-        .bind(kw_tmdb_id)
-        .bind(&rule_json)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
+        let rules = sql.bind(serialized)?;
+        let predicate = rule.sql_predicate(&format!("{rules}::jsonb"));
+        sql.push(&format!(" AND {rules}::jsonb IS NOT NULL AND ({predicate})"));
+    }
+    let (items, total) = fetch_page::<AdminWorkRow>(&state.db, sql, limit, offset).await?;
     Ok(Json(json!({ "items": items, "total": total })))
 }
 
@@ -308,10 +315,10 @@ pub(super) async fn get_admin_media_detail(
     let media: Option<AdminWorkFullRow> = sqlx::query_as(
         r#"
         SELECT id, media_type, tmdb_id, metadata_source, external_id, title, original_title, year, premiered_at,
-               overview, rating, poster_path, backdrop_path, countries, networks,
+               d.overview, rating, poster_path, backdrop_path, countries, networks,
                genres, category, is_locked
-        FROM media_works
-        WHERE id = $1
+        FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
+        WHERE m.id = $1
         "#,
     )
     .bind(work_id)
@@ -335,9 +342,9 @@ pub(super) async fn get_admin_media_detail(
 
     let folders: Vec<AdminLinkedFolderRow> = sqlx::query_as(
         r#"
-        SELECT f.id, f.root_dir AS folder_path, f.clean_title AS parsed_title, f.year AS parsed_year, f.category,
+        SELECT f.id, f.root_dir AS folder_path, f.clean_title AS parsed_title, f.year::int4 AS parsed_year, f.category,
                f.scrape_state, f.priority_boost, f.is_locked, f.is_ignored,
-               (SELECT COUNT(*) FROM sync_files sf WHERE sf.folder_id = f.id) AS file_count
+               f.file_count::bigint
         FROM sync_folders f
         WHERE f.work_id = $1
         ORDER BY f.is_ignored ASC, f.id ASC
@@ -351,12 +358,12 @@ pub(super) async fn get_admin_media_detail(
     let mut files: Vec<AdminFileDetailRow> = sqlx::query_as(
         r#"
         SELECT
-            sf.id, sf.folder_id, sf.season_number, sf.episode_number,
-            we.title, we.overview, we.still_path, we.air_date, COALESCE(we.runtime, 0) AS runtime,
-            sf.version_tag, sf.priority_score, sf.priority_override,
+            sf.id, sf.folder_id, sf.season_number::int4, sf.episode_number::int4,
+            we.title, we.overview, we.still_path, we.air_date, COALESCE(we.runtime::int4, 0) AS runtime,
+            sf.version_tag, sf.priority_score::int4, sf.priority_override::int4,
             f.priority_boost AS folder_priority_boost,
             COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) AS effective_priority,
-            sf.container, sf.file_name, sf.alist_path, sf.file_size_bytes
+            sf.container, sf.file_name, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.file_size_bytes
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         LEFT JOIN work_episodes we
@@ -471,12 +478,12 @@ pub(super) async fn bind_tmdb_id(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, target_work_id).await;
     broadcast_work_visibility(&state, target_work_id, true).await;
     if target_work_id != work_id {
         let remaining_folders: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sync_folders WHERE work_id = $1 AND is_ignored = FALSE",
+            "SELECT COALESCE((SELECT active_folder_count::bigint FROM media_works WHERE id = $1), 0)",
         )
         .bind(work_id)
         .fetch_one(&state.db)
@@ -591,54 +598,6 @@ pub(super) async fn update_media_metadata(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let updated: Option<i64> = sqlx::query_scalar(
-        r#"
-        UPDATE media_works
-        SET title = $1,
-            sort_title = $1,
-            original_title = $2,
-            year = $3,
-            media_type = $4,
-            category = $5,
-            overview = $6,
-            rating = $7,
-            genres = $8,
-            countries = $9,
-            networks = $10,
-            poster_path = $11,
-            backdrop_path = $12,
-            is_locked = $13,
-            tmdb_id = CASE WHEN $14 THEN NULL ELSE tmdb_id END,
-            metadata_version = 2,
-            metadata_refresh_requested = FALSE,
-            updated_at = NOW()
-        WHERE id = $15
-        RETURNING id
-        "#,
-    )
-    .bind(&title)
-    .bind(&original_title)
-    .bind(payload.year)
-    .bind(&media_type)
-    .bind(&category)
-    .bind(&overview)
-    .bind(rating)
-    .bind(&genres)
-    .bind(&countries)
-    .bind(&networks)
-    .bind(&poster_path)
-    .bind(&backdrop_path)
-    .bind(is_locked)
-    .bind(detach_tmdb)
-    .bind(work_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    if updated.is_none() {
-        return Err((StatusCode::NOT_FOUND, "作品条目不存在".into()));
-    }
-
     sqlx::query(
         r#"
         UPDATE sync_folders
@@ -659,11 +618,63 @@ pub(super) async fn update_media_metadata(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    let updated: Option<i64> = sqlx::query_scalar(
+        r#"
+        UPDATE media_works
+        SET title = $1,
+            sort_title = $1,
+            original_title = $2,
+            year = $3,
+            media_type = $4,
+            category = $5,
+            rating = $6,
+            genres = $7,
+            countries = $8,
+            networks = $9,
+            poster_path = $10,
+            backdrop_path = $11,
+            is_locked = $12,
+            tmdb_id = CASE WHEN $13 THEN NULL ELSE tmdb_id END,
+            metadata_version = 2,
+            metadata_refresh_requested = FALSE,
+            updated_at = NOW()
+        WHERE id = $14
+        RETURNING id
+        "#,
+    )
+    .bind(&title)
+    .bind(&original_title)
+    .bind(payload.year)
+    .bind(&media_type)
+    .bind(&category)
+    .bind(rating)
+    .bind(&genres)
+    .bind(&countries)
+    .bind(&networks)
+    .bind(&poster_path)
+    .bind(&backdrop_path)
+    .bind(is_locked)
+    .bind(detach_tmdb)
+    .bind(work_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if updated.is_none() {
+        return Err((StatusCode::NOT_FOUND, "作品条目不存在".into()));
+    }
+
+    sqlx::query(
+        "INSERT INTO media_work_details (work_id, overview) VALUES ($1, $2)
+         ON CONFLICT (work_id) DO UPDATE SET overview = EXCLUDED.overview",
+    ).bind(work_id).bind(overview).execute(&mut *tx).await.map_err(db_error)?;
+
+    refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, work_id).await;
     broadcast_work_visibility(&state, work_id, true).await;
 
@@ -699,7 +710,7 @@ pub(super) async fn unbind_media_tmdb(
                 is_locked = FALSE,
                 retry_count = 0,
                 next_retry_at = NULL,
-                conflict_reason = NULL,
+                conflict_kind = 0, conflict_reason = NULL,
                 updated_at = NOW()
             WHERE work_id = $1
             "#,
@@ -709,11 +720,12 @@ pub(super) async fn unbind_media_tmdb(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+        refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
         tx.commit()
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        invalidate_admin_stats(&state).await;
+        invalidate_admin_stats(&state);
         invalidate_work_image_meta(&state, work_id).await;
         broadcast_work_visibility(&state, work_id, false).await;
 
@@ -723,6 +735,22 @@ pub(super) async fn unbind_media_tmdb(
             "message": "已取消刮削并将关联目录退回待处理中间表"
         })));
     }
+
+    sqlx::query(
+        r#"
+        UPDATE sync_folders
+        SET parsed_tmdb_id = NULL,
+            is_locked = TRUE,
+            scrape_state = 'verified',
+            conflict_kind = 0, conflict_reason = NULL,
+            updated_at = NOW()
+        WHERE work_id = $1
+        "#,
+    )
+    .bind(work_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let updated: Option<i64> = sqlx::query_scalar(
         r#"
@@ -748,27 +776,12 @@ pub(super) async fn unbind_media_tmdb(
         return Err((StatusCode::NOT_FOUND, "作品条目不存在".into()));
     }
 
-    sqlx::query(
-        r#"
-        UPDATE sync_folders
-        SET parsed_tmdb_id = NULL,
-            is_locked = TRUE,
-            scrape_state = 'verified',
-            conflict_reason = NULL,
-            updated_at = NOW()
-        WHERE work_id = $1
-        "#,
-    )
-    .bind(work_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
+    refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, work_id).await;
     broadcast_work_visibility(&state, work_id, true).await;
 
@@ -793,11 +806,17 @@ pub(super) async fn split_folder_to_new_work(
         category: String,
     }
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
     let src: Option<FolderSplitSource> = sqlx::query_as(
-        "SELECT work_id, clean_title, year, inferred_media_type, category FROM sync_folders WHERE id = $1",
+        "SELECT work_id, clean_title, year::int4, inferred_media_type, category FROM sync_folders WHERE id = $1 FOR UPDATE",
     )
     .bind(folder_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -809,10 +828,10 @@ pub(super) async fn split_folder_to_new_work(
     };
 
     let sibling_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sync_folders WHERE work_id = $1 AND is_ignored = FALSE",
+        "SELECT COALESCE((SELECT active_folder_count::bigint FROM media_works WHERE id = $1), 0)",
     )
     .bind(old_work_id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -822,12 +841,6 @@ pub(super) async fn split_folder_to_new_work(
             "当前作品仅关联这一个目录，无需拆分；可直接「取消 TMDB 刮削」或「编辑信息」".into(),
         ));
     }
-
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let new_work_id: i64 = sqlx::query_scalar(
         r#"
@@ -850,7 +863,7 @@ pub(super) async fn split_folder_to_new_work(
         SET work_id = $1,
             parsed_tmdb_id = NULL,
             scrape_state = 'verified',
-            conflict_reason = NULL,
+            conflict_kind = 0, conflict_reason = NULL,
             is_locked = TRUE,
             updated_at = NOW()
         WHERE id = $2
@@ -862,11 +875,12 @@ pub(super) async fn split_folder_to_new_work(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    refresh_work_counts(&mut tx, &[old_work_id, new_work_id]).await.map_err(db_error)?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, old_work_id).await;
     invalidate_work_image_meta(&state, new_work_id).await;
     broadcast_work_visibility(&state, old_work_id, true).await;
@@ -900,7 +914,7 @@ pub(super) async fn scrape_one_now(
             )
         })?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, work_id).await;
     broadcast_work_visibility(&state, work_id, true).await;
 
@@ -920,14 +934,18 @@ pub(super) async fn toggle_ignore_media(
     Path(work_id): Path<i64>,
     Json(payload): Json<ToggleIgnoreReq>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut tx = state.db.begin().await.map_err(db_error)?;
     sqlx::query("UPDATE sync_folders SET is_ignored = $1, updated_at = NOW() WHERE work_id = $2")
         .bind(payload.ignore)
         .bind(work_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, work_id).await;
     broadcast_work_visibility(&state, work_id, !payload.ignore).await;
 
@@ -980,7 +998,7 @@ pub(super) async fn update_file_priority(
     Path(file_id): Path<i64>,
     Json(payload): Json<FilePriorityReq>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let res = sqlx::query("UPDATE sync_files SET priority_override = $1 WHERE id = $2")
+    let res = sqlx::query("UPDATE sync_files SET priority_override = $1::int4 WHERE id = $2")
         .bind(payload.priority_override)
         .bind(file_id)
         .execute(&state.db)
@@ -1046,10 +1064,11 @@ pub(super) async fn update_file_episode(
         return Err((StatusCode::NOT_FOUND, "物理文件不存在或尚未关联正式作品".into()));
     };
 
-    sqlx::query("UPDATE sync_files SET season_number = $1, episode_number = $2 WHERE id = $3")
+    sqlx::query("UPDATE sync_files SET season_number = $1::int4, episode_number = $2::int4, flags = flags | $4 WHERE id = $3")
         .bind(payload.season_number)
         .bind(payload.episode_number)
         .bind(file_id)
+        .bind(FLAG_MANUAL_OVERRIDE)
         .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1058,7 +1077,7 @@ pub(super) async fn update_file_episode(
         sqlx::query(
             r#"
             INSERT INTO work_episodes (work_id, season_number, episode_number, title)
-            VALUES ($1, $2, $3, $4)
+            VALUES ($1, $2::int4, $3::int4, $4)
             ON CONFLICT (work_id, season_number, episode_number) DO UPDATE
             SET title = EXCLUDED.title
             "#,
@@ -1106,7 +1125,7 @@ pub(super) async fn update_file_episode(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     broadcast_work_visibility(&state, work_id, true).await;
 
     Ok(Json(json!({
@@ -1172,10 +1191,11 @@ pub(super) async fn split_work_group_to_episodes(
 
     for (idx, fid) in payload.file_ids.iter().enumerate() {
         let ep_num = start_episode + idx as i32;
-        sqlx::query("UPDATE sync_files SET season_number = $1, episode_number = $2 WHERE id = $3")
+        sqlx::query("UPDATE sync_files SET season_number = $1::int4, episode_number = $2::int4, flags = flags | $4 WHERE id = $3")
             .bind(season_number)
             .bind(ep_num)
             .bind(*fid)
+            .bind(FLAG_MANUAL_OVERRIDE)
             .execute(&mut *tx)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1199,7 +1219,7 @@ pub(super) async fn split_work_group_to_episodes(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     broadcast_work_visibility(&state, work_id, true).await;
 
     let end_ep = start_episode + payload.file_ids.len() as i32 - 1;
@@ -1246,8 +1266,8 @@ pub(super) async fn preview_reparse_media_strm(
 
     let rows: Vec<ReparseFileRow> = sqlx::query_as(
         r#"
-        SELECT sf.id AS file_id, sf.folder_id, sf.file_name, sf.alist_path, sf.container,
-               sf.season_number, sf.episode_number, sf.version_tag, sf.priority_score
+        SELECT sf.id AS file_id, sf.folder_id, sf.file_name, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.container,
+               sf.season_number::int4, sf.episode_number::int4, sf.version_tag, sf.priority_score::int4
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         WHERE f.work_id = $1 AND f.is_ignored = FALSE
@@ -1383,10 +1403,11 @@ pub(super) async fn apply_reparse_media_strm(
         sqlx::query(
             r#"
             UPDATE sync_files
-            SET season_number = $1,
-                episode_number = $2,
+            SET season_number = $1::int4,
+                episode_number = $2::int4,
                 version_tag = COALESCE($3, version_tag),
-                priority_score = COALESCE($4, priority_score)
+                priority_score = COALESCE($4::int4, priority_score),
+                version_flags = COALESCE($6, version_flags)
             WHERE id = $5
             "#,
         )
@@ -1395,6 +1416,7 @@ pub(super) async fn apply_reparse_media_strm(
         .bind(vtag)
         .bind(item.priority_score)
         .bind(item.file_id)
+        .bind(vtag.map(encode_version_flags))
         .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1430,11 +1452,12 @@ pub(super) async fn apply_reparse_media_strm(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
+    refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     broadcast_work_visibility(&state, work_id, true).await;
 
     Ok(Json(json!({
@@ -1486,14 +1509,11 @@ struct StagingFolderRow {
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
-struct StagingReasonCounts {
-    type_conflict: i64,
-    title_conflict: i64,
-    year_conflict: i64,
-    has_hint: i64,
-    no_hint: i64,
-    no_reason: i64,
+#[derive(sqlx::FromRow)]
+struct StagingStateCounts {
+    scrape_state: String,
+    count: i64,
+    reasons: Value,
 }
 
 pub(super) async fn list_staging_folders(
@@ -1514,15 +1534,6 @@ pub(super) async fn list_staging_folders(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let kw = kw_raw.map(|s| {
-        format!(
-            "%{}%",
-            s.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        )
-    });
-    let kw_tmdb_id: Option<i32> = kw_raw.and_then(|s| s.parse::<i32>().ok());
     let reason_kind = q
         .reason_kind
         .as_deref()
@@ -1530,127 +1541,118 @@ pub(super) async fn list_staging_folders(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let total: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM sync_folders f
-        WHERE f.is_ignored = $1
-          AND ($2::text IS NULL OR f.scrape_state = $2)
-          AND ($3::text IS NULL OR f.category = $3)
-          AND ($4::text IS NULL OR f.clean_title ILIKE $4 ESCAPE '\' OR f.root_dir ILIKE $4 ESCAPE '\' OR ($5::int4 IS NOT NULL AND f.parsed_tmdb_id = $5))
-          AND (
-            $6::text IS NULL
-            OR ($6 = 'type_conflict' AND f.conflict_reason LIKE '类型冲突%')
-            OR ($6 = 'title_conflict' AND f.conflict_reason LIKE '片名冲突%')
-            OR ($6 = 'year_conflict' AND f.conflict_reason LIKE '年份冲突%')
-            OR ($6 = 'has_hint' AND f.parsed_tmdb_id IS NOT NULL)
-            OR ($6 = 'no_hint' AND f.parsed_tmdb_id IS NULL)
-            OR ($6 = 'no_reason' AND f.conflict_reason IS NULL)
-          )
-        "#,
-    )
-    .bind(ignored_filter)
-    .bind(&state_filter)
-    .bind(&q.category)
-    .bind(&kw)
-    .bind(kw_tmdb_id)
-    .bind(&reason_kind)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let category = q.category.filter(|category| !category.is_empty());
+    let mut sql = DynSql::new(
+        "WITH filtered AS (
+           SELECT f.id, f.root_dir AS folder_path, f.clean_title AS parsed_title,
+                  f.year::int4 AS parsed_year, f.parsed_tmdb_id AS hint_tmdb_id,
+                  f.inferred_media_type AS media_type, f.category, f.scrape_state, f.conflict_reason,
+                  f.retry_count::int4, f.next_retry_at, f.is_locked, f.is_ignored, f.priority_boost,
+                  f.work_id, w.title AS work_title, f.file_count::bigint, f.updated_at,
+                  COUNT(*) OVER() AS total_count,
+                  row_number() OVER (ORDER BY f.updated_at DESC, f.id DESC) AS row_index
+           FROM sync_folders f LEFT JOIN media_works w ON w.id = f.work_id
+           WHERE f.is_ignored = $1"
+    );
+    sql.bind(ignored_filter)?;
+    for (column, value) in [("category", &category), ("scrape_state", &state_filter)] {
+        if let Some(value) = value {
+            let param = sql.bind(value.clone())?;
+            sql.push(&format!(" AND f.{column} = {param}"));
+        }
+    }
+    if let Some(keyword) = kw_raw {
+        if keyword.starts_with('/') {
+            let relative = keyword.trim_start_matches('/');
+            if !relative.is_empty() {
+                let absolute = sql.bind(format!("/{}%", escape_like(relative)))?;
+                let relative = sql.bind(format!("{}%", escape_like(relative)))?;
+                sql.push(&format!(
+                    r" AND f.id IN (
+                         SELECT id FROM sync_folders WHERE root_dir LIKE {absolute} ESCAPE '\'
+                         UNION ALL
+                         SELECT id FROM sync_folders WHERE root_dir LIKE {relative} ESCAPE '\'
+                         UNION ALL
+                         SELECT folder_id FROM sync_dirs WHERE sub_dir LIKE {absolute} ESCAPE '\'
+                     )"
+                ));
+            }
+        } else {
+            let pattern = sql.bind(format!("%{}%", escape_like(keyword)))?;
+            sql.push(&format!(r" AND (f.clean_title ILIKE {pattern} ESCAPE '\'"));
+            if let Ok(id) = keyword.parse::<i32>() {
+                let param = sql.bind(id)?;
+                sql.push(&format!(" OR f.parsed_tmdb_id = {param}"));
+            }
+            sql.push(")");
+        }
+    }
+    sql.push(match reason_kind.as_deref() {
+        None => "",
+        Some("type_conflict") => " AND f.conflict_kind = 1",
+        Some("title_conflict") => " AND f.conflict_kind = 2",
+        Some("year_conflict") => " AND f.conflict_kind = 3",
+        Some("has_hint") => " AND f.parsed_tmdb_id IS NOT NULL",
+        Some("no_hint") => " AND f.parsed_tmdb_id IS NULL",
+        Some("no_reason") => " AND f.conflict_reason IS NULL",
+        Some(_) => " AND FALSE",
+    });
+    let (items, total) = fetch_page::<StagingFolderRow>(&state.db, sql, limit, offset).await?;
 
-    let items: Vec<StagingFolderRow> = sqlx::query_as(
-        r#"
-        SELECT
-            f.id, f.root_dir AS folder_path, f.clean_title AS parsed_title, f.year AS parsed_year, f.parsed_tmdb_id AS hint_tmdb_id,
-            f.inferred_media_type AS media_type, f.category, f.scrape_state, f.conflict_reason,
-            f.retry_count::int4 AS retry_count, f.next_retry_at, f.is_locked, f.is_ignored, f.priority_boost,
-            f.work_id, w.title AS work_title,
-            (SELECT COUNT(*) FROM sync_files sf WHERE sf.folder_id = f.id) AS file_count,
-            f.updated_at
-        FROM sync_folders f
-        LEFT JOIN media_works w ON w.id = f.work_id
-        WHERE f.is_ignored = $1
-          AND ($2::text IS NULL OR f.scrape_state = $2)
-          AND ($3::text IS NULL OR f.category = $3)
-          AND ($4::text IS NULL OR f.clean_title ILIKE $4 ESCAPE '\' OR f.root_dir ILIKE $4 ESCAPE '\' OR ($5::int4 IS NOT NULL AND f.parsed_tmdb_id = $5))
-          AND (
-            $8::text IS NULL
-            OR ($8 = 'type_conflict' AND f.conflict_reason LIKE '类型冲突%')
-            OR ($8 = 'title_conflict' AND f.conflict_reason LIKE '片名冲突%')
-            OR ($8 = 'year_conflict' AND f.conflict_reason LIKE '年份冲突%')
-            OR ($8 = 'has_hint' AND f.parsed_tmdb_id IS NOT NULL)
-            OR ($8 = 'no_hint' AND f.parsed_tmdb_id IS NULL)
-            OR ($8 = 'no_reason' AND f.conflict_reason IS NULL)
-          )
-        ORDER BY f.updated_at DESC, f.id DESC
-        LIMIT $6 OFFSET $7
-        "#,
-    )
-    .bind(ignored_filter)
-    .bind(&state_filter)
-    .bind(&q.category)
-    .bind(&kw)
-    .bind(kw_tmdb_id)
-    .bind(limit)
-    .bind(offset)
-    .bind(&reason_kind)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let reason_counts: Option<StagingReasonCounts> = if matches!(
-        state_filter.as_deref(),
-        Some("conflict" | "failed" | "no_match")
-    ) {
-        Some(
-            sqlx::query_as(
-                r#"
-                SELECT
-                    COUNT(*) FILTER (WHERE f.conflict_reason LIKE '类型冲突%') AS type_conflict,
-                    COUNT(*) FILTER (WHERE f.conflict_reason LIKE '片名冲突%') AS title_conflict,
-                    COUNT(*) FILTER (WHERE f.conflict_reason LIKE '年份冲突%') AS year_conflict,
-                    COUNT(*) FILTER (WHERE f.parsed_tmdb_id IS NOT NULL) AS has_hint,
-                    COUNT(*) FILTER (WHERE f.parsed_tmdb_id IS NULL) AS no_hint,
-                    COUNT(*) FILTER (WHERE f.conflict_reason IS NULL) AS no_reason
-                FROM sync_folders f
-                WHERE f.is_ignored = $1
-                  AND f.scrape_state = $2
-                  AND ($3::text IS NULL OR f.category = $3)
-                "#,
-            )
-            .bind(ignored_filter)
-            .bind(&state_filter)
-            .bind(&q.category)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
-        )
-    } else {
-        None
+    let key = format!("staging_states:{ignored_filter}:{category:?}");
+    let stats = state.caches.admin_stats_cache.try_get_with(key, async {
+        let use_snapshot = !ignored_filter && category.is_none();
+        let rows: Vec<StagingStateCounts> = sqlx::query_as(
+            "SELECT scrape_state, COUNT(*) AS count,
+                    jsonb_build_object(
+                        'type_conflict', COUNT(*) FILTER (WHERE conflict_kind = 1),
+                        'title_conflict', COUNT(*) FILTER (WHERE conflict_kind = 2),
+                        'year_conflict', COUNT(*) FILTER (WHERE conflict_kind = 3),
+                        'has_hint', COUNT(*) FILTER (WHERE parsed_tmdb_id IS NOT NULL),
+                        'no_hint', COUNT(*) FILTER (WHERE parsed_tmdb_id IS NULL),
+                        'no_reason', COUNT(*) FILTER (WHERE conflict_reason IS NULL)
+                    ) AS reasons
+             FROM sync_folders
+             WHERE is_ignored = $1 AND ($2::text IS NULL OR category = $2)
+               AND (NOT $3 OR scrape_state NOT IN ('verified', 'local_verified', 'pending'))
+             GROUP BY scrape_state"
+        ).bind(ignored_filter).bind(&category).bind(use_snapshot).fetch_all(&state.db).await?;
+        let mut counts: std::collections::HashMap<_, _> =
+            rows.iter().map(|row| (row.scrape_state.clone(), row.count)).collect();
+        if use_snapshot {
+            let snapshot: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT s.state, s.count FROM stats_snapshot
+                 CROSS JOIN LATERAL (VALUES ('verified', verified_folders),
+                    ('local_verified', local_verified_folders), ('pending', pending_folders),
+                    ('conflict', conflict_folders), ('failed', failed_folders), ('no_match', no_match_folders)
+                 ) s(state, count) WHERE id = 1"
+            ).fetch_all(&state.db).await?;
+            for (status, count) in snapshot {
+                if count > 0 {
+                    counts.insert(status, count);
+                } else {
+                    counts.remove(&status);
+                }
+            }
+        }
+        let reasons: std::collections::HashMap<_, _> =
+            rows.into_iter().map(|row| (row.scrape_state, row.reasons)).collect();
+        Ok::<_, sqlx::Error>(json!({ "counts": counts, "reasons": reasons }))
+    }).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let reason_counts = match state_filter.as_deref() {
+        Some(status @ ("conflict" | "failed" | "no_match")) => stats["reasons"].get(status).cloned()
+            .unwrap_or_else(|| json!({
+                "type_conflict": 0, "title_conflict": 0, "year_conflict": 0,
+                "has_hint": 0, "no_hint": 0, "no_reason": 0
+            })),
+        _ => Value::Null,
     };
-
-    // 各 scrape_state 计数（含 no_match / local_verified），供前端状态页签直接展示
-    let state_counts: Vec<(String, i64)> = sqlx::query_as(
-        r#"
-        SELECT f.scrape_state, COUNT(*)::bigint
-        FROM sync_folders f
-        WHERE f.is_ignored = $1
-          AND ($2::text IS NULL OR f.category = $2)
-        GROUP BY f.scrape_state
-        "#,
-    )
-    .bind(ignored_filter)
-    .bind(&q.category)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(json!({
         "items": items,
         "total": total,
         "reason_counts": reason_counts,
-        "state_counts": state_counts.into_iter().collect::<std::collections::HashMap<_, _>>(),
+        "state_counts": stats["counts"],
     })))
 }
 
@@ -1673,11 +1675,11 @@ pub(super) async fn list_staging_folder_files(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let files: Vec<StagingFileRow> = sqlx::query_as(
         r#"
-        SELECT id, file_name, alist_path, season_number, episode_number,
-               version_tag, container, file_size_bytes, subtitles
-        FROM sync_files
-        WHERE folder_id = $1
-        ORDER BY season_number ASC, episode_number ASC, id ASC
+        SELECT sf.id, sf.file_name, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path,
+               sf.season_number::int4, sf.episode_number::int4, sf.version_tag, sf.container, sf.file_size_bytes, sf.subtitles
+        FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
+        WHERE sf.folder_id = $1
+        ORDER BY sf.season_number ASC, sf.episode_number ASC, sf.id ASC
         LIMIT 500
         "#,
     )
@@ -1694,7 +1696,7 @@ pub(super) async fn scrape_staging_folder(
     Path(folder_id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     sqlx::query(
-        "UPDATE sync_folders SET scrape_state = 'pending', is_locked = FALSE, retry_count = 0, next_retry_at = NULL, conflict_reason = NULL WHERE id = $1",
+        "UPDATE sync_folders SET scrape_state = 'pending', is_locked = FALSE, retry_count = 0, next_retry_at = NULL, conflict_kind = 0, conflict_reason = NULL WHERE id = $1",
     )
     .bind(folder_id)
     .execute(&state.db)
@@ -1713,7 +1715,7 @@ pub(super) async fn scrape_staging_folder(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
 
     let (scrape_state, conflict_reason, work_id) =
         state_after.unwrap_or(("pending".into(), None, None));
@@ -1745,7 +1747,7 @@ pub(super) async fn promote_staging_folder(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, format!("手动发布失败: {:#}", e)))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, work_id).await;
     broadcast_work_visibility(&state, work_id, true).await;
 
@@ -1765,21 +1767,16 @@ pub(super) async fn toggle_ignore_staging_folder(
     Path(folder_id): Path<i64>,
     Json(payload): Json<ToggleIgnoreReq>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let linked_work: Option<i64> =
-        sqlx::query_scalar("SELECT work_id FROM sync_folders WHERE id = $1")
-            .bind(folder_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .flatten();
-    sqlx::query("UPDATE sync_folders SET is_ignored = $1, updated_at = NOW() WHERE id = $2")
-        .bind(payload.ignore)
-        .bind(folder_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    let linked_work: Option<i64> = sqlx::query_scalar(
+        "UPDATE sync_folders SET is_ignored = $1, updated_at = NOW() WHERE id = $2 RETURNING work_id"
+    ).bind(payload.ignore).bind(folder_id).fetch_optional(&mut *tx).await.map_err(db_error)?.flatten();
+    if let Some(work_id) = linked_work {
+        refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
+    }
+    tx.commit().await.map_err(db_error)?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     if let Some(work_id) = linked_work {
         invalidate_work_image_meta(&state, work_id).await;
         broadcast_work_visibility(&state, work_id, !payload.ignore).await;
@@ -1834,7 +1831,7 @@ pub(super) async fn retry_failed_scrapes(
     let res = sqlx::query(
         r#"
         UPDATE sync_folders
-        SET scrape_state = 'pending', retry_count = 0, next_retry_at = NULL, conflict_reason = NULL
+        SET scrape_state = 'pending', retry_count = 0, next_retry_at = NULL, conflict_kind = 0, conflict_reason = NULL
         WHERE scrape_state IN ('failed', 'conflict') AND is_locked = FALSE AND is_ignored = FALSE
         "#,
     )
@@ -1849,7 +1846,7 @@ pub(super) async fn retry_failed_scrapes(
             .runtime
             .start_batch("重试全部失败/存疑项", reset_count as usize);
     }
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
 
     Ok(Json(json!({
         "status": "ok",
@@ -1859,19 +1856,16 @@ pub(super) async fn retry_failed_scrapes(
 }
 
 async fn build_scrape_status_json(state: &AppState) -> Result<Value, (StatusCode, String)> {
-    let pending_db: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sync_folders WHERE scrape_state = 'pending' AND is_ignored = FALSE AND is_locked = FALSE",
-    )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let refresh_db: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_works WHERE NOT is_locked AND metadata_refresh_requested = TRUE AND metadata_retry_count < 3",
-    )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let counts = state.caches.admin_stats_cache.try_get_with("scrape_task_counts".to_string(), async {
+        let (pending, refresh): (i64, i64) = sqlx::query_as(
+            "SELECT pending_folders, (SELECT COUNT(*) FROM media_works WHERE NOT is_locked
+               AND tmdb_id IS NOT NULL AND metadata_refresh_requested AND metadata_retry_count < 3)
+             FROM stats_snapshot WHERE id = 1"
+        ).fetch_one(&state.db).await?;
+        Ok::<_, sqlx::Error>(json!([pending, refresh]))
+    }).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let pending_db = counts[0].as_i64().unwrap_or_default();
+    let refresh_db = counts[1].as_i64().unwrap_or_default();
 
     let auto_bg = state.config.load().scraper_auto_background;
     Ok(state
@@ -1919,7 +1913,7 @@ pub(super) async fn cancel_scrape_task(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     let mut status = build_scrape_status_json(&state).await?;
     if let Some(obj) = status.as_object_mut() {
         obj.insert("message".to_string(), json!("已取消当前刮削队列并停止继续拉取"));
@@ -1962,7 +1956,7 @@ pub(super) async fn toggle_pause_staging_folder(
             SET scrape_state = 'pending',
                 retry_count = 0,
                 next_retry_at = NULL,
-                conflict_reason = NULL,
+                conflict_kind = 0, conflict_reason = NULL,
                 updated_at = NOW()
             WHERE id = $1 AND scrape_state = 'paused'
             "#,
@@ -1977,7 +1971,7 @@ pub(super) async fn toggle_pause_staging_folder(
         return Err((StatusCode::BAD_REQUEST, "目录不存在或当前状态不支持该操作".into()));
     }
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
 
     Ok(Json(json!({
         "status": "ok",
@@ -2017,7 +2011,7 @@ pub(super) async fn batch_pause_staging_folders(
             SET scrape_state = 'pending',
                 retry_count = 0,
                 next_retry_at = NULL,
-                conflict_reason = NULL,
+                conflict_kind = 0, conflict_reason = NULL,
                 updated_at = NOW()
             WHERE id = ANY($1) AND scrape_state = 'paused'
             "#,
@@ -2029,7 +2023,7 @@ pub(super) async fn batch_pause_staging_folders(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let affected = res.rows_affected();
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
 
     Ok(Json(json!({
         "status": "ok",
@@ -2109,7 +2103,7 @@ pub(super) async fn bind_folder_external(
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     broadcast_work_visibility(&state, work_id, true).await;
 
     Ok(Json(json!({
@@ -2129,7 +2123,7 @@ pub(super) async fn convert_folder_local(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
     broadcast_work_visibility(&state, work_id, true).await;
 
     Ok(Json(json!({
@@ -2167,7 +2161,7 @@ pub(super) async fn batch_convert_folders_local(
             }
         }
     }
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
 
     Ok(Json(json!({
         "status": "ok",
@@ -2240,8 +2234,8 @@ pub(super) async fn batch_adjust_work_episodes(
     }
     let files: Vec<AdjustFile> = sqlx::query_as(
         r#"
-        SELECT sf.id, f.id AS folder_id, f.root_dir, sf.path_hash, sf.file_name, sf.alist_path,
-               sf.season_number, sf.episode_number, rule.season_override, rule.episode_offset,
+        SELECT sf.id, f.id AS folder_id, f.root_dir, sf.path_hash, sf.file_name, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path,
+               sf.season_number::int4, sf.episode_number::int4, rule.season_override, rule.episode_offset,
                $3 AND EXISTS (
                    SELECT 1 FROM recognition_cache rc
                    WHERE rc.cache_kind = 'manual_override' AND rc.lookup_key = sf.path_hash::text
@@ -2341,12 +2335,13 @@ pub(super) async fn batch_adjust_work_episodes(
         r#"
         UPDATE sync_files sf
         SET season_number = x.new_season, episode_number = x.new_episode,
-            manual_override = TRUE, updated_at = NOW()
+            flags = sf.flags | $2, updated_at = NOW()
         FROM jsonb_to_recordset($1::jsonb) AS x(file_id bigint, new_season int, new_episode int)
         WHERE sf.id = x.file_id
         "#,
     )
     .bind(sqlx::types::Json(&items))
+    .bind(FLAG_MANUAL_OVERRIDE)
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2383,7 +2378,7 @@ pub(super) async fn batch_adjust_work_episodes(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    invalidate_admin_stats(&state).await;
+    invalidate_admin_stats(&state);
 
     Ok(Json(json!({
         "status": "ok",

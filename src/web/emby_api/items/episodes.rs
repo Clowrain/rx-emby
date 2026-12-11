@@ -1,6 +1,37 @@
 use super::sql::*;
 use super::*;
 use serde_json::json;
+
+pub(super) async fn enqueue_missing_episode_metadata(state: &AppState, work_id: i64) {
+    let pending = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM sync_folders f
+            JOIN sync_files sf ON sf.folder_id = f.id
+            LEFT JOIN work_seasons ws ON ws.work_id = f.work_id
+              AND ws.season_number = CASE WHEN (sf.flags & 1) <> 0 AND (sf.flags & 2) = 0
+                                         THEN 0 ELSE sf.season_number END
+            LEFT JOIN work_episodes we ON we.work_id = f.work_id
+              AND we.season_number = sf.season_number AND we.episode_number = sf.episode_number
+            WHERE f.work_id = $1 AND NOT f.is_ignored
+              AND (ws.scrape_attempts IS NULL OR ws.scrape_attempts = 0
+                   OR (ws.scrape_attempts > 0 AND (
+                       we.meta_incomplete OR (we.work_id IS NULL
+                           AND (sf.air_date IS NULL OR (sf.flags & 2) <> 0)
+                           AND ((sf.flags & 1) = 0 OR (sf.flags & 2) <> 0 OR sf.season_number = 0))
+                   )))
+        )",
+    )
+    .bind(work_id)
+    .fetch_one(&state.db)
+    .await;
+    match pending {
+        Ok(true) => state.try_enqueue_work_seasons(work_id).await,
+        Ok(false) => {}
+        Err(error) => tracing::debug!(work_id, %error, "查询待刮削分集失败"),
+    }
+}
+
 /// 某部剧的季列表（供 `ParentId=work_x` + IncludeItemTypes=Season 与 `/Shows/:id/Seasons` 复用）
 pub(in crate::web::emby_api) async fn get_seasons_for_media(
     state: &AppState,
@@ -11,7 +42,7 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
     limit: i64,
 ) -> Result<Value, (StatusCode, String)> {
     let cfg = state.config.load();
-    state.try_enqueue_work_seasons(work_id).await;
+    enqueue_missing_episode_metadata(state, work_id).await;
 
     let series_poster: Option<String> =
         sqlx::query_scalar("SELECT poster_path FROM media_works WHERE id = $1")
@@ -26,7 +57,7 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
         r#"
         SELECT ep_s.season_number, ws.name, ws.overview, ws.poster_path, ws.air_date, COUNT(*) OVER() AS total_count
         FROM (
-            SELECT DISTINCT sf.season_number
+            SELECT DISTINCT sf.season_number::int4
             FROM sync_files sf
             JOIN sync_folders f ON f.id = sf.folder_id
             WHERE f.work_id = $1 AND f.is_ignored = FALSE
@@ -40,7 +71,7 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
     if let Some(pattern) = search_pattern {
         let pattern_param = seasons_sql.bind(pattern)?;
         seasons_sql.push(&format!(
-            " AND (COALESCE(ws.name, '') ILIKE {pattern_param} OR EXISTS (SELECT 1 FROM sync_files sf2 JOIN sync_folders f2 ON f2.id = sf2.folder_id WHERE f2.work_id = $1 AND f2.is_ignored = FALSE AND sf2.season_number = ep_s.season_number AND sf2.file_name ILIKE {pattern_param}))"
+            " AND ws.name ILIKE {pattern_param}"
         ));
     }
     seasons_sql.push(" ORDER BY ep_s.season_number ASC");
@@ -68,7 +99,7 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
     )
     .await?;
     let present: Vec<(i32, i32)> = sqlx::query_as(
-        "SELECT DISTINCT sf.season_number, sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = $1 AND f.is_ignored = FALSE",
+        "SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = $1 AND f.is_ignored = FALSE",
     )
     .bind(work_id)
     .fetch_all(&state.db)
@@ -168,10 +199,13 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     let mut episodes_sql = DynSql::new(
         r#"
         SELECT DISTINCT ON (sf.season_number, sf.episode_number)
-            sf.season_number, sf.episode_number, we.title, we.overview, we.still_path,
-            we.air_date, COALESCE(we.runtime, 0) AS runtime
+            sf.season_number::int4, sf.episode_number::int4,
+            COALESCE(we.title, CASE WHEN (sf.flags & $2) <> 0 THEN sf.sub_title END) AS title,
+            we.overview, we.still_path,
+            we.air_date, COALESCE(we.runtime::int4, 0) AS runtime
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
+        JOIN media_works m ON m.id = f.work_id
         LEFT JOIN work_episodes we
           ON we.work_id = $1
          AND we.season_number = sf.season_number
@@ -180,14 +214,15 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
         "#,
     );
     episodes_sql.bind(work_id)?;
+    episodes_sql.bind(crate::sync::FLAG_IS_SPECIAL)?;
     if let Some(season) = season_number {
         let season_param = episodes_sql.bind(season)?;
-        episodes_sql.push(&format!(" AND sf.season_number = {season_param}"));
+        episodes_sql.push(&format!(" AND sf.season_number = {season_param}::int4"));
     }
     if let Some(pattern) = search_pattern {
         let pattern_param = episodes_sql.bind(pattern)?;
         episodes_sql.push(&format!(
-            " AND (we.title ILIKE {pattern_param} OR sf.file_name ILIKE {pattern_param})"
+            " AND (we.title ILIKE {pattern_param} OR m.title ILIKE {pattern_param} OR m.original_title ILIKE {pattern_param})"
         ));
     }
     episodes_sql.push(" ORDER BY sf.season_number ASC, sf.episode_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC");
@@ -290,16 +325,17 @@ pub(in crate::web::emby_api) async fn get_episodes_listing(
             WITH filtered_episodes AS (
                 SELECT DISTINCT ON (fx.work_id, sfx.season_number, sfx.episode_number)
                        fx.work_id, m.tmdb_id, m.title AS series_title, m.year,
-                       sfx.season_number, sfx.episode_number,
+                       sfx.season_number::int4, sfx.episode_number::int4,
                        we.title AS episode_title, we.overview, we.still_path, we.air_date,
-                       COALESCE(we.runtime, 0) AS runtime
+                       COALESCE(we.runtime::int4, 0) AS runtime
                 FROM sync_files sfx
                 JOIN sync_folders fx ON fx.id = sfx.folder_id
                 JOIN media_works m ON m.id = fx.work_id
+                LEFT JOIN media_work_details d ON d.work_id = m.id
                 LEFT JOIN work_episodes we
                   ON we.work_id = fx.work_id AND we.season_number = sfx.season_number AND we.episode_number = sfx.episode_number
                 WHERE fx.work_id IS NOT NULL AND fx.is_ignored = FALSE
-                  AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+                  AND m.active_folder_count > 0
             "#,
         );
         push_metadata_query_filters(state, user_id, q, &mut sql).await?;
@@ -317,7 +353,7 @@ pub(in crate::web::emby_api) async fn get_episodes_listing(
         if let Some(p) = &search_pattern {
             let pat = sql.bind(p.clone())?;
             sql.push(&format!(
-                " AND (we.title ILIKE {pat} OR m.title ILIKE {pat} OR m.original_title ILIKE {pat} OR m.sort_title ILIKE {pat} OR EXISTS (SELECT 1 FROM sync_folders sf_kw WHERE sf_kw.work_id = m.id AND sf_kw.is_ignored = FALSE AND (sf_kw.clean_title ILIKE {pat} OR sf_kw.raw_folder_name ILIKE {pat})))"
+                " AND (we.title ILIKE {pat} OR m.title ILIKE {pat} OR m.original_title ILIKE {pat} OR m.sort_title ILIKE {pat})"
             ));
         }
         sql.push(" ORDER BY fx.work_id, sfx.season_number, sfx.episode_number, COALESCE(sfx.priority_override, sfx.priority_score + fx.priority_boost) DESC, sfx.id ASC) ");

@@ -113,11 +113,11 @@ impl Recognizer {
             return Err(reason);
         }
 
-        let repaired_stem = mojibake::repair_if_mojibake(stem);
+        let repaired_stem = mojibake::repair_segment(stem);
         let (name, file_offset) = words::apply(&self.words, &repaired_stem, hits);
         let file = tokens::scan(&name);
         let mut root = parent;
-        let mut leaf = String::new();
+        let mut leaf = std::borrow::Cow::Borrowed("");
         let mut folder = tokens::scan("");
         let mut parent_season = None;
         let mut parent_special = None;
@@ -126,7 +126,7 @@ impl Recognizer {
         let mut folder_offset = 0;
         let mut id_root = None;
         while let Some((above, segment)) = root.rsplit_once('/') {
-            let repaired_seg = mojibake::repair_if_mojibake(segment);
+            let repaired_seg = mojibake::repair_segment(segment);
             let (name, offset) = words::apply(&self.words, &repaired_seg, hits);
             let token = tokens::scan(&name);
             parent_season = parent_season.or(token.season);
@@ -147,7 +147,7 @@ impl Recognizer {
             }
             if !parser::is_collection_or_category_folder(&repaired_seg)
                 && !matches!(
-                    repaired_seg.as_str(),
+                    repaired_seg.as_ref(),
                     "电视剧" | "动漫" | "综艺" | "刮削失败" | "每日更新"
                 )
             {
@@ -158,13 +158,13 @@ impl Recognizer {
             break;
         }
 
-        let repaired_parent_segs: Vec<String> = parent
+        let repaired_parent_segs: Vec<_> = parent
             .split('/')
             .filter(|s| !s.is_empty())
-            .map(mojibake::repair_if_mojibake)
+            .map(mojibake::repair_segment)
             .collect();
         let repaired_parent_refs: Vec<&str> =
-            repaired_parent_segs.iter().map(String::as_str).collect();
+            repaired_parent_segs.iter().map(|segment| segment.as_ref()).collect();
         let is_movie_category_path =
             parser::infer_category_from_segments(&repaired_parent_refs, false) == "电影"
                 && !repaired_parent_segs.iter().any(|s| {
@@ -263,7 +263,7 @@ impl Recognizer {
             } else {
                 segment
             };
-            let repaired_left = mojibake::repair_if_mojibake(left_name);
+            let repaired_left = mojibake::repair_segment(left_name);
             let token = tokens::scan(&repaired_left);
             if token.tmdb.is_some()
                 && year
@@ -323,9 +323,9 @@ impl Recognizer {
             context::movie_key(parent.trim_start_matches('/'), &clean_title, year)
         };
         let raw_folder_name = if leaf.is_empty() || (!is_tv && root_dir.contains("::")) {
-            repaired_stem.as_str()
+            repaired_stem.as_ref()
         } else {
-            leaf.as_str()
+            leaf.as_ref()
         };
         let season_number = if is_special {
             0

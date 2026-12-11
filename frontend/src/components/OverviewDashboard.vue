@@ -251,6 +251,7 @@
             :src="coverImageUrl(lib.id, lib.cover_image, lib.id, coverBust)"
             :alt="lib.name"
             loading="lazy"
+            decoding="async"
             class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
           />
           <div
@@ -285,6 +286,7 @@
               :src="coverImageUrl(v.view_id, v.cover_image, v.resolved_cover || 'vlib_default_tv', coverBust)"
               :alt="v.name"
               loading="lazy"
+              decoding="async"
               class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
               :class="!v.is_enabled ? 'opacity-65 grayscale-[30%]' : ''"
             />
@@ -350,6 +352,7 @@
               :src="embyImageUrl(`/emby/Items/work_${item.id}/Images/Primary`)"
               :alt="item.title || '海报'"
               loading="lazy"
+              decoding="async"
               class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
             />
             <div v-else class="flex flex-col items-center justify-center gap-1 rx-ink-3 px-2 text-center">
@@ -555,6 +558,7 @@ import {
 import { adminApi, embyImageUrl } from '../api/admin'
 import { coverImageUrl } from '../utils/smartViewLabels'
 import { useToast } from '../composables/useToast'
+import { useScrapeStatus } from '../composables/useScrapeStatus'
 
 const props = defineProps({
   overview: {
@@ -573,7 +577,9 @@ const props = defineProps({
 
 const emit = defineEmits(['navigate', 'refresh', 'open-detail'])
 const toast = useToast()
+const { status: scrapeStatus } = useScrapeStatus()
 
+const DASHBOARD_POLL_MS = 15000
 const syncing = ref(false)
 const widgetsLoading = ref(true)
 const mediaShelfTab = ref('base')
@@ -581,7 +587,6 @@ const coverBust = ref(Date.now())
 
 const recentMedia = ref([])
 const syncLogs = ref([])
-const scrapeStatus = ref(null)
 const activeSessions = ref([])
 const clientTokens = ref([])
 const usersList = ref([])
@@ -595,6 +600,8 @@ const baseLibraries = ref([
 ])
 const virtualLibraries = ref([])
 let pollTimer = null
+let polling = false
+let fetchInflight = null
 
 async function loadStaticShelf() {
   const [coversRes, vlibsRes] = await Promise.all([
@@ -612,34 +619,70 @@ async function loadStaticShelf() {
 }
 
 async function loadDashboardWidgets() {
-  try {
-    const [mediaRes, logsRes, scrapeRes, sessionsRes, metricsRes] = await Promise.all([
-      adminApi.listMedia({ limit: 8, offset: 0 }).catch(() => null),
-      adminApi.listSyncLogs().catch(() => null),
-      adminApi.getScrapeStatus().catch(() => null),
-      adminApi.listUsersAndSessions().catch(() => null),
-      adminApi.getResourceMetrics().catch(() => null)
-    ])
-    if (Array.isArray(mediaRes?.items)) recentMedia.value = mediaRes.items
-    if (Array.isArray(logsRes?.logs)) syncLogs.value = logsRes.logs
-    if (scrapeRes) scrapeStatus.value = scrapeRes
-    if (Array.isArray(sessionsRes?.active_sessions)) activeSessions.value = sessionsRes.active_sessions
-    if (Array.isArray(sessionsRes?.tokens)) clientTokens.value = sessionsRes.tokens
-    if (Array.isArray(sessionsRes?.users)) usersList.value = sessionsRes.users
-    if (metricsRes) resourceData.value = metricsRes
-  } finally {
-    widgetsLoading.value = false
+  // inFlight 守卫：手动刷新与定时轮询共用同一请求，避免并发叠加
+  if (fetchInflight) return fetchInflight
+  fetchInflight = (async () => {
+    try {
+      const [mediaRes, logsRes, sessionsRes, metricsRes] = await Promise.all([
+        adminApi.listMedia({ limit: 8, offset: 0 }).catch(() => null),
+        adminApi.listSyncLogs().catch(() => null),
+        adminApi.listUsersAndSessions().catch(() => null),
+        adminApi.getResourceMetrics().catch(() => null)
+      ])
+      if (Array.isArray(mediaRes?.items)) recentMedia.value = mediaRes.items
+      if (Array.isArray(logsRes?.logs)) syncLogs.value = logsRes.logs
+      if (Array.isArray(sessionsRes?.active_sessions)) activeSessions.value = sessionsRes.active_sessions
+      if (Array.isArray(sessionsRes?.tokens)) clientTokens.value = sessionsRes.tokens
+      if (Array.isArray(sessionsRes?.users)) usersList.value = sessionsRes.users
+      if (metricsRes) resourceData.value = metricsRes
+    } finally {
+      widgetsLoading.value = false
+      fetchInflight = null
+    }
+  })()
+  return fetchInflight
+}
+
+// 串行 setTimeout 链 + 切后台暂停
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer)
+  pollTimer = null
+  if (!polling || document.hidden) return
+  pollTimer = setTimeout(async () => {
+    pollTimer = null
+    if (!polling || document.hidden) return
+    await loadDashboardWidgets()
+    scheduleNextPoll()
+  }, DASHBOARD_POLL_MS)
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    return
   }
+  if (polling) loadDashboardWidgets().then(scheduleNextPoll)
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   loadStaticShelf()
   loadDashboardWidgets()
-  pollTimer = setInterval(loadDashboardWidgets, 15000)
+  polling = true
+  scheduleNextPoll()
 })
 
 onBeforeUnmount(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  polling = false
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  fetchInflight = null
 })
 
 const resCurrent = computed(() => resourceData.value?.current || null)
@@ -719,8 +762,8 @@ const storageBarClass = computed(() => {
 })
 
 const scrapeTaskPercent = computed(() => {
-  const total = scrapeStatus.value?.batch_total || 0
-  const done = scrapeStatus.value?.batch_done || 0
+  const total = scrapeStatus.batch_total || 0
+  const done = scrapeStatus.batch_done || 0
   if (!total) return 0
   return Math.min(100, Math.round((done / total) * 100))
 })

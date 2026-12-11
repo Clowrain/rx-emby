@@ -227,7 +227,7 @@ impl VirtualLibraryRule {
         {
             let overview = if self.search_overview {
                 format!(
-                    " OR m.overview ILIKE '%' || replace(replace(replace(trim({r}->>'keyword'), chr(92), chr(92)||chr(92)), '%', chr(92)||'%'), '_', chr(92)||'_') || '%' ESCAPE E'\\\\'"
+                    " OR d.overview ILIKE '%' || replace(replace(replace(trim({r}->>'keyword'), chr(92), chr(92)||chr(92)), '%', chr(92)||'%'), '_', chr(92)||'_') || '%' ESCAPE E'\\\\'"
                 )
             } else {
                 String::new()
@@ -236,7 +236,7 @@ impl VirtualLibraryRule {
                 "'%' || replace(replace(replace(trim({r}->>'keyword'), chr(92), chr(92)||chr(92)), '%', chr(92)||'%'), '_', chr(92)||'_') || '%'"
             );
             add(format!(
-                "(m.title ILIKE {pattern} ESCAPE E'\\\\' OR m.original_title ILIKE {pattern} ESCAPE E'\\\\'{overview} OR EXISTS (SELECT 1 FROM sync_folders sf_kw WHERE sf_kw.work_id=m.id AND sf_kw.is_ignored=FALSE AND (sf_kw.clean_title ILIKE {pattern} ESCAPE E'\\\\' OR sf_kw.raw_folder_name ILIKE {pattern} ESCAPE E'\\\\')))"
+                "(m.title ILIKE {pattern} ESCAPE E'\\\\' OR m.original_title ILIKE {pattern} ESCAPE E'\\\\'{overview} OR m.id IN (SELECT f.work_id FROM sync_folders f WHERE NOT f.is_ignored AND (f.clean_title ILIKE {pattern} OR f.raw_folder_name ILIKE {pattern})))"
             ));
         }
         for (field, enabled, column) in [
@@ -287,9 +287,25 @@ impl VirtualLibraryRule {
             ));
         }
         if !self.version_tags.is_empty() {
-            add(format!(
-                "EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=m.id AND f.is_ignored=FALSE AND smart_version_tags(sf.version_tag) @> smart_texts({r}->'version_tags'))"
-            ));
+            let mask = self.version_tags.iter().fold(0, |mask, tag| {
+                mask | crate::sync::encode_version_flags(tag)
+            });
+            if mask != 0 {
+                add(format!("{r} IS NOT NULL AND (m.version_flags & {mask}) = {mask}"));
+            }
+            let free_form_positions = self.version_tags.iter().enumerate()
+                .filter(|(_, tag)| crate::sync::encode_version_flags(tag) == 0)
+                .map(|(index, _)| (index + 1).to_string())
+                .collect::<Vec<_>>();
+            if !free_form_positions.is_empty() {
+                let positions = free_form_positions.join(", ");
+                add(format!(
+                    "EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
+                     WHERE f.work_id=m.id AND NOT f.is_ignored AND smart_version_tags(sf.version_tag) @>
+                       ARRAY(SELECT tag FROM unnest(smart_texts({r}->'version_tags')) WITH ORDINALITY t(tag, position)
+                             WHERE t.position IN ({positions})))"
+                ));
+            }
         }
         if !self.spoken_languages.is_empty() {
             add(format!(
@@ -339,7 +355,7 @@ impl VirtualLibraryRule {
                     conds.push(format!("p->>'type'=ANY(smart_texts({r}->'watch_types'))"));
                 }
                 add(format!(
-                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'watch_providers','[]')) p WHERE {})",
+                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(d.tmdb_metadata->'watch_providers','[]')) p WHERE {})",
                     conds.join(" AND ")
                 ));
             }
@@ -354,7 +370,7 @@ impl VirtualLibraryRule {
                 .is_some_and(|s| !s.trim().is_empty())
             {
                 add(format!(
-                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'certifications','[]')) c WHERE c->>'rating'=ANY(smart_texts({r}->'certifications')) AND c->>'region'=upper(trim({r}->>'cert_region')))"
+                    "EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(d.tmdb_metadata->'certifications','[]')) c WHERE c->>'rating'=ANY(smart_texts({r}->'certifications')) AND c->>'region'=upper(trim({r}->>'cert_region')))"
                 ));
             }
         }
@@ -366,7 +382,7 @@ impl VirtualLibraryRule {
                 .is_some_and(|s| !s.trim().is_empty())
             {
                 add(format!(
-                    "m.media_type='movie' AND m.latest_digital_release >= {start_date} AND EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'release_stages','[]')) s WHERE (s->>'type')::int=4 AND s->>'region'=upper(trim({r}->>'cert_region')) AND NULLIF(s->>'date','') BETWEEN {start_date} AND {today}::text)"
+                    "m.media_type='movie' AND m.latest_digital_release >= {start_date} AND EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(d.tmdb_metadata->'release_stages','[]')) s WHERE (s->>'type')::int=4 AND s->>'region'=upper(trim({r}->>'cert_region')) AND NULLIF(s->>'date','') BETWEEN {start_date} AND {today}::text)"
                 ));
             } else {
                 add(format!(

@@ -194,7 +194,7 @@ pub async fn count_virtual_library_matches(
         xxhash_rust::xxh3::xxh3_64(rule_json.to_string().as_bytes())
     );
     let sql = format!(
-        "SELECT COUNT(*) FROM media_works m WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE) AND $1::jsonb IS NOT NULL AND {}",
+        "SELECT COUNT(*) FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0 AND $1::jsonb IS NOT NULL AND {}",
         rule.sql_predicate("$1::jsonb")
     );
     state

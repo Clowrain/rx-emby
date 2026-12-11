@@ -123,7 +123,7 @@ async fn get_playback_info_inner(
         if mtype == "tv" {
             let first_ep: Option<(i32, i32)> = sqlx::query_as(
                 r#"
-                SELECT sf.season_number, sf.episode_number
+                SELECT sf.season_number::int4, sf.episode_number::int4
                 FROM sync_files sf
                 JOIN sync_folders f ON f.id = sf.folder_id
                 WHERE f.work_id = $1 AND f.is_ignored = FALSE
@@ -148,7 +148,7 @@ async fn get_playback_info_inner(
     } else if let Some((wid, snum)) = super::ids::parse_season_id(&item_id) {
         ensure_media_accessible(&state, &user_id, wid).await?;
         let episode: Option<i32> = sqlx::query_scalar(
-            "SELECT sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.season_number=$2 ORDER BY sf.episode_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC LIMIT 1",
+            "SELECT sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.season_number=$2::int4 ORDER BY sf.episode_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC LIMIT 1",
         ).bind(wid).bind(snum).fetch_optional(&state.db).await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let episode = episode.ok_or((StatusCode::NOT_FOUND, "该季度暂无可播放分集".to_string()))?;
@@ -168,7 +168,7 @@ async fn get_playback_info_inner(
             .parse::<i64>()
             .map_err(|_| (StatusCode::BAD_REQUEST, "无效的源 ID".to_string()))?;
         let src_meta: Option<(i64, i32, i32)> = sqlx::query_as(
-            "SELECT f.work_id, sf.season_number, sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
+            "SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
         )
         .bind(sid)
         .fetch_optional(&state.db)
@@ -223,7 +223,7 @@ async fn get_playback_info_inner(
                 ));
             }
             let prewarm_source: Option<(i64, String, i64)> = sqlx::query_as(
-                "SELECT f.work_id, sf.alist_path, sf.path_hash FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
+                "SELECT f.work_id, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.path_hash FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
             )
             .bind(src_id)
             .fetch_optional(&state.db)
@@ -309,7 +309,7 @@ pub(super) async fn build_media_sources_for_movies(
 
     let rows: Vec<MovieSourceRecord> = sqlx::query_as(
         r#"
-        SELECT f.work_id, sf.id, sf.version_tag, sf.container, sf.alist_path, sf.file_size_bytes, sf.subtitles
+        SELECT f.work_id, sf.id, sf.version_tag, sf.container, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.file_size_bytes, sf.subtitles
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         WHERE f.work_id = ANY($1) AND f.is_ignored = FALSE
@@ -358,13 +358,13 @@ pub(super) async fn build_media_sources_for_episode(
 ) -> Result<Vec<Value>, (StatusCode, String)> {
     let rows: Vec<SourceRecord> = sqlx::query_as(
         r#"
-        SELECT sf.id, sf.version_tag, sf.container, sf.alist_path, sf.file_size_bytes, sf.subtitles
+        SELECT sf.id, sf.version_tag, sf.container, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.file_size_bytes, sf.subtitles
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         WHERE f.work_id = $1
           AND f.is_ignored = FALSE
-          AND sf.season_number = $2
-          AND sf.episode_number = $3
+          AND sf.season_number = $2::int4
+          AND sf.episode_number = $3::int4
         ORDER BY COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC
         "#,
     )
@@ -571,7 +571,7 @@ pub(super) async fn stream_video(
             .map_err(|_| (StatusCode::BAD_REQUEST, "无效的源 ID".to_string()))?
     } else if let Some((wid, snum)) = super::ids::parse_season_id(&item_id) {
         let season_first: Option<i64> = sqlx::query_scalar(
-            "SELECT sf.id FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.season_number=$2 ORDER BY sf.episode_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC LIMIT 1",
+            "SELECT sf.id FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.season_number=$2::int4 ORDER BY sf.episode_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC LIMIT 1",
         ).bind(wid).bind(snum).fetch_optional(&state.db).await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         season_first.ok_or((StatusCode::NOT_FOUND, "该季度暂无可播放分集".to_string()))?
@@ -584,7 +584,7 @@ pub(super) async fn stream_video(
             FROM sync_files sf
             JOIN sync_folders f ON f.id = sf.folder_id
             WHERE f.work_id = $1 AND f.is_ignored = FALSE
-              AND sf.season_number = $2 AND sf.episode_number = $3
+              AND sf.season_number = $2::int4 AND sf.episode_number = $3::int4
             ORDER BY COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC
             LIMIT 1
             "#,
@@ -633,7 +633,7 @@ pub(super) async fn stream_video(
     };
 
     let row: Option<(i64, String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT f.work_id, sf.alist_path, sf.path_hash, sf.file_size_bytes FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
+        "SELECT f.work_id, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.path_hash, sf.file_size_bytes FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
     )
     .bind(target_src_id)
     .fetch_optional(&state.db)
@@ -748,7 +748,7 @@ pub(super) async fn stream_by_d_path(
     let path_hash = xxhash_rust::xxh3::xxh3_64(alist_path.as_bytes()) as i64;
 
     let path_row = sqlx::query_as::<_, (Option<i64>, bool, Option<i64>)>(
-        "SELECT f.work_id, f.is_ignored, sf.file_size_bytes FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.path_hash = $1 AND sf.alist_path = $2 LIMIT 1",
+        "SELECT f.work_id, f.is_ignored, sf.file_size_bytes FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.path_hash = $1 AND regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') = $2 LIMIT 1",
     )
     .bind(path_hash)
     .bind(&alist_path)

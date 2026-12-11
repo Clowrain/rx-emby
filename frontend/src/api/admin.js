@@ -43,6 +43,7 @@ async function requestJson(url, options = {}) {
     headers.set('Authorization', `Bearer ${token}`)
   }
 
+  // options.signal 由调用方通过 AbortController 传入，随展开透传给 fetch 以便取消过期请求
   const res = await fetch(url, { ...options, headers })
   if (!res.ok) {
     const errText = await res.text()
@@ -85,9 +86,9 @@ export const adminApi = {
   },
 
   // 1. 海报墙与刮削纠偏
-  listMedia(params, options = {}) {
+  listMedia(params, { signal } = {}) {
     const qs = new URLSearchParams(params).toString()
-    return requestJson(`/api/admin/media?${qs}`, options)
+    return requestJson(`/api/admin/media?${qs}`, { signal })
   },
   getMediaDetail(id) {
     return requestJson(`/api/admin/media/${id}/detail`)
@@ -286,9 +287,9 @@ export const adminApi = {
   },
 
   // 1b. 中间表 (Staging) 工作台
-  listStagingFolders(params) {
+  listStagingFolders(params, { signal } = {}) {
     const qs = new URLSearchParams(params).toString()
-    return requestJson(`/api/admin/staging/folders?${qs}`)
+    return requestJson(`/api/admin/staging/folders?${qs}`, { signal })
   },
   listStagingFolderFiles(folderId) {
     return requestJson(`/api/admin/staging/folders/${folderId}/files`)

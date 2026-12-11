@@ -3,14 +3,43 @@ pub mod douban;
 pub mod resolver;
 pub mod tmdb;
 
-async fn invalidate_admin_stats(state: &AppState) {
-    state
-        .caches
-        .admin_stats_cache
-        .invalidate(&"overview".to_string())
-        .await;
-    state.caches.smart_view_options_cache.invalidate_all();
-    state.caches.vlib_count_cache.invalidate_all();
+const STATS_DIRTY: usize = 1;
+const STATS_REFRESH_RUNNING: usize = 2;
+
+pub(crate) fn invalidate_admin_stats(state: &AppState) {
+    let refresh = &state.scraper.runtime.stats_refresh;
+    if refresh.fetch_or(STATS_DIRTY | STATS_REFRESH_RUNNING, Ordering::AcqRel)
+        & STATS_REFRESH_RUNNING != 0
+    {
+        return;
+    }
+
+    let refresh = Arc::clone(refresh);
+    let db = state.db.clone();
+    let admin_stats = state.caches.admin_stats_cache.clone();
+    let view_options = state.caches.smart_view_options_cache.clone();
+    let view_counts = state.caches.vlib_count_cache.clone();
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_secs(5)).await;
+            refresh.fetch_and(!STATS_DIRTY, Ordering::AcqRel);
+            if let Err(err) = sqlx::query("SELECT refresh_stats_snapshot()").execute(&db).await {
+                error!("刷新刮削统计快照失败: {err:#}");
+            }
+            admin_stats.invalidate_all();
+            view_options.invalidate_all();
+            view_counts.invalidate_all();
+            if refresh.compare_exchange(STATS_REFRESH_RUNNING, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                break;
+            }
+        }
+    });
+}
+
+#[derive(Default)]
+struct LibraryChanges {
+    works: HashSet<i64>,
+    libraries: HashSet<&'static str>,
 }
 
 fn broadcast_verified_work(state: &AppState, work_id: i64, category: &str) {
@@ -22,17 +51,39 @@ fn broadcast_verified_work(state: &AppState, work_id: i64, category: &str) {
         "综艺" | "variety" => "lib_variety",
         _ => return,
     };
-    state.session_hub.broadcast(
-        None,
-        "LibraryChanged",
-        serde_json::json!({
-            "ItemsAdded": [format!("work_{work_id}")], "ItemsUpdated": [format!("work_{work_id}")],
-            "ItemsRemoved": [], "FoldersAddedTo": [library], "FoldersRemovedFrom": []
-        }),
-    );
+    let buffer = &state.scraper.runtime.library_changes;
+    {
+        let mut pending = buffer.lock().unwrap_or_else(|err| err.into_inner());
+        let scheduled = pending.is_some();
+        let changes = pending.get_or_insert_with(LibraryChanges::default);
+        changes.works.insert(work_id);
+        changes.libraries.insert(library);
+        if scheduled {
+            return;
+        }
+    }
+
+    let buffer = Arc::clone(buffer);
+    let hub = state.session_hub.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(15)).await;
+        let changes = buffer.lock().unwrap_or_else(|err| err.into_inner()).take();
+        if let Some(changes) = changes {
+            let items: Vec<_> = changes.works.into_iter().map(|id| format!("work_{id}")).collect();
+            hub.broadcast(
+                None,
+                "LibraryChanged",
+                serde_json::json!({
+                    "ItemsAdded": items, "ItemsUpdated": items,
+                    "ItemsRemoved": [], "FoldersAddedTo": changes.libraries, "FoldersRemovedFrom": []
+                }),
+            );
+        }
+    });
 }
 
 use crate::state::{AppState, ScrapeTask};
+use crate::sync::{FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE};
 use anyhow::Result;
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use std::{
@@ -110,10 +161,12 @@ pub struct ScrapeTaskRecord {
 #[derive(Default)]
 pub struct ScrapeRuntime {
     active: AtomicUsize,
+    stats_refresh: Arc<AtomicUsize>,
+    library_changes: Arc<std::sync::Mutex<Option<LibraryChanges>>>,
+    reusable_works: ReusableWorks,
     manual_sweep: AtomicBool,
     paused: AtomicBool,
     auto_suppressed: AtomicBool,
-    missing_season_scan_clean: AtomicBool,
     last_finished_unix: AtomicI64,
     batch_total: AtomicUsize,
     batch_done: AtomicUsize,
@@ -171,13 +224,11 @@ impl ScrapeRuntime {
 
     pub fn request_sweep(&self) {
         self.auto_suppressed.store(false, Ordering::SeqCst);
-        self.missing_season_scan_clean.store(false, Ordering::Relaxed);
         self.manual_sweep.store(true, Ordering::Relaxed);
         self.wake.notify_one();
     }
 
     pub fn notify_wake(&self) {
-        self.missing_season_scan_clean.store(false, Ordering::Relaxed);
         self.wake.notify_one();
     }
 
@@ -555,10 +606,12 @@ pub fn spawn_scrape_worker(
             };
             let result = match task {
                 ScrapeTask::Folder(fid) => {
-                    scrape_single_folder_with_mode(&state, fid, priority).await
+                    // 同步和管理端批量匹配共用队列，目录入队只提高匹配优先级。
+                    scrape_single_folder_with_mode(&state, fid, false).await
                 }
                 ScrapeTask::WorkSeasons(wid) => {
-                    scrape_work_seasons_by_id(&state, wid, priority).await
+                    let fetch_seasons = priority || state.scraper.runtime.manual_sweep.load(Ordering::Relaxed);
+                    scrape_work_by_id(&state, wid, priority, fetch_seasons).await
                 }
             };
             state
@@ -665,7 +718,7 @@ async fn fetch_next_pending_task_with_mode(
         return Ok(Some(ScrapeTask::Folder(fid)));
     }
 
-    if !has_tmdb { return Ok(None); }
+    if !has_tmdb || !manual_sweep { return Ok(None); }
 
     // 3a. 存在未刮削季（直接命中 idx_work_seasons_pending 部分索引）
     let pending_season_wid: Option<i64> = sqlx::query_scalar(
@@ -718,44 +771,31 @@ async fn fetch_next_pending_task_with_mode(
         return Ok(Some(ScrapeTask::WorkSeasons(wid)));
     }
 
-    // 3c. 补齐尚未建季记录的剧集：仅在启动后、同步有新增或手动触发时扫描一次，扫空即标记 clean 避免反复全表扫
-    if manual_sweep
-        || !state
-            .scraper
-            .runtime
-            .missing_season_scan_clean
-            .load(Ordering::Relaxed)
-    {
-        let missing_season_wid: Option<i64> = sqlx::query_scalar(
-            r#"
-            SELECT w.id
-            FROM media_works w
-            WHERE w.media_type = 'tv'
-              AND w.tmdb_id IS NOT NULL
-              AND EXISTS (
-                  SELECT 1 FROM sync_files sf
-                  JOIN sync_folders f ON f.id = sf.folder_id
-                  WHERE f.work_id = w.id AND f.is_ignored = FALSE
-                    AND NOT EXISTS (
-                        SELECT 1 FROM work_seasons ws
-                        WHERE ws.work_id = w.id
-                          AND ws.season_number = CASE WHEN sf.is_special AND NOT sf.manual_override THEN 0 ELSE sf.season_number END
-                    )
-              )
-            ORDER BY w.id DESC
-            LIMIT 1
-            "#,
-        )
-        .fetch_optional(&state.db)
-        .await?;
-        if let Some(wid) = missing_season_wid {
-            return Ok(Some(ScrapeTask::WorkSeasons(wid)));
-        }
-        state
-            .scraper
-            .runtime
-            .missing_season_scan_clean
-            .store(true, Ordering::Relaxed);
+    // 3c. 手动扫库时补齐尚未建季的作品。
+    let missing_season_wid: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT w.id
+        FROM media_works w
+        WHERE w.media_type = 'tv'
+          AND w.tmdb_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM sync_files sf
+              JOIN sync_folders f ON f.id = sf.folder_id
+              WHERE f.work_id = w.id AND f.is_ignored = FALSE
+                AND NOT EXISTS (
+                    SELECT 1 FROM work_seasons ws
+                    WHERE ws.work_id = w.id
+                      AND ws.season_number = CASE WHEN (sf.flags & 1) <> 0 AND (sf.flags & 2) = 0 THEN 0 ELSE sf.season_number END
+                )
+          )
+        ORDER BY w.id DESC
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(wid) = missing_season_wid {
+        return Ok(Some(ScrapeTask::WorkSeasons(wid)));
     }
 
     Ok(None)
@@ -774,6 +814,9 @@ fn titles_similar(local_title: &str, tmdb_title: &str, tmdb_orig: Option<&str>) 
         return true;
     }
 
+    let mut chars_a: Vec<char> = a.chars().collect();
+    chars_a.sort_unstable();
+    chars_a.dedup();
     for cand_raw in std::iter::once(tmdb_title).chain(tmdb_orig) {
         let b = normalize_for_match(cand_raw);
         if b.is_empty() {
@@ -782,10 +825,22 @@ fn titles_similar(local_title: &str, tmdb_title: &str, tmdb_orig: Option<&str>) 
         if a.contains(&b) || b.contains(&a) {
             return true;
         }
-        let set_a: HashSet<char> = a.chars().collect();
-        let set_b: HashSet<char> = b.chars().collect();
-        let common = set_a.intersection(&set_b).count();
-        let min_len = set_a.len().min(set_b.len()).max(1);
+        let mut chars_b: Vec<char> = b.chars().collect();
+        chars_b.sort_unstable();
+        chars_b.dedup();
+        let (mut left, mut right, mut common) = (0, 0, 0);
+        while left < chars_a.len() && right < chars_b.len() {
+            match chars_a[left].cmp(&chars_b[right]) {
+                std::cmp::Ordering::Less => left += 1,
+                std::cmp::Ordering::Greater => right += 1,
+                std::cmp::Ordering::Equal => {
+                    left += 1;
+                    right += 1;
+                    common += 1;
+                }
+            }
+        }
+        let min_len = chars_a.len().min(chars_b.len()).max(1);
         if (common as f64 / min_len as f64) >= 0.45 {
             return true;
         }
@@ -872,32 +927,32 @@ async fn upsert_media_work(
     meta: &ScrapedMetadata,
     mode: WorkUpsertMode,
 ) -> Result<i64> {
-    let previous_images: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT poster_path, backdrop_path FROM media_works WHERE tmdb_id = $1 AND media_type = $2",
+    let mut tx = state.db.begin().await?;
+    let previous: Option<(Option<String>, Option<String>, String, Option<String>, Option<i32>)> = sqlx::query_as(
+        "SELECT poster_path, backdrop_path, title, original_title, year FROM media_works WHERE tmdb_id = $1 AND media_type = $2 FOR NO KEY UPDATE",
     )
     .bind(meta.tmdb_id)
     .bind(&meta.media_type)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?;
-    let image_metadata_changed = previous_images
+    let image_metadata_changed = previous
         .as_ref()
-        .map(|(poster, backdrop)| poster != &meta.poster_path || backdrop != &meta.backdrop_path)
+        .map(|(poster, backdrop, ..)| poster != &meta.poster_path || backdrop != &meta.backdrop_path)
         .unwrap_or(meta.poster_path.is_some() || meta.backdrop_path.is_some());
     let extra_json = serde_json::to_value(&meta.extra)?;
-    let wid: i64 = sqlx::query_scalar(
+    let work: IndexedWork = sqlx::query_as(
         r#"
         INSERT INTO media_works (
-            media_type, tmdb_id, title, original_title, year, premiered_at, overview,
+            media_type, tmdb_id, title, original_title, year, premiered_at,
             rating, poster_path, backdrop_path, countries, networks, genres, category,
-            tmdb_metadata, metadata_version, metadata_fetched_at
+            metadata_version, metadata_fetched_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 2, NOW())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 2, NOW())
         ON CONFLICT (tmdb_id, media_type) WHERE tmdb_id IS NOT NULL DO UPDATE SET
             title = CASE WHEN media_works.is_locked THEN media_works.title ELSE EXCLUDED.title END,
             original_title = CASE WHEN media_works.is_locked THEN media_works.original_title ELSE EXCLUDED.original_title END,
             year = CASE WHEN media_works.is_locked THEN media_works.year ELSE COALESCE(EXCLUDED.year, media_works.year) END,
             premiered_at = CASE WHEN media_works.is_locked THEN media_works.premiered_at ELSE EXCLUDED.premiered_at END,
-            overview = CASE WHEN media_works.is_locked THEN media_works.overview ELSE EXCLUDED.overview END,
             rating = CASE WHEN media_works.is_locked THEN media_works.rating ELSE EXCLUDED.rating END,
             poster_path = CASE WHEN media_works.is_locked THEN media_works.poster_path ELSE EXCLUDED.poster_path END,
             backdrop_path = CASE WHEN media_works.is_locked THEN media_works.backdrop_path ELSE EXCLUDED.backdrop_path END,
@@ -905,14 +960,13 @@ async fn upsert_media_work(
             networks = CASE WHEN media_works.is_locked THEN media_works.networks ELSE EXCLUDED.networks END,
             genres = CASE WHEN media_works.is_locked THEN media_works.genres ELSE EXCLUDED.genres END,
             category = CASE WHEN media_works.is_locked THEN media_works.category ELSE EXCLUDED.category END,
-            tmdb_metadata = EXCLUDED.tmdb_metadata,
             metadata_version = 2,
             metadata_fetched_at = NOW(),
             metadata_refresh_requested = FALSE,
             metadata_retry_count = 0,
             metadata_retry_at = NULL,
-            updated_at = CASE WHEN $16 THEN NOW() ELSE media_works.updated_at END
-        RETURNING id
+            updated_at = CASE WHEN $14 THEN NOW() ELSE media_works.updated_at END
+        RETURNING id, metadata_source, category, title, original_title, year
         "#,
     )
     .bind(&meta.media_type)
@@ -921,7 +975,6 @@ async fn upsert_media_work(
     .bind(&meta.original_title)
     .bind(meta.year)
     .bind(&meta.premiered_at)
-    .bind(&meta.overview)
     .bind(meta.rating)
     .bind(&meta.poster_path)
     .bind(&meta.backdrop_path)
@@ -929,10 +982,30 @@ async fn upsert_media_work(
     .bind(&meta.networks)
     .bind(&meta.genres)
     .bind(&meta.category)
-    .bind(extra_json)
     .bind(mode.touches_updated_at())
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+    let wid = work.id;
+    sqlx::query(
+        "INSERT INTO media_work_details (work_id, overview, tmdb_metadata)
+         SELECT id, CASE WHEN is_locked THEN NULL ELSE $2 END, $3::jsonb
+         FROM media_works WHERE id = $1
+         ON CONFLICT (work_id) DO UPDATE SET
+           overview = CASE WHEN (SELECT is_locked FROM media_works WHERE id = $1)
+                           THEN media_work_details.overview ELSE EXCLUDED.overview END,
+           tmdb_metadata = EXCLUDED.tmdb_metadata",
+    )
+    .bind(wid)
+    .bind(&meta.overview)
+    .bind(extra_json)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if let Some((_, _, title, original_title, year)) = previous {
+        invalidate_reusable_titles(state, &meta.media_type, year, &title, original_title.as_deref()).await;
+    }
+    invalidate_reusable_titles(state, &meta.media_type, work.year, &work.title, work.original_title.as_deref()).await;
+    state.scraper.runtime.reusable_works.by_tmdb.insert((meta.media_type.clone(), meta.tmdb_id), work).await;
 
     if image_metadata_changed {
         invalidate_work_image_meta(&state.caches.image_meta_cache, wid).await;
@@ -962,7 +1035,7 @@ async fn scrape_single_folder_inner(
 ) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
     let row: Option<PendingFolderRow> = sqlx::query_as(
-        "SELECT id, root_dir, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, en_title, clean_title, year, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
+        "SELECT id, root_dir, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, en_title, clean_title, year::int AS year, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
     )
     .bind(folder_id)
     .fetch_optional(&state.db)
@@ -982,7 +1055,9 @@ async fn scrape_single_folder_inner(
 
     if folder.is_locked {
         if let Some(wid) = folder.work_id {
-            scrape_work_seasons_by_id(state, wid, is_p0).await?;
+            if is_p0 {
+                scrape_work_seasons_by_id(state, wid, true).await?;
+            }
             broadcast_verified_work(state, wid, &folder.category);
         }
         return Ok(());
@@ -990,14 +1065,16 @@ async fn scrape_single_folder_inner(
 
     if folder.scrape_state == "verified" {
         if let Some(wid) = folder.work_id {
-            scrape_work_seasons_by_id(state, wid, is_p0).await?;
+            if is_p0 {
+                scrape_work_seasons_by_id(state, wid, true).await?;
+            }
             broadcast_verified_work(state, wid, &folder.category);
             return Ok(());
         }
     }
 
     let (ep_count, max_season): (i64, i32) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT (season_number, episode_number)), COALESCE(MAX(season_number), 0) FROM sync_files WHERE folder_id = $1",
+        "SELECT COUNT(DISTINCT (season_number, episode_number)), COALESCE(MAX(season_number), 0)::int FROM sync_files WHERE folder_id = $1",
     )
     .bind(folder.id)
     .fetch_one(&state.db)
@@ -1027,10 +1104,10 @@ async fn scrape_single_folder_inner(
                     folder.year = new_year;
                 }
                 sqlx::query(
-                    "UPDATE sync_folders SET clean_title = $1, year = $2, conflict_reason = NULL WHERE id = $3",
+                    "UPDATE sync_folders SET clean_title = $1, year = $2, conflict_reason = NULL, conflict_kind = 0 WHERE id = $3",
                 )
                 .bind(&folder.clean_title)
-                .bind(folder.year)
+                .bind(folder.year.map(i16::try_from).transpose()?)
                 .bind(folder.id)
                 .execute(&state.db)
                 .await?;
@@ -1046,11 +1123,14 @@ async fn scrape_single_folder_inner(
             "泛词/结构目录名「{}」无法直接刮削，请检查目录归属或重新同步",
             folder.clean_title
         );
+        let mut tx = state.db.begin().await?;
+        let previous_work = resolver::lock_folder(&mut tx, folder.id).await?;
         sqlx::query(
             r#"
             UPDATE sync_folders SET
                 scrape_state = 'conflict',
                 conflict_reason = $1,
+                conflict_kind = 2,
                 work_id = NULL,
                 updated_at = NOW()
             WHERE id = $2
@@ -1058,9 +1138,11 @@ async fn scrape_single_folder_inner(
         )
         .bind(&conflict_reason)
         .bind(folder.id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
-        invalidate_admin_stats(state).await;
+        resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
+        tx.commit().await?;
+        invalidate_admin_stats(state);
         info!(
             "⚠️ [Scraper] 拦截泛词目录 folder_id={}: {}",
             folder.id, conflict_reason
@@ -1092,14 +1174,14 @@ async fn scrape_single_folder_inner(
                 resolver::convert_local(state, folder.id, false).await?;
             } else {
                 sqlx::query(
-                    "UPDATE sync_folders SET scrape_state='no_match', conflict_reason=NULL,
+                    "UPDATE sync_folders SET scrape_state='no_match', conflict_reason=NULL,conflict_kind=0,
                      retry_count=0, next_retry_at=NULL, updated_at=NOW()
                      WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
                 )
                 .bind(folder.id)
                 .execute(&state.db)
                 .await?;
-                invalidate_admin_stats(state).await;
+                invalidate_admin_stats(state);
             }
             debug!(
                 "命中 no_match 缓存，跳过外部请求 folder_id={} cached_year={cached_year:?}",
@@ -1110,11 +1192,11 @@ async fn scrape_single_folder_inner(
     }
 
     match resolve_folder(state, &folder, effective_type, is_generic_title, ep_count, max_season).await {
-        Ok(ResolvedFolder::Work(work_id, source, category)) => {
+        Ok(ResolvedFolder::Work { id: work_id, source, category, is_tv }) => {
             let mut tx = state.db.begin().await?;
             resolver::attach(&mut tx, folder.id, work_id,
                 if source == "local" { "local_verified" } else { "verified" }, false, None).await?;
-            if source != "tmdb" && effective_type == "tv" {
+            if source != "tmdb" && is_tv {
                 resolver::seed_local_episodes(&mut tx, work_id, folder.id).await?;
             }
             // 策略 A：仅当该目录为作品带来了此前不存在的 (season_number, episode_number)（含首次入库）时，
@@ -1144,17 +1226,17 @@ async fn scrape_single_folder_inner(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            invalidate_admin_stats(state).await;
+            invalidate_admin_stats(state);
             broadcast_verified_work(state, work_id, &category);
-            if source == "tmdb" {
-                if let Err(e) = scrape_work_seasons_by_id(state, work_id, is_p0).await {
+            if is_p0 && is_tv && source == "tmdb" {
+                if let Err(e) = scrape_work_seasons_by_id(state, work_id, true).await {
                     debug!("作品 work_id={work_id} 分集或刷新异常: {e:#}");
                 }
             }
         }
         Ok(ResolvedFolder::External(detail)) => {
             let id = resolver::store_detail(state, folder.id, &folder.category, detail, false, false).await?;
-            invalidate_admin_stats(state).await;
+            invalidate_admin_stats(state);
             broadcast_verified_work(state, id, &folder.category);
         }
         Ok(ResolvedFolder::NoMatch) => {
@@ -1171,17 +1253,19 @@ async fn scrape_single_folder_inner(
                 tx.commit().await?;
                 resolver::convert_local(state, folder.id, false).await?;
             } else {
+                let previous_work = resolver::lock_folder(&mut tx, folder.id).await?;
                 sqlx::query(
-                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',conflict_reason=NULL,
+                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',conflict_reason=NULL,conflict_kind=0,
                      retry_count=0,next_retry_at=NULL,updated_at=NOW()
                      WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
                 ).bind(folder.id).execute(&mut *tx).await?;
+                resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
                 tx.commit().await?;
-                invalidate_admin_stats(state).await;
+                invalidate_admin_stats(state);
             }
         }
         Err(e) => {
-            let next_retry = folder.retry_count + 1;
+            let next_retry = folder.retry_count.saturating_add(1);
             let backoff_hours = match next_retry {
                 1 => 24,
                 2 => 72,
@@ -1191,7 +1275,7 @@ async fn scrape_single_folder_inner(
             let fail_reason: String = format!("{:#}", e).chars().take(500).collect();
 
             sqlx::query(
-                "UPDATE sync_folders SET scrape_state = 'failed', conflict_reason = $1, retry_count = $2, next_retry_at = $3, updated_at = NOW() WHERE id = $4 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
+                "UPDATE sync_folders SET scrape_state = 'failed', conflict_reason = $1, conflict_kind = 0, retry_count = $2, next_retry_at = $3, updated_at = NOW() WHERE id = $4 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
             )
             .bind(&fail_reason)
             .bind(next_retry)
@@ -1199,7 +1283,7 @@ async fn scrape_single_folder_inner(
             .bind(folder.id)
             .execute(&state.db)
             .await?;
-            invalidate_admin_stats(state).await;
+            invalidate_admin_stats(state);
             return Err(e);
         }
     }
@@ -1219,12 +1303,107 @@ fn no_match_key(folder: &PendingFolderRow) -> String {
 }
 
 enum ResolvedFolder {
-    Work(i64, String, String),
+    Work { id: i64, source: String, category: String, is_tv: bool },
     External(resolver::ExternalDetail),
     NoMatch,
 }
 
-type ReusableWork = (i64, String, String);
+#[derive(Clone, sqlx::FromRow)]
+struct IndexedWork {
+    id: i64,
+    metadata_source: String,
+    category: String,
+    title: String,
+    original_title: Option<String>,
+    year: Option<i32>,
+}
+
+impl IndexedWork {
+    fn into_resolution(self, media_type: &str) -> ResolvedFolder {
+        ResolvedFolder::Work {
+            id: self.id, source: self.metadata_source, category: self.category, is_tv: media_type == "tv",
+        }
+    }
+}
+
+type TitleKey = (String, Option<i32>, String);
+
+struct ReusableWorks {
+    by_tmdb: moka::future::Cache<(String, i32), IndexedWork>,
+    by_title: moka::future::Cache<TitleKey, Vec<IndexedWork>>,
+}
+
+impl Default for ReusableWorks {
+    fn default() -> Self {
+        Self {
+            by_tmdb: moka::future::Cache::builder()
+                .max_capacity(8192).time_to_live(Duration::from_secs(60)).build(),
+            by_title: moka::future::Cache::builder()
+                .max_capacity(16384).time_to_live(Duration::from_secs(60)).build(),
+        }
+    }
+}
+
+fn reusable_title_key(kind: &str, year: Option<i32>, title: &str) -> TitleKey {
+    (kind.to_owned(), year, title.to_lowercase())
+}
+
+async fn invalidate_reusable_titles(
+    state: &AppState, kind: &str, year: Option<i32>, title: &str, original_title: Option<&str>,
+) {
+    let cache = &state.scraper.runtime.reusable_works.by_title;
+    for name in std::iter::once(title).chain(original_title) {
+        cache.invalidate(&reusable_title_key(kind, year, name)).await;
+    }
+}
+
+async fn reusable_by_tmdb(state: &AppState, kind: &str, tmdb_id: i32) -> Result<Option<IndexedWork>> {
+    let cache = &state.scraper.runtime.reusable_works.by_tmdb;
+    let key = (kind.to_owned(), tmdb_id);
+    if let Some(work) = cache.get(&key).await {
+        return Ok(Some(work));
+    }
+
+    let work = sqlx::query_as::<_, IndexedWork>(
+        "SELECT id, metadata_source, category, title, original_title, year FROM media_works
+         WHERE tmdb_id = $1 AND media_type = $2",
+    ).bind(tmdb_id).bind(kind).fetch_optional(&state.db).await?;
+    if let Some(work) = &work {
+        cache.insert(key, work.clone()).await;
+    }
+    Ok(work)
+}
+
+async fn reusable_by_title(state: &AppState, kind: &str, year: Option<i32>, title: &str) -> Result<Vec<IndexedWork>> {
+    let cache = &state.scraper.runtime.reusable_works.by_title;
+    let key = reusable_title_key(kind, year, title);
+    if let Some(works) = cache.get(&key).await {
+        return Ok(works);
+    }
+
+    let year_filter = if year.is_some() { "year = $3" } else { "year IS NULL" };
+    // 两个分支分别使用 title 和 original_title 的表达式索引。
+    let sql = format!(
+        "(SELECT id, metadata_source, category, title, original_title, year FROM media_works
+          WHERE media_type = $1 AND {year_filter} AND metadata_source <> 'local' AND lower(title) = lower($2)
+          LIMIT 2)
+         UNION
+         (SELECT id, metadata_source, category, title, original_title, year FROM media_works
+          WHERE media_type = $1 AND {year_filter} AND metadata_source <> 'local'
+            AND original_title IS NOT NULL AND lower(original_title) = lower($2)
+          LIMIT 2)
+         LIMIT 2"
+    );
+    let mut query = sqlx::query_as::<_, IndexedWork>(&sql).bind(kind).bind(title);
+    if let Some(year) = year {
+        query = query.bind(year);
+    }
+    let works = query.fetch_all(&state.db).await?;
+    if !works.is_empty() {
+        cache.insert(key, works.clone()).await;
+    }
+    Ok(works)
+}
 
 async fn resolve_folder(
     state: &AppState, folder: &PendingFolderRow, kind: &str, generic: bool,
@@ -1235,36 +1414,43 @@ async fn resolve_folder(
         titles.push(en);
     }
 
-    let local: Vec<(i64, String, String, String, Option<String>, Option<i32>)> = sqlx::query_as(
-        "SELECT id,metadata_source,category,title,original_title,year FROM media_works
-         WHERE media_type=$1
-         AND (id=$2 OR ($3::int IS NOT NULL AND tmdb_id=$3
-                 AND ($4::int IS NULL OR year IS NULL OR abs(year::bigint-$4) <= 2))
-              OR ($3::int IS NULL AND NOT $7 AND year IS NOT DISTINCT FROM $4
-                 AND metadata_source <> 'local'
-                 AND (lower(title) IN (lower($5),lower($6)) OR lower(original_title) IN (lower($5),lower($6)))))
-         ORDER BY CASE WHEN id=$2 THEN 0 WHEN tmdb_id=$3 THEN 1 ELSE 2 END, id LIMIT 2",
-    ).bind(kind).bind(folder.work_id).bind(folder.parsed_tmdb_id).bind(folder.year)
-        .bind(&folder.clean_title).bind(folder.en_title.as_deref().filter(|s| !s.is_empty())).bind(generic)
-        .fetch_all(&state.db).await?;
-    let unambiguous = local.len() == 1 || local.first().is_some_and(|work| {
-        folder.work_id == Some(work.0) || folder.parsed_tmdb_id.is_some()
-    });
-    if unambiguous {
-        if let Some((id, source, category, title, original_title, work_year)) = local.into_iter().next() {
-            let title_ok = folder.work_id == Some(id)
-                || generic
-                || folder.parsed_tmdb_id.is_none()
-                || titles.iter().any(|t| {
+    if let Some(id) = folder.work_id {
+        let work = sqlx::query_as::<_, IndexedWork>(
+            "SELECT id, metadata_source, category, title, original_title, year FROM media_works
+             WHERE id = $1 AND media_type = $2",
+        ).bind(id).bind(kind).fetch_optional(&state.db).await?;
+        if let Some(work) = work {
+            return Ok(work.into_resolution(kind));
+        }
+    }
+
+    if let Some(id) = folder.parsed_tmdb_id {
+        if let Some(work) = reusable_by_tmdb(state, kind, id).await? {
+            if !folder.year.zip(work.year).is_some_and(|(a, b)| a.abs_diff(b) > 2)
+                && (generic || titles.iter().any(|t| {
                     verify_tmdb_match(TmdbMatch {
                         clean_title: t, local_year: folder.year, ep_count, max_season,
-                        strict_title_check: true, media_type: kind, title: &title,
-                        original_title: original_title.as_deref(), year: work_year,
+                        strict_title_check: true, media_type: kind, title: &work.title,
+                        original_title: work.original_title.as_deref(), year: work.year,
                     }).is_ok()
-                });
-            if title_ok {
-                return Ok(ResolvedFolder::Work(id, source, category));
+                }))
+            {
+                return Ok(work.into_resolution(kind));
             }
+        }
+    } else if !generic {
+        let mut matched: Option<IndexedWork> = None;
+        'titles: for title in &titles {
+            for work in reusable_by_title(state, kind, folder.year, title).await? {
+                if matched.as_ref().is_some_and(|previous| previous.id != work.id) {
+                    matched = None;
+                    break 'titles;
+                }
+                matched = Some(work);
+            }
+        }
+        if let Some(work) = matched {
+            return Ok(work.into_resolution(kind));
         }
     }
 
@@ -1350,10 +1536,8 @@ async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>
 
 async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::ExternalSearchCandidate) -> Result<Option<ResolvedFolder>> {
     let Some(id) = candidate.tmdb_id else { return Ok(None); };
-    if let Some((id, source, category)) = sqlx::query_as::<_, ReusableWork>(
-        "SELECT id,metadata_source,category FROM media_works WHERE tmdb_id=$1 AND media_type=$2",
-    ).bind(id).bind(&candidate.media_type).fetch_optional(&state.db).await? {
-        return Ok(Some(ResolvedFolder::Work(id, source, category)));
+    if let Some(work) = reusable_by_tmdb(state, &candidate.media_type, id).await? {
+        return Ok(Some(work.into_resolution(&candidate.media_type)));
     }
     match state.fetch_tmdb_by_id(id, &candidate.media_type).await {
         Ok(meta) => Ok(Some(persist_tmdb(state, meta).await?)),
@@ -1364,11 +1548,15 @@ async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::External
 
 async fn persist_tmdb(state: &AppState, meta: ScrapedMetadata) -> Result<ResolvedFolder> {
     let id = upsert_media_work(state, &meta, WorkUpsertMode::MetadataRefreshOnly).await?;
-    Ok(ResolvedFolder::Work(id, "tmdb".into(), meta.category))
+    Ok(ResolvedFolder::Work { id, source: "tmdb".into(), category: meta.category, is_tv: meta.media_type == "tv" })
 }
 
 /// 刷新正式作品（扩展元数据 + 剧集季/分集）
 pub async fn scrape_work_seasons_by_id(state: &AppState, work_id: i64, is_p0: bool) -> Result<()> {
+    scrape_work_by_id(state, work_id, is_p0, true).await
+}
+
+async fn scrape_work_by_id(state: &AppState, work_id: i64, is_p0: bool, fetch_seasons: bool) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
     let row: Option<WorkSummaryRow> = sqlx::query_as(
         "SELECT id, media_type, tmdb_id, title, year, is_locked, metadata_refresh_requested, metadata_retry_count FROM media_works WHERE id = $1",
@@ -1399,7 +1587,7 @@ pub async fn scrape_work_seasons_by_id(state: &AppState, work_id: i64, is_p0: bo
             Ok(meta) if meta.media_type == work.media_type => {
                 let _ =
                     upsert_media_work(state, &meta, WorkUpsertMode::MetadataRefreshOnly).await?;
-                invalidate_admin_stats(state).await;
+                invalidate_admin_stats(state);
             }
             Ok(meta) => {
                 let err = anyhow::anyhow!(
@@ -1439,7 +1627,7 @@ pub async fn scrape_work_seasons_by_id(state: &AppState, work_id: i64, is_p0: bo
         }
     }
 
-    if work.media_type == "tv" {
+    if fetch_seasons && work.media_type == "tv" {
         scrape_tv_seasons(state, work.id, tid, work.year, is_p0).await?;
     }
     Ok(())
@@ -1460,8 +1648,8 @@ pub async fn scrape_tv_seasons(
         INSERT INTO work_seasons (work_id, season_number, name, scrape_attempts)
         SELECT DISTINCT
             $1,
-            CASE WHEN sf.is_special AND NOT sf.manual_override THEN 0 ELSE sf.season_number END,
-            CASE WHEN sf.season_number = 0 OR (sf.is_special AND NOT sf.manual_override) THEN '特别篇' ELSE '第 ' || sf.season_number || ' 季' END,
+            CASE WHEN (sf.flags & 1) <> 0 AND (sf.flags & 2) = 0 THEN 0 ELSE sf.season_number END,
+            CASE WHEN sf.season_number = 0 OR ((sf.flags & 1) <> 0 AND (sf.flags & 2) = 0) THEN '特别篇' ELSE '第 ' || sf.season_number || ' 季' END,
             0
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
@@ -1481,8 +1669,8 @@ pub async fn scrape_tv_seasons(
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         WHERE f.work_id = $1 AND f.is_ignored = FALSE
-          AND (sf.air_date IS NULL OR sf.manual_override)
-          AND (NOT sf.is_special OR sf.manual_override OR sf.season_number=0)
+          AND (sf.air_date IS NULL OR (sf.flags & 2) <> 0)
+          AND ((sf.flags & 1) = 0 OR (sf.flags & 2) <> 0 OR sf.season_number=0)
         ON CONFLICT (work_id, season_number, episode_number) DO NOTHING
         "#,
     )
@@ -1535,6 +1723,7 @@ pub async fn scrape_tv_seasons(
     let mut specials_available = true;
 
     for (season_num, attempts) in pending_seasons {
+        let episode_season = i16::try_from(season_num)?;
         let next_attempt = (attempts.max(0) + 1).min(5);
         match state.fetch_tmdb_season(tmdb_id, season_num).await {
             Ok(Some(season_meta)) => {
@@ -1582,11 +1771,11 @@ pub async fn scrape_tv_seasons(
                     || (!has_any_air_date
                         && series_year.map(|y| y >= current_year - 1).unwrap_or(false));
 
-                let old_stills: HashMap<i32, Option<String>> = sqlx::query_as(
+                let old_stills: HashMap<i16, Option<String>> = sqlx::query_as(
                     "SELECT episode_number, still_path FROM work_episodes WHERE work_id = $1 AND season_number = $2",
                 )
                 .bind(work_id)
-                .bind(season_num)
+                .bind(episode_season)
                 .fetch_all(&state.db)
                 .await?
                 .into_iter()
@@ -1600,8 +1789,9 @@ pub async fn scrape_tv_seasons(
                 let mut incompletes = Vec::with_capacity(season_meta.episodes.len());
 
                 for ep in season_meta.episodes {
+                    let episode_number = i16::try_from(ep.episode_number)?;
                     if ep.still_path.is_some()
-                        && old_stills.get(&ep.episode_number) != Some(&ep.still_path)
+                        && old_stills.get(&episode_number) != Some(&ep.still_path)
                     {
                         updated_still_episodes.insert((season_num, ep.episode_number));
                     }
@@ -1618,12 +1808,12 @@ pub async fn scrape_tv_seasons(
                         || (ep.air_date.is_none() && season_is_ongoing);
                     let keep_incomplete = !is_complete && ep_is_recent && next_attempt < 5;
 
-                    ep_nums.push(ep.episode_number);
+                    ep_nums.push(episode_number);
                     names.push(ep.name);
                     overviews.push(ep.overview);
                     still_paths.push(ep.still_path);
                     air_dates.push(ep.air_date);
-                    runtimes.push(ep.runtime.unwrap_or(0));
+                    runtimes.push(i16::try_from(ep.runtime.unwrap_or(0))?);
                     incompletes.push(keep_incomplete);
                 }
 
@@ -1638,7 +1828,7 @@ pub async fn scrape_tv_seasons(
                             $8, $9, src.episode_number, src.name, src.overview,
                             src.still_path, src.air_date, src.runtime, src.incomplete, NOW()
                         FROM UNNEST(
-                            $1::int4[], $2::varchar[], $3::text[], $4::varchar[], $5::varchar[], $6::int4[], $7::bool[]
+                            $1::int2[], $2::varchar[], $3::text[], $4::varchar[], $5::varchar[], $6::int2[], $7::bool[]
                         ) AS src(episode_number, name, overview, still_path, air_date, runtime, incomplete)
                         ON CONFLICT (work_id, season_number, episode_number) DO UPDATE SET
                             title = COALESCE(EXCLUDED.title, work_episodes.title),
@@ -1658,7 +1848,7 @@ pub async fn scrape_tv_seasons(
                     .bind(&runtimes)
                     .bind(&incompletes)
                     .bind(work_id)
-                    .bind(season_num)
+                    .bind(episode_season)
                     .execute(&state.db)
                     .await?;
                 }
@@ -1677,7 +1867,7 @@ pub async fn scrape_tv_seasons(
                 )
                 .bind(unindexed_incomplete)
                 .bind(work_id)
-                .bind(season_num)
+                .bind(episode_season)
                 .bind(&ep_nums)
                 .execute(&state.db)
                 .await?;
@@ -1704,7 +1894,7 @@ pub async fn scrape_tv_seasons(
                     "UPDATE work_episodes SET meta_incomplete = FALSE, updated_at = NOW() WHERE work_id = $1 AND season_number = $2",
                 )
                 .bind(work_id)
-                .bind(season_num)
+                .bind(episode_season)
                 .execute(&state.db)
                 .await?;
             }
@@ -1726,7 +1916,7 @@ pub async fn scrape_tv_seasons(
                     "UPDATE work_episodes SET meta_incomplete = TRUE, updated_at = NOW() WHERE work_id = $1 AND season_number = $2 AND still_path IS NULL AND overview IS NULL",
                 )
                 .bind(work_id)
-                .bind(season_num)
+                .bind(episode_season)
                 .execute(&state.db)
                 .await?;
             }
@@ -1759,8 +1949,8 @@ pub async fn scrape_tv_seasons(
 #[derive(sqlx::FromRow)]
 struct DatedFile {
     id: i64,
-    season_number: i32,
-    episode_number: i32,
+    season_number: i16,
+    episode_number: i16,
     air_date: String,
     sub_title: Option<String>,
     is_special: bool,
@@ -1768,22 +1958,22 @@ struct DatedFile {
 
 #[derive(sqlx::FromRow)]
 struct DatedEpisode {
-    season_number: i32,
-    episode_number: i32,
+    season_number: i16,
+    episode_number: i16,
     title: Option<String>,
     air_date: Option<String>,
 }
 
 async fn align_dated_episodes(state: &AppState, work_id: i64, specials_available: bool) -> Result<()> {
     let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT id FROM media_works WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM media_works WHERE id=$1 FOR NO KEY UPDATE")
         .bind(work_id).execute(&mut *tx).await?;
     let files: Vec<DatedFile> = sqlx::query_as(
-        "SELECT sf.id,sf.season_number,sf.episode_number,sf.air_date,sf.sub_title,sf.is_special
+        "SELECT sf.id,sf.season_number,sf.episode_number,sf.air_date,sf.sub_title,(sf.flags & $2) <> 0 AS is_special
          FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
-         WHERE f.work_id=$1 AND NOT f.is_ignored AND NOT sf.manual_override AND sf.air_date IS NOT NULL
+         WHERE f.work_id=$1 AND NOT f.is_ignored AND (sf.flags & $3) = 0 AND sf.air_date IS NOT NULL
          ORDER BY sf.air_date,sf.id FOR UPDATE OF sf",
-    ).bind(work_id).fetch_all(&mut *tx).await?;
+    ).bind(work_id).bind(FLAG_IS_SPECIAL).bind(FLAG_MANUAL_OVERRIDE).fetch_all(&mut *tx).await?;
     if files.is_empty() { return Ok(()); }
     let mut episodes: Vec<DatedEpisode> = sqlx::query_as(
         "SELECT season_number,episode_number,title,air_date FROM work_episodes
@@ -1831,8 +2021,8 @@ async fn align_dated_episodes(state: &AppState, work_id: i64, specials_available
             }
         } else { continue; };
         if (file.season_number, file.episode_number) != (season, target) {
-            sqlx::query("UPDATE sync_files SET season_number=$1,episode_number=$2,updated_at=NOW() WHERE id=$3 AND NOT manual_override")
-                .bind(season).bind(target).bind(file.id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE sync_files SET season_number=$1,episode_number=$2,updated_at=NOW() WHERE id=$3 AND (flags & $4) = 0")
+                .bind(season).bind(target).bind(file.id).bind(FLAG_MANUAL_OVERRIDE).execute(&mut *tx).await?;
         }
     }
     tx.commit().await?;
@@ -1848,7 +2038,7 @@ pub async fn promote_folder_manually(
 ) -> Result<i64> {
     if let Some(tid) = tmdb_id {
         let folder_row: (String, String, Option<i32>) = sqlx::query_as(
-            "SELECT inferred_media_type, clean_title, year FROM sync_folders WHERE id = $1",
+            "SELECT inferred_media_type, clean_title, year::int FROM sync_folders WHERE id = $1",
         )
         .bind(folder_id)
         .fetch_one(&state.db)
@@ -1860,27 +2050,12 @@ pub async fn promote_folder_manually(
             .await?;
         let work_id = upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?;
 
-        sqlx::query(
-            r#"
-            UPDATE sync_folders SET
-                work_id = $1,
-                parsed_tmdb_id = $2,
-                scrape_state = 'verified',
-                conflict_reason = NULL,
-                is_locked = TRUE,
-                retry_count = 0,
-                next_retry_at = NULL,
-                updated_at = NOW()
-            WHERE id = $3
-            "#,
-        )
-        .bind(work_id)
-        .bind(tid)
-        .bind(folder_id)
-        .execute(&state.db)
-        .await?;
+        let mut tx = state.db.begin().await?;
+        resolver::attach(&mut tx, folder_id, work_id, "verified", true, Some(tid)).await?;
+        tx.commit().await?;
+        broadcast_verified_work(state, work_id, &meta.category);
 
-        invalidate_admin_stats(state).await;
+        invalidate_admin_stats(state);
         if meta.media_type == "tv" {
             let _ = scrape_tv_seasons(state, work_id, tid, meta.year.or(folder_row.2), true).await;
         }

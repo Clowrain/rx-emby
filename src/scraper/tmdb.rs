@@ -433,7 +433,7 @@ impl AppState {
             m.extra.genre_ids = genre_ids;
             m.extra.spoken_language_codes = extract_spoken_languages(&m.spoken_languages);
             if let Some(kw) = m.keywords {
-                m.extra.keyword_items = kw.keywords;
+                m.extra.keyword_items = kw.keywords.into_iter().take(25).collect();
             }
             if let Some(cr) = m.credits {
                 m.extra.directors = extract_directors(&cr.crew, &[]);
@@ -482,7 +482,7 @@ impl AppState {
             t.extra.genre_ids = genre_ids;
             t.extra.spoken_language_codes = extract_spoken_languages(&t.spoken_languages);
             if let Some(kw) = t.keywords {
-                t.extra.keyword_items = kw.results;
+                t.extra.keyword_items = kw.results.into_iter().take(25).collect();
             }
             let crew = t
                 .aggregate_credits

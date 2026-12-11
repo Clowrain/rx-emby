@@ -1,5 +1,5 @@
 use super::{bangumi, douban, normalize_for_match, upsert_media_work, WorkUpsertMode};
-use crate::state::AppState;
+use crate::{state::AppState, sync::{FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE}};
 use anyhow::{ensure, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 
@@ -178,7 +178,7 @@ pub async fn bind_folder_to_external(
         }
         store_detail(state, folder_id, &category, detail, true, remember_rule).await?
     };
-    super::invalidate_admin_stats(state).await;
+    super::invalidate_admin_stats(state);
     super::broadcast_verified_work(state, id, &category);
     Ok(id)
 }
@@ -207,7 +207,7 @@ pub(super) fn local_external_id(root_dir: &str) -> String {
 pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool) -> Result<i64> {
     let mut tx = state.db.begin().await?;
     let (kind, title, year, category, root_dir): (String, String, Option<i32>, String, String) = sqlx::query_as(
-        "SELECT inferred_media_type, clean_title, year, category, root_dir FROM sync_folders WHERE id=$1 FOR UPDATE",
+        "SELECT inferred_media_type, clean_title, year::int, category, root_dir FROM sync_folders WHERE id=$1 FOR UPDATE",
     ).bind(folder_id).fetch_one(&mut *tx).await?;
     let id = sqlx::query_scalar(
         "INSERT INTO media_works (media_type,title,year,category,metadata_source,external_id,metadata_version,metadata_fetched_at)
@@ -216,13 +216,17 @@ pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool
          RETURNING id",
     ).bind(&kind).bind(title).bind(year).bind(&category).bind(local_external_id(&root_dir))
         .fetch_one(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO media_work_details (work_id, overview, tmdb_metadata)
+         VALUES ($1, NULL, '{}') ON CONFLICT (work_id) DO NOTHING",
+    ).bind(id).execute(&mut *tx).await?;
     attach(&mut tx, folder_id, id, "local_verified", manual, None).await?;
     if kind == "tv" {
         seed_local_episodes(&mut tx, id, folder_id).await?;
     }
     tx.commit().await?;
     state.caches.metadata_tag_map_cache.invalidate_all();
-    super::invalidate_admin_stats(state).await;
+    super::invalidate_admin_stats(state);
     super::broadcast_verified_work(state, id, &category);
     Ok(id)
 }
@@ -236,21 +240,31 @@ pub(super) async fn store_detail(
     remember_rule: bool,
 ) -> Result<i64> {
     let mut tx = state.db.begin().await?;
+    lock_folder(&mut tx, folder_id).await?;
     let c = detail.candidate;
-    let id = sqlx::query_scalar(
-        "INSERT INTO media_works (metadata_source,external_id,media_type,title,original_title,year,overview,poster_path,rating,countries,genres,category,metadata_version,metadata_fetched_at)
-         VALUES ($1,$2,$3,LEFT($4,255),LEFT($5,255),$6,$7,$8,$9,$10,$11,$12,2,NOW())
+    let (id, kind, year, title, original_title): (i64, String, Option<i32>, String, Option<String>) = sqlx::query_as(
+        "INSERT INTO media_works (metadata_source,external_id,media_type,title,original_title,year,poster_path,rating,countries,genres,category,metadata_version,metadata_fetched_at)
+         VALUES ($1,$2,$3,LEFT($4,255),LEFT($5,255),$6,$7,$8,$9,$10,$11,2,NOW())
          ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET external_id=EXCLUDED.external_id, updated_at=NOW()
-         RETURNING id",
+         RETURNING id, media_type, year, title, original_title",
     ).bind(c.source).bind(c.external_id).bind(&c.media_type).bind(c.title).bind(c.original_title).bind(c.year)
-        .bind(c.overview).bind(c.poster_path.filter(|p| p.chars().count() <= 255)).bind(c.rating.unwrap_or_default())
+        .bind(c.poster_path.filter(|p| p.chars().count() <= 255)).bind(c.rating.unwrap_or_default())
         .bind(detail.countries).bind(detail.genres).bind(category).fetch_one(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO media_work_details (work_id, overview, tmdb_metadata)
+         SELECT id, CASE WHEN is_locked THEN NULL ELSE $2 END, '{}'
+         FROM media_works WHERE id = $1
+         ON CONFLICT (work_id) DO UPDATE SET overview = EXCLUDED.overview
+         WHERE NOT (SELECT is_locked FROM media_works WHERE id = $1)
+           AND media_work_details.overview IS DISTINCT FROM EXCLUDED.overview",
+    ).bind(id).bind(c.overview).execute(&mut *tx).await?;
     attach(&mut tx, folder_id, id, "verified", manual, None).await?;
     if c.media_type == "tv" {
         seed_local_episodes(&mut tx, id, folder_id).await?;
     }
     remember(&mut tx, folder_id, id, remember_rule).await?;
     tx.commit().await?;
+    super::invalidate_reusable_titles(state, &kind, year, &title, original_title.as_deref()).await;
     state.caches.metadata_tag_map_cache.invalidate_all();
     Ok(id)
 }
@@ -263,13 +277,57 @@ pub(super) async fn attach(
     manual: bool,
     tmdb_id: Option<i32>,
 ) -> Result<()> {
+    let previous_work = lock_folder(tx, folder_id).await?;
     let result = sqlx::query(
         "UPDATE sync_folders SET work_id=$1,scrape_state=$2,is_locked=is_locked OR $3,
            parsed_tmdb_id=CASE WHEN $3 THEN $4 ELSE parsed_tmdb_id END,
-           conflict_reason=NULL,retry_count=0,next_retry_at=NULL,updated_at=NOW()
+           conflict_reason=NULL,conflict_kind=0,retry_count=0,next_retry_at=NULL,updated_at=NOW()
          WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')))",
     ).bind(work_id).bind(status).bind(manual).bind(tmdb_id).bind(folder_id).execute(&mut **tx).await?;
     ensure!(result.rows_affected() == 1, "目录不存在或已由其他操作处理");
+    refresh_work_counts(tx, &[Some(work_id), previous_work]).await
+}
+
+pub(super) async fn lock_folder(
+    tx: &mut Transaction<'_, Postgres>,
+    folder_id: i64,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar("SELECT work_id FROM sync_folders WHERE id = $1 FOR UPDATE")
+        .bind(folder_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten())
+}
+
+pub(super) async fn refresh_work_counts(
+    tx: &mut Transaction<'_, Postgres>,
+    work_ids: &[Option<i64>],
+) -> Result<()> {
+    let ids: Vec<i64> = work_ids.iter().filter_map(|&id| id).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // 同一作品的目录可并发绑定。加锁后再读聚合，确保读到先提交的绑定。
+    sqlx::query("SELECT id FROM media_works WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(&ids).execute(&mut **tx).await?;
+    sqlx::query(
+        "WITH counts AS (
+             SELECT w.id,
+                    (SELECT count(*)::int FROM sync_folders f
+                     WHERE f.work_id = w.id AND NOT f.is_ignored) AS folders,
+                    (SELECT COALESCE(sum(f.file_count), 0)::int FROM sync_folders f
+                     WHERE f.work_id = w.id AND NOT f.is_ignored) AS files,
+                    (SELECT COALESCE(bit_or(sf.version_flags), 0) FROM sync_folders f
+                     JOIN sync_files sf ON sf.folder_id = f.id
+                     WHERE f.work_id = w.id AND NOT f.is_ignored) AS version_flags
+             FROM media_works w WHERE w.id = ANY($1)
+         )
+         UPDATE media_works w
+         SET active_folder_count = c.folders, active_file_count = c.files, version_flags = c.version_flags
+         FROM counts c
+         WHERE w.id = c.id AND (w.active_folder_count, w.active_file_count, w.version_flags)
+             IS DISTINCT FROM (c.folders, c.files, c.version_flags)",
+    ).bind(&ids).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -279,8 +337,8 @@ pub(super) async fn seed_local_episodes(
     folder_id: i64,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE sync_files SET season_number=0 WHERE folder_id=$1 AND is_special AND NOT manual_override AND season_number<>0",
-    ).bind(folder_id).execute(&mut **tx).await?;
+        "UPDATE sync_files SET season_number=0 WHERE folder_id=$1 AND (flags & $2) <> 0 AND (flags & $3) = 0 AND season_number<>0",
+    ).bind(folder_id).bind(FLAG_IS_SPECIAL).bind(FLAG_MANUAL_OVERRIDE).execute(&mut **tx).await?;
     sqlx::query(
         "INSERT INTO work_seasons (work_id,season_number,name,scrape_attempts)
          SELECT DISTINCT $1,season_number,CASE WHEN season_number=0 THEN '特别篇' ELSE '第 '||season_number||' 季' END,-1
@@ -324,7 +382,7 @@ async fn remember(
 
 pub async fn cleanup_orphan_media_works(db: &PgPool) -> Result<i64> {
     let result = sqlx::query(
-        "DELETE FROM media_works w WHERE NOT w.is_locked
+        "DELETE FROM media_works w WHERE NOT w.is_locked AND w.active_folder_count = 0
           AND NOT EXISTS (SELECT 1 FROM sync_folders WHERE work_id=w.id)
           AND NOT EXISTS (SELECT 1 FROM recognition_cache WHERE work_id=w.id)
           AND NOT EXISTS (SELECT 1 FROM play_histories WHERE work_id=w.id)

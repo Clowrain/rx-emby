@@ -34,6 +34,7 @@ function statusBadgeText(item) {
           width="300"
           height="450"
           loading="lazy"
+          decoding="async"
           class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
         />
         <div v-else class="px-4 text-center space-y-2">

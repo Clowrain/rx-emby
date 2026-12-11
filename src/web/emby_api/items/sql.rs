@@ -28,14 +28,14 @@ pub(super) use crate::state::MediaListRow;
 
 /// 动态 SQL 构建器：只拼接实际需要的谓词，绑定值与 `$N` 编号严格一一对应，
 /// 避免 `($1 IS NULL OR ...)` 泛化谓词阻断 PostgreSQL 最优查询计划
-pub(in crate::web::emby_api) struct DynSql {
-    pub(in crate::web::emby_api) sql: String,
-    pub(in crate::web::emby_api) args: PgArguments,
+pub(in crate::web) struct DynSql {
+    pub(in crate::web) sql: String,
+    pub(in crate::web) args: PgArguments,
     pub(in crate::web::emby_api) n: usize,
 }
 
 impl DynSql {
-    pub(in crate::web::emby_api) fn new(initial: &str) -> Self {
+    pub(in crate::web) fn new(initial: &str) -> Self {
         Self {
             sql: initial.to_string(),
             args: PgArguments::default(),
@@ -43,7 +43,7 @@ impl DynSql {
         }
     }
 
-    pub(in crate::web::emby_api) fn push(&mut self, sql: &str) {
+    pub(in crate::web) fn push(&mut self, sql: &str) {
         self.sql.push_str(sql);
     }
 
@@ -53,7 +53,7 @@ impl DynSql {
     }
 
     /// 绑定一个值并返回其 `$N` 占位符；可在谓词文本中重复引用同一占位符
-    pub(in crate::web::emby_api) fn bind<T>(
+    pub(in crate::web) fn bind<T>(
         &mut self,
         value: T,
     ) -> Result<String, (StatusCode, String)>
@@ -68,7 +68,7 @@ impl DynSql {
     }
 
     /// 追加分页参数，沿用查询当前的占位符编号。
-    pub(in crate::web::emby_api) fn push_pagination(
+    pub(in crate::web) fn push_pagination(
         &mut self,
         limit: i64,
         offset: i64,
@@ -170,9 +170,7 @@ pub(super) fn push_media_filters(
     sql: &mut DynSql,
     f: &MediaListFilters<'_>,
 ) -> Result<(), (StatusCode, String)> {
-    sql.push(
-        "EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)",
-    );
+    sql.push("m.active_folder_count > 0");
 
     if let Some(cat) = &f.category_filter {
         sql.push_bind_push(" AND m.category = ", cat.to_string(), "")?;
@@ -185,7 +183,7 @@ pub(super) fn push_media_filters(
             " AND (m.title ILIKE {pat} OR m.original_title ILIKE {pat} OR m.sort_title ILIKE {pat}"
         );
         pred.push_str(&format!(
-            " OR EXISTS (SELECT 1 FROM sync_folders sf2 WHERE sf2.work_id = m.id AND sf2.is_ignored = FALSE AND (sf2.clean_title ILIKE {pat} OR sf2.raw_folder_name ILIKE {pat}))"
+            " OR m.id IN (SELECT f.work_id FROM sync_folders f WHERE NOT f.is_ignored AND (f.clean_title ILIKE {pat} OR f.raw_folder_name ILIKE {pat}))"
         ));
         if let Some(tid) = f.search_tmdb {
             let tid_param = sql.bind(tid)?;
@@ -266,7 +264,7 @@ fn push_metadata_filters(
     let tags = split_metadata_values(f.tags);
     if !tags.is_empty() {
         let param = sql.bind(tags)?;
-        sql.push(&format!(" AND (m.tags && {param}::text[] OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'keyword_items', '[]'::jsonb)) k WHERE k->>'name' = ANY({param})))"));
+        sql.push(&format!(" AND (m.tags && {param}::text[] OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(d.tmdb_metadata->'keyword_items', '[]'::jsonb)) k WHERE k->>'name' = ANY({param})))"));
     }
     for (column, names) in [("genres", f.genre_ids), ("networks", f.studio_ids)] {
         if let Some(names) = names {
@@ -288,12 +286,12 @@ fn push_metadata_filters(
     let ratings = split_metadata_values(f.official_ratings);
     if !ratings.is_empty() {
         let param = sql.bind(ratings)?;
-        sql.push(&format!(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'certifications','[]')) c WHERE c->>'rating' = ANY({param}))"));
+        sql.push(&format!(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(d.tmdb_metadata->'certifications','[]')) c WHERE c->>'rating' = ANY({param}))"));
     }
     let persons = split_metadata_values(f.persons);
     if !persons.is_empty() {
         let param = sql.bind(persons)?;
-        sql.push(&format!(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(m.tmdb_metadata->'cast', '[]'::jsonb) || COALESCE(m.tmdb_metadata->'directors', '[]'::jsonb)) p WHERE p->>'name' = ANY({param}))"));
+        sql.push(&format!(" AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(d.tmdb_metadata->'cast', '[]'::jsonb) || COALESCE(d.tmdb_metadata->'directors', '[]'::jsonb)) p WHERE p->>'name' = ANY({param}))"));
     }
     if !split_metadata_values(f.artists).is_empty() {
         // This library currently has no music artist entities.
@@ -389,7 +387,7 @@ pub(in crate::web::emby_api) async fn ensure_media_accessible(
         SELECT w.media_type, w.tmdb_id, w.category
         FROM media_works w
         WHERE w.id = $1
-          AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)
+          AND w.active_folder_count > 0
         "#,
     )
     .bind(work_id)
@@ -420,7 +418,7 @@ pub(in crate::web::emby_api) async fn work_access_allowed(
     if categories.iter().any(|c| c == "*" || c == category) {
         return Ok(true);
     }
-    let mut sql = DynSql::new("SELECT EXISTS(SELECT 1 FROM media_works m WHERE m.id = ");
+    let mut sql = DynSql::new("SELECT EXISTS(SELECT 1 FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.id = ");
     let id = sql.bind(work_id)?;
     let mut predicates = Vec::with_capacity(scope.virtual_libraries.len());
     for library in &scope.virtual_libraries {

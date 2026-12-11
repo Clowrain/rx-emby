@@ -404,29 +404,20 @@ import {
 } from 'lucide-vue-next'
 import { adminApi } from '../api/admin'
 import { useToast, useConfirm } from '../composables/useToast'
+import { useScrapeStatus } from '../composables/useScrapeStatus'
 
 const toast = useToast()
 const confirmModal = useConfirm()
+const {
+  status: scrapeStatus,
+  refreshStatus: refreshScrapeStatus,
+  applyStatus: applyScrapeStatus
+} = useScrapeStatus()
 
 const recordTab = ref('scrape')
 const logs = ref([])
 const activeProgress = ref(null)
 const metadataStats = ref(null)
-const scrapeStatus = ref({
-  status: 'idle',
-  running: false,
-  paused: false,
-  can_resume_auto: false,
-  task_name: null,
-  current_item: null,
-  batch_total: 0,
-  batch_done: 0,
-  batch_succeeded: 0,
-  batch_failed: 0,
-  pending_remaining: 0,
-  percent: null,
-  history: []
-})
 
 const syncing = ref(false)
 const retrying = ref(false)
@@ -435,7 +426,11 @@ const busyScrapeAction = ref(null)
 const reparsing = ref(false)
 const cleaningOrphan = ref(false)
 const orphanResult = ref(null)
+
+const SYNC_POLL_MS = 2000
 let pollTimer = null
+let polling = false
+let loadPromise = null
 
 const isSyncActive = computed(() => {
   return syncing.value || activeProgress.value !== null || logs.value.some(l => l.status === 'running')
@@ -462,33 +457,33 @@ const displayedLogs = computed(() => {
   ]
 })
 
-const scrapeHistory = computed(() => scrapeStatus.value.history || [])
+const scrapeHistory = computed(() => scrapeStatus.history || [])
 
 const scrapePercent = computed(() => {
-  if (typeof scrapeStatus.value.percent === 'number') {
-    return Math.min(100, Math.max(0, scrapeStatus.value.percent))
+  if (typeof scrapeStatus.percent === 'number') {
+    return Math.min(100, Math.max(0, scrapeStatus.percent))
   }
-  if (scrapeStatus.value.batch_total > 0) {
-    return Math.round((scrapeStatus.value.batch_done / scrapeStatus.value.batch_total) * 1000) / 10
+  if (scrapeStatus.batch_total > 0) {
+    return Math.round((scrapeStatus.batch_done / scrapeStatus.batch_total) * 1000) / 10
   }
   return 0
 })
 
 const scrapeBadgeLabel = computed(() => {
-  if (scrapeStatus.value.status === 'running') return '运行中'
-  if (scrapeStatus.value.status === 'paused') return '已暂停'
-  if (scrapeStatus.value.can_resume_auto) return '已中止'
+  if (scrapeStatus.status === 'running') return '运行中'
+  if (scrapeStatus.status === 'paused') return '已暂停'
+  if (scrapeStatus.can_resume_auto) return '已中止'
   return '空闲'
 })
 
 const scrapeBadgeClass = computed(() => {
-  if (scrapeStatus.value.status === 'running') {
+  if (scrapeStatus.status === 'running') {
     return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
   }
-  if (scrapeStatus.value.status === 'paused') {
+  if (scrapeStatus.status === 'paused') {
     return 'bg-amber-500/15 text-amber-300 border-amber-500/35'
   }
-  if (scrapeStatus.value.can_resume_auto) {
+  if (scrapeStatus.can_resume_auto) {
     return 'bg-rose-500/15 text-rose-300 border-rose-500/35'
   }
   return 'bg-slate-800 text-slate-300 border-slate-700'
@@ -501,47 +496,71 @@ const metadataPercent = computed(() => {
 })
 
 async function loadAll(silent = false) {
-  try {
-    const [logData, scrapeData] = await Promise.all([
-      adminApi.listSyncLogs(),
-      adminApi.getScrapeStatus().catch(() => null)
-    ])
-    logs.value = logData.logs || []
-    activeProgress.value = logData.active_progress || logData.progress || null
-    if (logData.metadata) {
-      metadataStats.value = logData.metadata
-    }
-    if (scrapeData) {
-      scrapeStatus.value = scrapeData
-    }
-    if (activeProgress.value || logs.value.some(l => l.status === 'running')) {
-      syncing.value = true
-      ensurePolling()
-    } else {
-      syncing.value = false
-      if (scrapeStatus.value.status === 'running' || scrapeStatus.value.status === 'paused') {
+  // inFlight 守卫：轮询与手动刷新共用同一请求，避免并发叠加
+  if (loadPromise) return loadPromise
+  loadPromise = (async () => {
+    try {
+      const logData = await adminApi.listSyncLogs()
+      logs.value = logData.logs || []
+      activeProgress.value = logData.active_progress || logData.progress || null
+      if (logData.metadata) {
+        metadataStats.value = logData.metadata
+      }
+      // 刮削状态由共享单实例轮询源维护；手动刷新时顺带强制同步一次快照
+      if (!silent) await refreshScrapeStatus(true)
+      if (activeProgress.value || logs.value.some(l => l.status === 'running')) {
+        syncing.value = true
         ensurePolling()
       } else {
+        syncing.value = false
         stopPolling()
       }
+    } catch (err) {
+      if (!silent) toast.error('加载任务状态失败：' + err.message)
+    } finally {
+      loadPromise = null
     }
-  } catch (err) {
-    if (!silent) toast.error('加载任务状态失败：' + err.message)
-  }
+  })()
+  return loadPromise
+}
+
+// 串行 setTimeout 链 + 切后台暂停，卸载时彻底清理
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer)
+  pollTimer = null
+  if (!polling || document.hidden) return
+  pollTimer = setTimeout(runPoll, SYNC_POLL_MS)
+}
+
+async function runPoll() {
+  pollTimer = null
+  if (!polling || document.hidden) return
+  await loadAll(true)
+  scheduleNextPoll()
 }
 
 function ensurePolling() {
-  if (pollTimer) return
-  pollTimer = setInterval(() => {
-    loadAll(true)
-  }, 1800)
+  polling = true
+  if (!pollTimer) scheduleNextPoll()
 }
 
 function stopPolling() {
+  polling = false
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    return
+  }
+  if (polling) loadAll(true).then(scheduleNextPoll)
 }
 
 async function handlePauseScrape() {
@@ -549,7 +568,7 @@ async function handlePauseScrape() {
   busyScrapeAction.value = 'pause'
   try {
     const res = await adminApi.pauseScrapeTask()
-    scrapeStatus.value = res
+    applyScrapeStatus(res)
     toast.info(res.message || '已暂停刮削任务')
     window.dispatchEvent(new CustomEvent('rx-scrape-task-started'))
   } catch (err) {
@@ -564,9 +583,8 @@ async function handleResumeScrape() {
   busyScrapeAction.value = 'resume'
   try {
     const res = await adminApi.resumeScrapeTask()
-    scrapeStatus.value = res
+    applyScrapeStatus(res)
     toast.success(res.message || '已恢复刮削任务')
-    ensurePolling()
     window.dispatchEvent(new CustomEvent('rx-scrape-task-started'))
   } catch (err) {
     toast.error('恢复失败：' + err.message)
@@ -587,7 +605,7 @@ async function handleCancelScrape() {
   busyScrapeAction.value = 'cancel'
   try {
     const res = await adminApi.cancelScrapeTask()
-    scrapeStatus.value = res
+    applyScrapeStatus(res)
     toast.info(res.message || '已取消当前刮削队列')
     window.dispatchEvent(new CustomEvent('rx-scrape-task-started'))
   } catch (err) {
@@ -726,6 +744,14 @@ function formatDateTime(iso) {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
-onMounted(() => loadAll())
-onUnmounted(stopPolling)
+onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  loadAll()
+})
+
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  stopPolling()
+  loadPromise = null
+})
 </script>

@@ -87,9 +87,9 @@ pub(super) async fn get_search_hints(
                NULL::text AS series_title,
                NULL::int AS season_number,
                NULL::int AS episode_number
-        FROM media_works m
+        FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
         WHERE $4::boolean
-          AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+          AND m.active_folder_count > 0
           {item_search_predicate}
         "#
     ));
@@ -111,7 +111,6 @@ pub(super) async fn get_search_hints(
         Vec::new()
     };
 
-    // 文件名独立 EXISTS 保持 trigram 索引谓词可见；目录必须非忽略。
     let mut episode_sql = DynSql::new(
         r#"
         SELECT 'ep_' || we.work_id || '_' || we.season_number || '_' || we.episode_number AS item_id,
@@ -121,27 +120,19 @@ pub(super) async fn get_search_hints(
                we.still_path AS poster_path,
                m.tmdb_id,
                m.title AS series_title,
-               we.season_number,
-               we.episode_number,
+               we.season_number::int4,
+               we.episode_number::int4,
                'season_' || we.work_id || '_' || we.season_number AS season_id
         FROM work_episodes we
         JOIN media_works m ON m.id = we.work_id
+        LEFT JOIN media_work_details d ON d.work_id = m.id
         WHERE $3::boolean
-          AND (
-            ((we.title ILIKE $1 OR m.title ILIKE $1 OR m.original_title ILIKE $1 OR m.sort_title ILIKE $1)
-             AND EXISTS (
+          AND (we.title ILIKE $1 OR m.title ILIKE $1 OR m.original_title ILIKE $1 OR m.sort_title ILIKE $1)
+          AND EXISTS (
                 SELECT 1 FROM sync_files sf
                 JOIN sync_folders f ON f.id = sf.folder_id
                 WHERE f.work_id = m.id AND f.is_ignored = FALSE
                   AND sf.season_number = we.season_number AND sf.episode_number = we.episode_number
-             ))
-            OR EXISTS (
-                SELECT 1 FROM sync_files sf
-                JOIN sync_folders f ON f.id = sf.folder_id
-                WHERE f.work_id = m.id AND f.is_ignored = FALSE
-                  AND sf.season_number = we.season_number AND sf.episode_number = we.episode_number
-                  AND sf.file_name ILIKE $1
-            )
           )
         "#,
     );
@@ -235,7 +226,7 @@ fn parse_type_filter(
 
 fn main_item_search_predicate(pattern_param: &str, tmdb_param: &str) -> String {
     format!(
-        "AND (m.title ILIKE {pattern_param} OR m.original_title ILIKE {pattern_param} OR m.sort_title ILIKE {pattern_param}\n         OR ({tmdb_param}::int4 IS NOT NULL AND m.tmdb_id = {tmdb_param})\n         OR EXISTS (SELECT 1 FROM sync_folders sf2 WHERE sf2.work_id = m.id AND sf2.is_ignored = FALSE\n                    AND (sf2.clean_title ILIKE {pattern_param} OR sf2.raw_folder_name ILIKE {pattern_param})))"
+        "AND (m.title ILIKE {pattern_param} OR m.original_title ILIKE {pattern_param} OR m.sort_title ILIKE {pattern_param}\n         OR ({tmdb_param}::int4 IS NOT NULL AND m.tmdb_id = {tmdb_param})\n         OR m.id IN (SELECT f.work_id FROM sync_folders f WHERE NOT f.is_ignored AND (f.clean_title ILIKE {pattern_param} OR f.raw_folder_name ILIKE {pattern_param})))"
     )
 }
 

@@ -89,33 +89,28 @@ pub(super) fn extract_clean_alist_path(raw_url: &str) -> Option<String> {
     // 直接剥离 scheme://host，避免 Url::parse 把文件名里的 `#` 当作 URL fragment 截断
     let raw_path = if let Some((_, after_scheme)) = without_query.split_once("://") {
         let idx = after_scheme.find('/')?;
-        after_scheme[idx..].to_string()
+        &after_scheme[idx..]
     } else {
-        without_query.to_string()
+        without_query
     };
 
-    let decoded = lossy_url_decode(&raw_path);
-    // 剥离 AList 常见的 /d/ 或 /p/ 下载路由前缀
+    let decoded = percent_decode(raw_path.as_bytes()).decode_utf8_lossy();
+    // 剥离 AList 常见的 /d/ 或 /p/ 下载路由前缀。
     let stripped = decoded
         .strip_prefix("/d/")
         .or_else(|| decoded.strip_prefix("/p/"))
-        .map(|s| format!("/{}", s))
-        .unwrap_or(decoded);
+        .unwrap_or(&decoded);
 
-    // 归一化多余斜杠，并按段自动还原上游 strm.txt 写入的乱码路径（实测 AList 真实路径为正常 UTF-8）
-    let parts: Vec<String> = stripped
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(crate::sync::recognizer::mojibake::repair_if_mojibake)
-        .collect();
-    if parts.is_empty()
-        || parts
-            .iter()
-            .any(|segment| segment == "." || segment == ".." || segment.contains('/'))
-    {
-        return None;
+    let mut path = String::with_capacity(stripped.len() + 1);
+    for segment in stripped.split('/').filter(|s| !s.is_empty()) {
+        let repaired = crate::sync::recognizer::mojibake::repair_segment(segment);
+        if matches!(repaired.as_ref(), "." | "..") || repaired.contains('/') {
+            return None;
+        }
+        path.push('/');
+        path.push_str(&repaired);
     }
-    Some(format!("/{}", parts.join("/")))
+    (!path.is_empty()).then_some(path)
 }
 
 /// 容错 URL 解码：合法 %XX 序列按 UTF-8 解码，非法孤立 %（如 100%.mkv）原样保留

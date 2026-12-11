@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import {
   LayoutGrid,
   Film,
@@ -57,6 +57,10 @@ const binding = ref(false)
 const items = ref([])
 const stagingFolders = ref([])
 const virtualLibraries = ref([])
+
+const SEARCH_DEBOUNCE_MS = 300
+let listAbortController = null
+let searchTimer = null
 
 const categoryTabs = [
   { value: '', label: '全部媒体', icon: LayoutGrid },
@@ -193,6 +197,12 @@ function toggleSortOrder() {
 async function loadData({ silent = false } = {}) {
   const hasExisting =
     filters.viewMode === 'works' ? items.value.length > 0 : stagingFolders.value.length > 0
+  // 取消上一次未完成的列表请求，避免快速切换筛选/关键词时旧响应覆盖新结果
+  if (listAbortController) listAbortController.abort()
+  const controller = new AbortController()
+  listAbortController = controller
+  const { signal } = controller
+
   if (!silent && !hasExisting) {
     loading.value = true
   }
@@ -208,7 +218,8 @@ async function loadData({ silent = false } = {}) {
       if (filters.vlibId) params.vlib_id = String(filters.vlibId)
       if (filters.keyword.trim() !== '') params.keyword = filters.keyword.trim()
 
-      const data = await adminApi.listMedia(params)
+      const data = await adminApi.listMedia(params, { signal })
+      if (signal.aborted) return
       items.value = data.items || []
       total.value = data.total ?? items.value.length
     } else {
@@ -223,7 +234,8 @@ async function loadData({ silent = false } = {}) {
       if (filters.keyword.trim() !== '') params.keyword = filters.keyword.trim()
       if (filters.reasonKind !== '') params.reason_kind = filters.reasonKind
 
-      const data = await adminApi.listStagingFolders(params)
+      const data = await adminApi.listStagingFolders(params, { signal })
+      if (signal.aborted) return
       stagingFolders.value = data.items || []
       total.value = data.total ?? stagingFolders.value.length
       reasonCounts.value = data.reason_counts || null
@@ -231,16 +243,50 @@ async function loadData({ silent = false } = {}) {
       stagingSelection.value = []
     }
   } catch (err) {
+    // 主动取消的请求静默忽略
+    if (err?.name === 'AbortError') return
     toast.error('加载列表失败：' + err.message)
   } finally {
-    loading.value = false
+    if (listAbortController === controller) {
+      listAbortController = null
+      loading.value = false
+    }
   }
 }
 
 function resetAndLoad() {
   offset.value = 0
+  clearSearchTimer()
   loadData()
 }
+
+function clearSearchTimer() {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+}
+
+// 关键词搜索 300ms 防抖：避免逐字符触发列表接口
+watch(
+  () => filters.keyword,
+  () => {
+    clearSearchTimer()
+    offset.value = 0
+    searchTimer = setTimeout(() => {
+      searchTimer = null
+      loadData()
+    }, SEARCH_DEBOUNCE_MS)
+  }
+)
+
+onUnmounted(() => {
+  clearSearchTimer()
+  if (listAbortController) {
+    listAbortController.abort()
+    listAbortController = null
+  }
+})
 
 function prevPage(scrollTop = false) {
   if (offset.value >= pageSize) {
@@ -653,14 +699,18 @@ onMounted(() => {
               v-model="filters.keyword"
               @keydown.enter="resetAndLoad"
               type="search"
-              placeholder="搜索片名、TMDB ID 或目录路径…"
+              :placeholder="
+                filters.viewMode === 'staging'
+                  ? '搜片名 / TMDB ID / 以 / 开头的目录路径'
+                  : '搜索片名、TMDB ID 或目录路径…'
+              "
               class="w-full bg-slate-950/90 border border-slate-700/80 focus:border-emerald-500 rounded-xl pl-8 pr-8 py-2 text-xs text-slate-100 transition-colors"
             />
             <button
               v-if="filters.keyword"
               type="button"
               aria-label="清空搜索关键词"
-              @click="filters.keyword = ''; resetAndLoad()"
+              @click="filters.keyword = ''"
               class="cursor-pointer absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 p-0.5 rounded"
             >
               <X class="w-3.5 h-3.5" aria-hidden="true" />

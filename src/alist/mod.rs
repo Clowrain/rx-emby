@@ -525,15 +525,16 @@ impl AppState {
     pub fn spawn_prewarm_media_dirs(self: &Arc<Self>, work_id: i64, season_number: Option<i32>) {
         let state = self.clone();
         tokio::spawn(async move {
-            let sample_paths: Vec<String> = sqlx::query_scalar(
+            let sample_dirs: Vec<(i64, String, String)> = sqlx::query_as(
                 r#"
-                SELECT DISTINCT ON (sf.folder_id, sf.season_number) sf.alist_path
+                SELECT DISTINCT ON (sf.folder_id, sf.season_number) f.id, f.root_dir, d.sub_dir
                 FROM sync_files sf
                 JOIN sync_folders f ON f.id = sf.folder_id
-                WHERE f.work_id = $1
-                  AND f.is_ignored = FALSE
+                JOIN sync_dirs d ON d.folder_id = f.id AND d.sub_dir = sf.sub_dir
+                WHERE f.work_id = $1 AND NOT f.is_ignored
                   AND ($2::int4 IS NULL OR sf.season_number = $2)
-                ORDER BY sf.folder_id ASC, sf.season_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC
+                ORDER BY sf.folder_id, sf.season_number,
+                         COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id
                 LIMIT 4
                 "#,
             )
@@ -543,14 +544,9 @@ impl AppState {
             .await
             .unwrap_or_default();
 
-            for alist_path in sample_paths {
-                let Some((parent_dir, _)) = alist_path.rsplit_once('/') else {
-                    continue;
-                };
-                if parent_dir.is_empty() {
-                    continue;
-                }
-                let full_dir = state.build_full_alist_path(parent_dir);
+            for (folder_id, root_dir, sub_dir) in sample_dirs {
+                let parent_dir = crate::sync::compose_alist_path(&root_dir, &sub_dir, "");
+                let full_dir = state.build_full_alist_path(if parent_dir.is_empty() { "/" } else { &parent_dir });
                 if state
                     .caches
                     .alist_dir_prewarmed
@@ -592,11 +588,14 @@ impl AppState {
                                   AND f.is_ignored = FALSE
                                   AND sf.file_name = listing.file_name
                                   AND sf.file_size_bytes IS NULL
+                                  AND sf.folder_id = $4 AND sf.sub_dir = $5
                                 "#,
                             )
                             .bind(work_id)
                             .bind(file_names)
                             .bind(file_sizes)
+                            .bind(folder_id)
+                            .bind(sub_dir)
                             .execute(&state_inner.db)
                             .await
                             .map(|result| result.rows_affected() as usize)

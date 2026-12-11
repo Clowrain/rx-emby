@@ -3,7 +3,7 @@ mod episode_json;
 mod episodes;
 mod history;
 mod list;
-mod sql;
+pub(in crate::web) mod sql;
 
 pub(in crate::web::emby_api) use detail::SeasonListRow;
 pub(in crate::web::emby_api) use detail::{get_item_detail, get_item_detail_unscoped};

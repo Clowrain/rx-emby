@@ -66,9 +66,9 @@ impl HubEventKind {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SessionHub {
-    connections: DashMap<String, HubConnection>,
+    connections: Arc<DashMap<String, HubConnection>>,
 }
 
 struct HubConnection {
@@ -123,7 +123,7 @@ impl SessionHub {
             message: serde_json::json!({"MessageType": message_type, "Data": data}).to_string(),
         };
         let mut evicted = Vec::new();
-        for entry in &self.connections {
+        for entry in self.connections.iter() {
             if user_id.is_none_or(|id| id == entry.user_id)
                 && entry.tx.try_send(message.clone()).is_err()
             {
@@ -142,7 +142,7 @@ impl SessionHub {
             message: serde_json::json!({"MessageType": message_type, "Data": data}).to_string(),
         };
         let mut evicted = Vec::new();
-        for entry in &self.connections {
+        for entry in self.connections.iter() {
             if entry.is_admin && entry.tx.try_send(message.clone()).is_err() {
                 entry.cancelled.cancel();
                 evicted.push(entry.key().clone());

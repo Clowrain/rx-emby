@@ -124,7 +124,7 @@ async fn get_subtitle_stream_inner(
 
     let row: Option<(i64, i32, i32, Vec<String>)> = sqlx::query_as(
         r#"
-        SELECT f.work_id, sf.season_number, sf.episode_number, sf.subtitles
+        SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4, sf.subtitles
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
         WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE

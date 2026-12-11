@@ -1000,11 +1000,11 @@ pub(super) async fn session_progress_with_identity(
                 if mtype == "tv" {
                     let next_ep_result: Result<Option<(i64, String, i64)>, sqlx::Error> = sqlx::query_as(
                         r#"
-                        SELECT sf.id, sf.alist_path, sf.path_hash
+                        SELECT sf.id, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.path_hash
                         FROM sync_files sf
                         JOIN sync_folders f ON f.id = sf.folder_id
                         WHERE f.work_id = $1 AND f.is_ignored = FALSE
-                          AND sf.season_number = $2 AND sf.episode_number = $3
+                          AND sf.season_number = $2::int4 AND sf.episode_number = $3::int4
                         ORDER BY COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC
                         LIMIT 1
                         "#,
@@ -1259,9 +1259,9 @@ async fn matching_session_ids(
     let scope = played_scope_for_target(item_id, target);
     let (scope_sql, season, episode) = match scope {
         PlayedHistoryScope::Work => ("TRUE", None, None),
-        PlayedHistoryScope::Season(season) => ("sf.season_number = $2", Some(season), None),
+        PlayedHistoryScope::Season(season) => ("sf.season_number = $2::int4", Some(season), None),
         PlayedHistoryScope::Episode(season, episode) => (
-            "sf.season_number = $2 AND sf.episode_number = $3",
+            "sf.season_number = $2::int4 AND sf.episode_number = $3::int4",
             Some(season),
             Some(episode),
         ),
@@ -1297,9 +1297,9 @@ async fn normalized_session_id(
     let scope = played_scope_for_target(item_id, target);
     let (scope_sql, season, episode) = match scope {
         PlayedHistoryScope::Work => ("TRUE", None, None),
-        PlayedHistoryScope::Season(season) => ("sf.season_number = $2", Some(season), None),
+        PlayedHistoryScope::Season(season) => ("sf.season_number = $2::int4", Some(season), None),
         PlayedHistoryScope::Episode(season, episode) => (
-            "sf.season_number = $2 AND sf.episode_number = $3",
+            "sf.season_number = $2::int4 AND sf.episode_number = $3::int4",
             Some(season),
             Some(episode),
         ),
@@ -1366,7 +1366,7 @@ async fn resolve_source_item_target(
     };
     let Some((wid, snum, epnum, tmdb_id, mtype)): Option<(i64, i32, i32, Option<i32>, String)> =
         sqlx::query_as(
-            "SELECT f.work_id, sf.season_number, sf.episode_number, m.tmdb_id, m.media_type FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id JOIN media_works m ON m.id = f.work_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
+            "SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4, m.tmdb_id, m.media_type FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id JOIN media_works m ON m.id = f.work_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
         )
         .bind(sid)
         .fetch_optional(&state.db)
@@ -1440,8 +1440,8 @@ async fn set_resume_hidden_scope(
         sqlx::query(
             "INSERT INTO play_histories (user_id,work_id,tmdb_id,media_type,season_number,episode_number,hidden_from_resume)
              SELECT $1,$2,$3,$4,p.season_number,p.episode_number,TRUE FROM (
-               SELECT DISTINCT sf.season_number,sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
-               WHERE f.work_id=$2 AND f.is_ignored=FALSE AND ($5::int4 IS NULL OR sf.season_number=$5) AND ($6::int4 IS NULL OR sf.episode_number=$6)
+               SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
+               WHERE f.work_id=$2 AND f.is_ignored=FALSE AND ($5::int4 IS NULL OR sf.season_number=$5::int4) AND ($6::int4 IS NULL OR sf.episode_number=$6::int4)
                UNION SELECT COALESCE($5,0),COALESCE($6,1) WHERE $4='movie' OR $6 IS NOT NULL
              ) p ON CONFLICT DO NOTHING",
         ).bind(user_id).bind(media.work_id).bind(media.tmdb_id).bind(&media.media_type)
@@ -1471,7 +1471,7 @@ async fn item_user_data(
             _ => None,
         };
         sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT (sf.season_number,sf.episode_number)) FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.episode_number>0 AND ($2::int4 IS NULL OR sf.season_number=$2) AND NOT EXISTS (SELECT 1 FROM play_histories ph WHERE ph.user_id=$3 AND (ph.work_id=$1 OR ($4::int4 IS NOT NULL AND ph.tmdb_id=$4 AND ph.media_type=$5)) AND ph.season_number=sf.season_number AND ph.episode_number=sf.episode_number AND ph.is_played=TRUE)",
+            "SELECT COUNT(DISTINCT (sf.season_number,sf.episode_number)) FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.episode_number>0 AND ($2::int4 IS NULL OR sf.season_number=$2::int4) AND NOT EXISTS (SELECT 1 FROM play_histories ph WHERE ph.user_id=$3 AND (ph.work_id=$1 OR ($4::int4 IS NOT NULL AND ph.tmdb_id=$4 AND ph.media_type=$5)) AND ph.season_number=sf.season_number AND ph.episode_number=sf.episode_number AND ph.is_played=TRUE)",
         ).bind(media.work_id).bind(season).bind(user_id).bind(media.tmdb_id).bind(&media.media_type)
             .fetch_one(&state.db).await?
     } else {
@@ -1497,10 +1497,10 @@ async fn query_play_history_summary(
     };
     let played_sql = match scope {
         PlayedHistoryScope::Work if media.media_type == "tv" => {
-            "(EXISTS (SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE) AND NOT EXISTS (SELECT 1 FROM (SELECT DISTINCT sf.season_number,sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE) episodes WHERE NOT EXISTS (SELECT 1 FROM play_histories ph WHERE ph.user_id=$1 AND (ph.work_id=$2 OR ($3::int4 IS NOT NULL AND ph.tmdb_id=$3 AND ph.media_type=$4)) AND ph.season_number=episodes.season_number AND ph.episode_number=episodes.episode_number AND ph.is_played=TRUE)))"
+            "(EXISTS (SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE) AND NOT EXISTS (SELECT 1 FROM (SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE) episodes WHERE NOT EXISTS (SELECT 1 FROM play_histories ph WHERE ph.user_id=$1 AND (ph.work_id=$2 OR ($3::int4 IS NOT NULL AND ph.tmdb_id=$3 AND ph.media_type=$4)) AND ph.season_number=episodes.season_number AND ph.episode_number=episodes.episode_number AND ph.is_played=TRUE)))"
         }
         PlayedHistoryScope::Season(_) if media.media_type == "tv" => {
-            "(EXISTS (SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE AND sf.season_number=$5) AND NOT EXISTS (SELECT 1 FROM (SELECT DISTINCT sf.season_number,sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE AND sf.season_number=$5) episodes WHERE NOT EXISTS (SELECT 1 FROM play_histories ph WHERE ph.user_id=$1 AND (ph.work_id=$2 OR ($3::int4 IS NOT NULL AND ph.tmdb_id=$3 AND ph.media_type=$4)) AND ph.season_number=episodes.season_number AND ph.episode_number=episodes.episode_number AND ph.is_played=TRUE)))"
+            "(EXISTS (SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE AND sf.season_number=$5::int4) AND NOT EXISTS (SELECT 1 FROM (SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$2 AND f.is_ignored=FALSE AND sf.season_number=$5::int4) episodes WHERE NOT EXISTS (SELECT 1 FROM play_histories ph WHERE ph.user_id=$1 AND (ph.work_id=$2 OR ($3::int4 IS NOT NULL AND ph.tmdb_id=$3 AND ph.media_type=$4)) AND ph.season_number=episodes.season_number AND ph.episode_number=episodes.episode_number AND ph.is_played=TRUE)))"
         }
         _ => "COALESCE(BOOL_AND(is_played), FALSE)",
     };
@@ -1558,11 +1558,11 @@ async fn set_play_history_scope(
 
     let pair_scope = match scope {
         PlayedHistoryScope::Work if media.media_type == "tv" => {
-            "SELECT DISTINCT sf.season_number, sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = $2 AND f.is_ignored = FALSE AND sf.episode_number > 0"
+            "SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = $2 AND f.is_ignored = FALSE AND sf.episode_number > 0"
         }
         PlayedHistoryScope::Work => "SELECT 0::int4 AS season_number, 1::int4 AS episode_number",
         PlayedHistoryScope::Season(_) => {
-            "SELECT DISTINCT sf.season_number, sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = $2 AND f.is_ignored = FALSE AND sf.season_number = $6 AND sf.episode_number > 0"
+            "SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = $2 AND f.is_ignored = FALSE AND sf.season_number = $6::int4 AND sf.episode_number > 0"
         }
         PlayedHistoryScope::Episode(season, episode) => {
             let _ = (season, episode);

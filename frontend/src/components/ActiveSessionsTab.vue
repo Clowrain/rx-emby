@@ -86,7 +86,10 @@ import { useToast } from '../composables/useToast'
 const toast = useToast()
 const loading = ref(false)
 const activeSessions = ref([])
+const SESSION_POLL_MS = 3000
 let pollTimer = null
+let polling = false
+let inflight = null
 
 function formatDuration(sec) {
   const total = Math.max(0, Math.floor(sec || 0))
@@ -98,30 +101,64 @@ function formatDuration(sec) {
 }
 
 async function loadSessions(silent = false) {
+  if (inflight) return inflight
   if (!silent && activeSessions.value.length === 0) {
     loading.value = true
   }
-  try {
-    const data = await adminApi.listUsersAndSessions()
-    activeSessions.value = data.active_sessions || []
-  } catch (err) {
-    if (!silent) {
-      toast.error('加载实时会话失败：' + err.message)
+  inflight = (async () => {
+    try {
+      const data = await adminApi.listUsersAndSessions()
+      activeSessions.value = data.active_sessions || []
+    } catch (err) {
+      if (!silent) {
+        toast.error('加载实时会话失败：' + err.message)
+      }
+    } finally {
+      loading.value = false
+      inflight = null
     }
-  } finally {
-    loading.value = false
+  })()
+  return inflight
+}
+
+// 串行 setTimeout 链 + 切后台暂停
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer)
+  pollTimer = null
+  if (!polling || document.hidden) return
+  pollTimer = setTimeout(async () => {
+    pollTimer = null
+    if (!polling || document.hidden) return
+    await loadSessions(true)
+    scheduleNextPoll()
+  }, SESSION_POLL_MS)
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    return
   }
+  if (polling) loadSessions(true).then(scheduleNextPoll)
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   loadSessions(false)
-  pollTimer = setInterval(() => loadSessions(true), 3000)
+  polling = true
+  scheduleNextPoll()
 })
 
 onUnmounted(() => {
+  polling = false
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
+  inflight = null
 })
 </script>

@@ -36,7 +36,7 @@ mod auth;
 mod display_prefs;
 mod ids;
 mod images;
-mod items;
+pub(super) mod items;
 mod metadata_lists;
 mod playback;
 mod playlists;

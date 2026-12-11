@@ -177,7 +177,7 @@ async fn allowed_work_ids(
         rules.push(library.filter_rules.clone());
     }
     let sql = format!(
-        "SELECT m.id FROM media_works m WHERE m.id=ANY($1) AND ({})",
+        "SELECT m.id FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.id=ANY($1) AND ({})",
         predicates.join(" OR ")
     );
     let mut query = sqlx::query_scalar::<_, i64>(&sql)
@@ -234,11 +234,10 @@ async fn resolve_items(
     let rows: Vec<ResolvedPlaylistRow> = sqlx::query_as(r#"
         SELECT x.n::bigint AS n, w.title, w.media_type, w.year, w.poster_path,
                s.name AS season_name, s.poster_path AS season_poster, e.title AS episode_title, e.still_path,
-               e.runtime, h.position_ticks, h.duration_ticks, h.played, h.play_count, h.last_played,
+               e.runtime::int4, h.position_ticks, h.duration_ticks, h.played, h.play_count, h.last_played,
                EXISTS(SELECT 1 FROM user_favorites uf WHERE uf.user_id=$4 AND
                   (uf.work_id=w.id OR (w.tmdb_id IS NOT NULL AND uf.tmdb_id=w.tmdb_id AND uf.media_type=w.media_type))) AS favorite,
-               EXISTS(SELECT 1 FROM sync_folders f WHERE f.work_id=w.id AND NOT f.is_ignored AND
-                  (x.s IS NULL OR EXISTS(SELECT 1 FROM sync_files sf WHERE sf.folder_id=f.id AND sf.season_number=x.s AND (x.e IS NULL OR sf.episode_number=x.e)))) AS present,
+               (w.active_folder_count > 0 AND (x.s IS NULL OR EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=w.id AND NOT f.is_ignored AND sf.season_number=x.s AND (x.e IS NULL OR sf.episode_number=x.e)))) AS present,
                CASE WHEN x.s IS NOT NULL AND x.e IS NULL AND w.media_type='tv' THEN
                  EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
                    WHERE f.work_id=w.id AND NOT f.is_ignored AND sf.season_number=x.s AND sf.episode_number IS NOT NULL)
@@ -504,8 +503,7 @@ async fn filter_visible_item_ids(
     let rows: Vec<(i64, String, bool)> = sqlx::query_as(
         r#"
         SELECT x.n::bigint AS n, w.media_type,
-               EXISTS(SELECT 1 FROM sync_folders f WHERE f.work_id=w.id AND NOT f.is_ignored AND
-                  (x.s IS NULL OR EXISTS(SELECT 1 FROM sync_files sf WHERE sf.folder_id=f.id AND sf.season_number=x.s AND (x.e IS NULL OR sf.episode_number=x.e)))) AS present
+               (w.active_folder_count > 0 AND (x.s IS NULL OR EXISTS(SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=w.id AND NOT f.is_ignored AND sf.season_number=x.s AND (x.e IS NULL OR sf.episode_number=x.e)))) AS present
         FROM UNNEST($1::bigint[], $2::int[], $3::int[]) WITH ORDINALITY x(w,s,e,n)
         JOIN media_works w ON w.id=x.w
         "#,

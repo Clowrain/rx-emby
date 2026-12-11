@@ -26,6 +26,47 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
+pub const FLAG_IS_SPECIAL: i16 = 1;
+pub const FLAG_MANUAL_OVERRIDE: i16 = 2;
+
+pub fn encode_version_flags(version_tag: &str) -> i32 {
+    const TAGS: [&str; 25] = [
+        "4K", "1080p", "720p", "REMUX", "BluRay", "WEB-DL", "120FPS", "60FPS",
+        "杜比视界", "HDR10+", "HDR", "SDR", "IMAX", "Atmos", "TrueHD", "DTS-HD",
+        "FLAC", "DDP5.1", "DDP", "国粤双语", "国语", "粤语", "泰语中字", "特效字幕", "中字",
+    ];
+    version_tag.split('·').fold(0, |flags, tag| {
+        match TAGS.iter().position(|&known| known == tag.trim()) {
+            Some(bit) => flags | (1 << bit),
+            None => flags,
+        }
+    })
+}
+
+pub fn compute_dir_key(root_dir: &str) -> i64 {
+    xxh3_64(root_dir.as_bytes()) as i64
+}
+
+fn physical_root_dir(root_dir: &str) -> &str {
+    root_dir.rsplit_once("::").map_or(root_dir, |(path, _)| path)
+}
+
+pub fn compose_alist_path(root_dir: &str, sub_dir: &str, file_name: &str) -> String {
+    let root = physical_root_dir(root_dir);
+    let mut path = String::with_capacity(root.len() + sub_dir.len() + file_name.len() + 3);
+    // 带前导斜杠的 sub_dir 保存无法由逻辑根目录推导的物理父目录。
+    let base = if sub_dir.starts_with('/') { "" } else { root };
+    for segment in [base, sub_dir, file_name]
+        .into_iter()
+        .flat_map(|part| part.split('/'))
+        .filter(|part| !part.is_empty())
+    {
+        path.push('/');
+        path.push_str(segment);
+    }
+    path
+}
+
 const MIN_SYNC_INTERVAL_SEC: u64 = 60;
 const STARTUP_OVERDUE_GRACE: Duration = Duration::from_secs(15);
 const CONFIG_RELOAD_GRACE: Duration = Duration::from_secs(1);
@@ -784,12 +825,7 @@ async fn extract_txt_from_zip_file(zip_path: PathBuf, work_dir: PathBuf) -> Resu
     .await?
 }
 
-fn is_alpha_index_segment(seg: &str) -> bool {
-    let mut chars = seg.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_uppercase()) && matches!(chars.next(), Some(' '))
-}
-
-/// 无损目录级分桶键：同一视频目录及其同级字幕、同级合集/字母索引目录必落入同一桶。
+/// 识别后的根目录可跨同级季目录，分桶键须保留共同的顶级路径。
 fn bucket_index_for_line(line: &str) -> Option<usize> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -800,25 +836,8 @@ fn bucket_index_for_line(line: &str) -> Option<usize> {
         .map(|(_, url)| url.trim())
         .unwrap_or(trimmed);
     let clean = parser::extract_clean_alist_path(raw)?;
-    let mut segs = clean.split('/').filter(|s| !s.is_empty());
-    let seg0 = segs.next()?;
-    let hash = match segs.next() {
-        Some(seg1) if is_alpha_index_segment(seg1) => {
-            let mut hasher = Xxh3::new();
-            hasher.update(seg0.as_bytes());
-            hasher.update(b"/__ALPHA_INDEX__");
-            hasher.digest()
-        }
-        Some(seg1) => {
-            let mut hasher = Xxh3::new();
-            hasher.update(seg0.as_bytes());
-            hasher.update(b"/");
-            hasher.update(seg1.as_bytes());
-            hasher.digest()
-        }
-        None => xxh3_64(seg0.as_bytes()),
-    };
-    Some((hash as usize) % SYNC_BUCKET_COUNT)
+    let top = clean.trim_start_matches('/').split('/').next()?;
+    Some((xxh3_64(top.as_bytes()) as usize) % SYNC_BUCKET_COUNT)
 }
 
 struct PartitionSummary {

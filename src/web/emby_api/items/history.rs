@@ -92,16 +92,16 @@ pub(in crate::web::emby_api) async fn get_resume_items_inner(
                    ph.last_played_at AS last_played_date, ph.last_played_at
             FROM play_histories ph
             JOIN LATERAL (
-                SELECT m.id, m.media_type, m.tmdb_id, m.title, m.year, m.overview, m.poster_path, m.category,
-                       m.genres, m.networks, m.tags, m.rating
+                SELECT m.*
                 FROM media_works m
                 WHERE m.id = ph.work_id
                    OR (ph.tmdb_id IS NOT NULL AND m.tmdb_id = ph.tmdb_id AND m.media_type = ph.media_type)
                 ORDER BY (m.id = ph.work_id) DESC, m.id DESC
                 LIMIT 1
             ) m ON TRUE
+            LEFT JOIN media_work_details d ON d.work_id = m.id
             WHERE ph.hidden_from_resume = FALSE AND ph.user_id = $1 AND ph.is_played = FALSE AND ph.position_ticks > 0
-              AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+              AND m.active_folder_count > 0
               AND (m.media_type = 'movie' OR EXISTS (
                   SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
                   WHERE f.work_id = m.id AND f.is_ignored = FALSE
@@ -143,7 +143,7 @@ pub(in crate::web::emby_api) async fn get_resume_items_inner(
     if let Some(pattern) = build_search_pattern(q.search_term.as_deref()) {
         let pattern_param = history_sql.bind(pattern)?;
         history_sql.push(&format!(
-            " AND (m.title ILIKE {pattern_param} OR EXISTS (SELECT 1 FROM work_episodes we WHERE we.work_id = m.id AND we.season_number = ph.season_number AND we.episode_number = ph.episode_number AND we.title ILIKE {pattern_param}) OR EXISTS (SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = m.id AND f.is_ignored = FALSE AND sf.season_number = ph.season_number AND sf.episode_number = ph.episode_number AND sf.file_name ILIKE {pattern_param}))"
+            " AND (m.title ILIKE {pattern_param} OR m.original_title ILIKE {pattern_param} OR EXISTS (SELECT 1 FROM work_episodes we WHERE we.work_id = m.id AND we.season_number = ph.season_number AND we.episode_number = ph.episode_number AND we.title ILIKE {pattern_param}))"
         ));
     }
     history_sql.push(" ORDER BY m.id, ph.last_played_at DESC) deduped ORDER BY last_played_at DESC");
@@ -221,8 +221,9 @@ pub async fn get_next_up_items(
                 ORDER BY (m.id = ph.work_id) DESC, m.id DESC
                 LIMIT 1
             ) m ON TRUE
+            LEFT JOIN media_work_details d ON d.work_id = m.id
             WHERE ph.user_id = $1 AND ph.media_type = 'tv' AND m.media_type = 'tv'
-              AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+              AND m.active_folder_count > 0
               AND EXISTS (
                   SELECT 1 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
                   WHERE f.work_id = m.id AND f.is_ignored = FALSE
@@ -318,10 +319,10 @@ async fn batch_build_history_items(
             SELECT t.hidx, w.id AS work_id, w.media_type, w.title, w.year, w.overview, w.poster_path
             FROM unnest($1::int8[], $2::int8[], $3::int4[], $4::text[]) AS t(hidx, wid, tid, mtype)
             CROSS JOIN LATERAL (
-                SELECT w2.id, w2.media_type, w2.title, w2.year, w2.overview, w2.poster_path
-                FROM media_works w2
+                SELECT w2.id, w2.media_type, w2.title, w2.year, d.overview, w2.poster_path
+                FROM media_works w2 LEFT JOIN media_work_details d ON d.work_id = w2.id
                 WHERE (w2.id = t.wid OR (t.tid <> 0 AND w2.tmdb_id = t.tid AND w2.media_type = t.mtype))
-                  AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w2.id AND f.is_ignored = FALSE)
+                  AND w2.active_folder_count > 0
                 ORDER BY (w2.id = t.wid) DESC, w2.id DESC
                 LIMIT 1
             ) w
@@ -374,8 +375,8 @@ async fn batch_build_history_items(
     if !ep_wids.is_empty() {
         let rows: Vec<EpisodeSummary> = sqlx::query_as(
             r#"
-            SELECT t.hidx, x.season_number, x.episode_number, we.title, we.overview, we.still_path, we.air_date,
-                   COALESCE(we.runtime, 0) AS runtime,
+            SELECT t.hidx, x.season_number::int4, x.episode_number::int4, we.title, we.overview, we.still_path, we.air_date,
+                   COALESCE(we.runtime::int4, 0) AS runtime,
                    COALESCE(ph.position_ticks,0) AS position_ticks, COALESCE(ph.duration_ticks,0) AS duration_ticks,
                    COALESCE(ph.is_played,FALSE) AS is_played, COALESCE(ph.play_count,0) AS play_count,
                    ph.last_played_at AS last_played_date

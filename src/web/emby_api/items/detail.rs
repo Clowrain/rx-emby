@@ -68,7 +68,7 @@ async fn get_item_detail_inner(
         .strip_prefix("src_")
         .and_then(|id| id.parse::<i64>().ok())
     {
-        let source: Option<(i64, i32, i32, String)> = sqlx::query_as("SELECT f.work_id, sf.season_number, sf.episode_number, w.media_type FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id JOIN media_works w ON w.id=f.work_id WHERE sf.id=$1 AND f.work_id IS NOT NULL AND f.is_ignored=FALSE")
+        let source: Option<(i64, i32, i32, String)> = sqlx::query_as("SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4, w.media_type FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id JOIN media_works w ON w.id=f.work_id WHERE sf.id=$1 AND f.work_id IS NOT NULL AND f.is_ignored=FALSE")
             .bind(source_id).fetch_optional(&state.db).await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let Some((wid, season, episode, media_type)) = source else {
@@ -111,11 +111,11 @@ async fn get_item_detail_inner(
 
         let row: Option<WorkDetailRow> = sqlx::query_as(
             r#"
-            SELECT media_type, tmdb_id, title, year, overview, rating, poster_path, backdrop_path,
-                   (tmdb_metadata->>'number_of_seasons')::int AS num_seasons,
-                   (tmdb_metadata->>'number_of_episodes')::int AS num_episodes,
+            SELECT media_type, tmdb_id, title, year, d.overview, rating, poster_path, backdrop_path,
+                   number_of_seasons AS num_seasons,
+                   number_of_episodes AS num_episodes,
                    original_title, sort_title
-            FROM media_works WHERE id = $1
+            FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.id = $1
             "#,
         )
         .bind(wid)
@@ -156,7 +156,7 @@ async fn get_item_detail_inner(
         let (pos_ticks, dur_ticks, is_played, play_count, last_played_date, unplayed_count) =
             if work.media_type == "tv" {
                 let present: Vec<(i32, i32)> = sqlx::query_as(
-                    "SELECT DISTINCT sf.season_number, sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE",
+                    "SELECT DISTINCT sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE",
                 ).bind(wid).fetch_all(&state.db).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
                 let unplayed = present
                     .iter()
@@ -259,7 +259,7 @@ async fn get_item_detail_inner(
                 FROM sync_files sf
                 JOIN sync_folders f ON f.id = sf.folder_id
                 WHERE f.work_id = $1 AND f.is_ignored = FALSE
-                  AND sf.season_number = $2 AND sf.episode_number = $3
+                  AND sf.season_number = $2::int4 AND sf.episode_number = $3::int4
             )
             "#,
         )
@@ -274,8 +274,10 @@ async fn get_item_detail_inner(
             return Err((StatusCode::NOT_FOUND, "剧集不存在或已被屏蔽".to_string()));
         }
 
+        super::episodes::enqueue_missing_episode_metadata(state, wid).await;
+
         let ep_meta: Option<EpisodeMetadata> = sqlx::query_as(
-            "SELECT title, overview, still_path, air_date, runtime FROM work_episodes WHERE work_id = $1 AND season_number = $2 AND episode_number = $3",
+            "SELECT title, overview, still_path, air_date, runtime::int4 FROM work_episodes WHERE work_id = $1 AND season_number = $2::int4 AND episode_number = $3::int4",
         )
         .bind(wid)
         .bind(snum)
@@ -372,7 +374,7 @@ async fn get_season_detail(
         .filter(|((season, _), _)| *season == snum)
         .map(|(_, value)| value)
         .collect();
-    let present: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.season_number=$2")
+    let present: Vec<i32> = sqlx::query_scalar("SELECT DISTINCT sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=$1 AND f.is_ignored=FALSE AND sf.season_number=$2::int4")
         .bind(wid).bind(snum).fetch_all(&state.db).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let is_fav: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_favorites WHERE user_id=$1 AND (work_id=$2 OR (tmdb_id IS NOT NULL AND tmdb_id=$3 AND media_type=$4)))")

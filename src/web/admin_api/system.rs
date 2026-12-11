@@ -230,43 +230,31 @@ pub(super) async fn list_sync_logs(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // 复用 10s 缓存提供轻量级元数据扩展覆盖率统计，避免前端额外触发 smart_view_options 的 7 次 JSONB 全表扫描
-    let metadata = if let Some(cached) = state
-        .caches
-        .admin_stats_cache
-        .get("sync_metadata_stats")
-        .await
-    {
-        cached
-    } else {
-        let stats: (i64, i64, i64, i64) = sqlx::query_as(
-            r#"
-            SELECT
-                COUNT(*),
-                COUNT(*) FILTER (WHERE m.metadata_version >= 2),
-                COUNT(*) FILTER (WHERE m.metadata_refresh_requested),
-                COUNT(*) FILTER (WHERE m.metadata_refresh_requested AND m.metadata_retry_count >= 3)
-            FROM media_works m
-            WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
-            "#,
-        )
-        .fetch_one(&state.db)
+    let metadata = state.caches.admin_stats_cache
+        .try_get_with("sync_metadata_stats".to_string(), async {
+            let stats: (i64, i64, i64, i64) = sqlx::query_as(
+                r#"
+                SELECT
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE m.metadata_version >= 2),
+                    COUNT(*) FILTER (WHERE m.metadata_refresh_requested),
+                    COUNT(*) FILTER (WHERE m.metadata_refresh_requested AND m.metadata_retry_count >= 3)
+                FROM media_works m
+                WHERE m.active_folder_count > 0
+                "#,
+            )
+            .fetch_one(&state.db)
+            .await?;
+
+            Ok::<_, sqlx::Error>(json!({
+                "total": stats.0,
+                "enriched": stats.1,
+                "queued": stats.2,
+                "failed": stats.3
+            }))
+        })
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        let val = json!({
-            "total": stats.0,
-            "enriched": stats.1,
-            "queued": stats.2,
-            "failed": stats.3
-        });
-        state
-            .caches
-            .admin_stats_cache
-            .insert("sync_metadata_stats".to_string(), val.clone())
-            .await;
-        val
-    };
 
     let active_progress = state.sync_ctrl.progress.read().await.clone();
     Ok(Json(json!({
@@ -346,48 +334,16 @@ pub(super) async fn get_admin_overview(
 
 async fn build_admin_overview_payload(state: &AppState) -> Result<Value, sqlx::Error> {
     let cfg = state.config.load();
-    let scraped_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_works w WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)",
-    )
-    .fetch_one(&state.db)
-    .await?;
-    let (verified_folders_count, pending_count, conflict_count, failed_count, ignored_count): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = sqlx::query_as(
-        r#"
-        SELECT
-            COUNT(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'verified'),
-            COUNT(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'pending'),
-            COUNT(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'conflict'),
-            COUNT(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'failed'),
-            COUNT(*) FILTER (WHERE is_ignored)
-        FROM sync_folders
-        "#,
-    )
-    .fetch_one(&state.db)
-    .await?;
-    let total_episodes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE f.is_ignored = FALSE",
-    )
-    .fetch_one(&state.db)
-    .await?;
-    let cat_rows: Vec<(String, i64)> = sqlx::query_as(
-        r#"
-        SELECT w.category, COUNT(*)
-        FROM media_works w
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)
-        GROUP BY w.category
-        ORDER BY 2 DESC
-        "#,
-    )
-    .fetch_all(&state.db)
-    .await?;
-    let categories: Vec<Value> = cat_rows
-        .into_iter()
+    let (scraped_count, total_episodes, verified_folders_count, pending_count,
+         conflict_count, failed_count, ignored_count, category_counts):
+         (i64, i64, i64, i64, i64, i64, i64, sqlx::types::Json<std::collections::HashMap<String, i64>>) =
+        sqlx::query_as(
+            "SELECT total_works, total_files, verified_folders, pending_folders, conflict_folders,
+                    failed_folders, ignored_folders, category_counts FROM stats_snapshot WHERE id = 1"
+        ).fetch_one(&state.db).await?;
+    let mut cat_rows: Vec<_> = category_counts.0.into_iter().collect();
+    cat_rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let categories: Vec<Value> = cat_rows.into_iter()
         .map(|(cat, count)| json!({ "category": cat, "count": count }))
         .collect();
     let (cache_files, cache_bytes): (i64, i64) = sqlx::query_as(

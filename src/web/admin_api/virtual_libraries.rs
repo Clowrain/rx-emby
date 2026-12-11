@@ -37,13 +37,13 @@ enum FacetKind {
 impl FacetKind {
     fn expression(&self) -> &'static str {
         match self {
-            Self::Networks => "m.tmdb_metadata->'networks'",
-            Self::Companies => "m.tmdb_metadata->'production_companies'",
-            Self::Collections => "jsonb_build_array(m.tmdb_metadata->'collection')",
-            Self::Keywords => "m.tmdb_metadata->'keyword_items'",
-            Self::Directors => "m.tmdb_metadata->'directors'",
-            Self::Cast => "m.tmdb_metadata->'cast'",
-            Self::WatchProviders => "m.tmdb_metadata->'watch_providers'",
+            Self::Networks => "d.tmdb_metadata->'networks'",
+            Self::Companies => "d.tmdb_metadata->'production_companies'",
+            Self::Collections => "jsonb_build_array(d.tmdb_metadata->'collection')",
+            Self::Keywords => "d.tmdb_metadata->'keyword_items'",
+            Self::Directors => "d.tmdb_metadata->'directors'",
+            Self::Cast => "d.tmdb_metadata->'cast'",
+            Self::WatchProviders => "d.tmdb_metadata->'watch_providers'",
         }
     }
 }
@@ -101,9 +101,9 @@ async fn load_smart_view_facet(
     let sql = format!(
         r#"
         SELECT (v->>'id')::int AS id, MIN(v->>'name') AS name, COUNT(DISTINCT m.id) AS count
-        FROM media_works m
+        FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
         CROSS JOIN LATERAL jsonb_array_elements(COALESCE({expression}, '[]')) v
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+        WHERE m.active_folder_count > 0
           AND NULLIF(BTRIM(v->>'id'), '') IS NOT NULL
           AND NULLIF(BTRIM(v->>'name'), '') IS NOT NULL
           AND ($2::int[] IS NULL OR NULLIF(BTRIM(v->>'id'), '')::int = ANY($2))
@@ -138,11 +138,11 @@ async fn load_smart_view_metadata_stats(db: &sqlx::PgPool) -> Result<Value, Stri
                 'watch_providers', COUNT(*) FILTER (WHERE cardinality(m.watch_provider_ids) > 0),
                 'keywords', COUNT(*) FILTER (WHERE cardinality(m.keyword_ids) > 0),
                 'certifications', COUNT(*) FILTER (WHERE cardinality(m.certification_ratings) > 0),
-                'release_stages', COUNT(*) FILTER (WHERE m.tmdb_metadata->'release_stages'->0 IS NOT NULL)
+                'release_stages', COUNT(*) FILTER (WHERE d.tmdb_metadata->'release_stages'->0 IS NOT NULL)
             )
         )
-        FROM media_works m
-        WHERE EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = m.id AND f.is_ignored = FALSE)
+        FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
+        WHERE m.active_folder_count > 0
         "#,
     )
     .fetch_one(db)

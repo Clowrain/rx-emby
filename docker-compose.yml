@@ -26,6 +26,16 @@ services:
       - "synchronous_commit=off"
       - "-c"
       - "max_connections=50"
+      - "-c"
+      - "max_parallel_workers_per_gather=0"
+      - "-c"
+      - "max_parallel_workers=0"
+      - "-c"
+      - "jit=off"
+      - "-c"
+      - "wal_compression=on"
+      - "-c"
+      - "statement_timeout=60000"
     deploy:
       resources:
         limits:

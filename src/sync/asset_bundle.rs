@@ -4,9 +4,17 @@ use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+const ASSET_FORMAT_VERSION: u32 = 2;
+
+fn legacy_format_version() -> u32 {
+    1
+}
+
 /// 包含用户密码哈希；资产包应与数据库备份同等保管。
 #[derive(Serialize, Deserialize)]
 pub struct AssetBundle {
+    #[serde(default = "legacy_format_version")]
+    pub format_version: u32,
     pub media_works: Vec<Value>,
     pub work_seasons: Vec<Value>,
     pub work_episodes: Vec<Value>,
@@ -31,6 +39,14 @@ pub struct AssetBundle {
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 pub struct PathSnapshot {
     pub path_hash: i64,
+    #[serde(default)]
+    pub dir_key: i64,
+    #[serde(default)]
+    pub sub_dir: String,
+    #[serde(default)]
+    pub flags: i16,
+    #[serde(default)]
+    pub version_flags: i32,
     pub work_id: i64,
     pub tmdb_id: Option<i32>,
     pub media_type: String,
@@ -88,6 +104,11 @@ pub async fn export_asset_bundle(db: &PgPool) -> Result<AssetBundle> {
                     'work_media_type', w.media_type)
                 FROM {table} t LEFT JOIN media_works w ON w.id = t.work_id ORDER BY t.id"
             )
+        } else if table == "media_works" {
+            "SELECT to_jsonb(w) || jsonb_build_object(
+                 'overview', d.overview, 'tmdb_metadata', d.tmdb_metadata)
+             FROM media_works w LEFT JOIN media_work_details d ON d.work_id = w.id ORDER BY w.id"
+                .to_owned()
         } else {
             format!("SELECT to_jsonb(t) FROM {table} t ORDER BY t.id")
         };
@@ -95,6 +116,7 @@ pub async fn export_asset_bundle(db: &PgPool) -> Result<AssetBundle> {
     }
 
     let bundle = AssetBundle {
+        format_version: ASSET_FORMAT_VERSION,
         media_works: rows(&mut tx, "media_works").await?,
         work_seasons: rows(&mut tx, "work_seasons").await?,
         work_episodes: rows(&mut tx, "work_episodes").await?,
@@ -114,7 +136,8 @@ pub async fn export_asset_bundle(db: &PgPool) -> Result<AssetBundle> {
         user_display_preferences: rows(&mut tx, "user_display_preferences").await?,
         recognition_cache: rows(&mut tx, "recognition_cache").await?,
         path_snapshots: sqlx::query_as(
-            "SELECT sf.path_hash, w.id AS work_id, w.tmdb_id, w.media_type,
+            "SELECT sf.path_hash, f.dir_key, sf.sub_dir, sf.flags, sf.version_flags,
+                    w.id AS work_id, w.tmdb_id, w.media_type,
                     w.metadata_source, w.external_id, sf.updated_at
              FROM sync_files sf
              JOIN sync_folders f ON f.id = sf.folder_id
@@ -133,6 +156,7 @@ pub async fn preview_import_asset_bundle(
     db: &PgPool,
     bundle: &AssetBundle,
 ) -> Result<AssetImportPreview> {
+    ensure!((1..=ASSET_FORMAT_VERSION).contains(&bundle.format_version), "不支持的资产包版本 {}", bundle.format_version);
     let mut conn = db.acquire().await?;
     let matches = match_ids(&mut conn, "media_works", &bundle.media_works, WORK_MATCH).await?;
     let mut incoming: BTreeMap<_, _> = bundle
@@ -358,12 +382,13 @@ pub async fn apply_import_asset_bundle(
     bundle: &AssetBundle,
     reset_sync_tables: bool,
 ) -> Result<AssetImportReport> {
+    ensure!((1..=ASSET_FORMAT_VERSION).contains(&bundle.format_version), "不支持的资产包版本 {}", bundle.format_version);
     let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(728314)")
         .execute(&mut *tx)
         .await?;
     if reset_sync_tables {
-        sqlx::query("LOCK TABLE sync_files, sync_folders IN ACCESS EXCLUSIVE MODE")
+        sqlx::query("LOCK TABLE sync_files, sync_folders, sync_dirs IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
     }
@@ -380,8 +405,8 @@ pub async fn apply_import_asset_bundle(
     let work_ids = assign_ids(&mut tx, "media_works", &mut works, work_matches).await?;
     let work_fields = concat!(
         "media_type,tmdb_id,metadata_source,external_id,title,original_title,sort_title,year,premiered_at,",
-        "overview,rating,poster_path,backdrop_path,countries,networks,genres,tags,category,",
-        "tmdb_metadata,metadata_version,metadata_fetched_at,metadata_refresh_requested,",
+        "rating,poster_path,backdrop_path,countries,networks,genres,tags,category,",
+        "metadata_version,metadata_fetched_at,metadata_refresh_requested,",
         "metadata_retry_count,metadata_retry_at,is_locked,created_at,updated_at"
     );
     imported.insert(
@@ -393,6 +418,34 @@ pub async fn apply_import_asset_bundle(
             &format!("id,{work_fields}"),
             "(id)",
             work_fields,
+        )
+        .await?,
+    );
+
+    let details: Vec<_> = works
+        .iter()
+        .filter(|row| !row["overview"].is_null() || !row["tmdb_metadata"].is_null())
+        .map(|row| {
+            json!({
+                "work_id": row["id"],
+                "overview": row["overview"],
+                "tmdb_metadata": if row["tmdb_metadata"].is_null() {
+                    json!({})
+                } else {
+                    row["tmdb_metadata"].clone()
+                },
+            })
+        })
+        .collect();
+    imported.insert(
+        "media_work_details",
+        upsert(
+            &mut tx,
+            "media_work_details",
+            &details,
+            "work_id,overview,tmdb_metadata",
+            "(work_id)",
+            "overview,tmdb_metadata",
         )
         .await?,
     );
@@ -811,10 +864,13 @@ pub async fn apply_import_asset_bundle(
         )
         .execute(&mut *tx)
         .await?;
-        sqlx::query("TRUNCATE sync_files, sync_folders")
+        sqlx::query("TRUNCATE sync_files, sync_folders, sync_dirs")
             .execute(&mut *tx)
             .await?;
     }
+    sqlx::query("SELECT repair_all_counts_and_snapshot()")
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(AssetImportReport {
         imported,

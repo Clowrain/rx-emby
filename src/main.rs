@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
 
     // 2. 连接 PostgreSQL 并执行初始化建表迁移
     let db = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(6)
         .acquire_timeout(std::time::Duration::from_secs(10))
         .idle_timeout(std::time::Duration::from_secs(3 * 60))
         .max_lifetime(std::time::Duration::from_secs(30 * 60))

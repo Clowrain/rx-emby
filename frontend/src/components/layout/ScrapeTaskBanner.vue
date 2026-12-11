@@ -136,62 +136,52 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { Pause, Play, X } from 'lucide-vue-next'
 import { adminApi } from '../../api/admin'
 import { useToast, useConfirm } from '../../composables/useToast'
+import { useScrapeStatus } from '../../composables/useScrapeStatus'
 
 const emit = defineEmits(['completed', 'open-tasks'])
 
 const toast = useToast()
 const confirmModal = useConfirm()
+const { status, refreshStatus, applyStatus } = useScrapeStatus()
 
-const status = ref({
-  status: 'idle',
-  running: false,
-  paused: false,
-  task_name: null,
-  current_item: null,
-  batch_total: 0,
-  batch_done: 0,
-  batch_succeeded: 0,
-  batch_failed: 0,
-  pending_remaining: 0,
-  percent: null
-})
 const busyAction = ref(null)
 const dismissedCancelledBanner = ref(false)
-let timer = null
 let prevStatus = 'idle'
 let prevBatchTotal = 0
 
 const showResumeBanner = computed(
   () =>
-    status.value.status === 'idle' &&
-    Boolean(status.value.can_resume_auto) &&
+    status.status === 'idle' &&
+    Boolean(status.can_resume_auto) &&
     !dismissedCancelledBanner.value
 )
 const visible = computed(
   () =>
-    status.value.status === 'running' ||
-    status.value.status === 'paused' ||
+    status.status === 'running' ||
+    status.status === 'paused' ||
     showResumeBanner.value
 )
-const isPaused = computed(() => status.value.status === 'paused')
-const taskTitle = computed(() => status.value.task_name || '后台 TMDB 刮削队列')
+const isPaused = computed(() => status.status === 'paused')
+const taskTitle = computed(() => status.task_name || '后台 TMDB 刮削队列')
 const displayPercent = computed(() => {
-  if (typeof status.value.percent === 'number') {
-    return Math.min(100, Math.max(0, status.value.percent))
+  if (typeof status.percent === 'number') {
+    return Math.min(100, Math.max(0, status.percent))
   }
-  if (status.value.batch_total > 0) {
-    return Math.round((status.value.batch_done / status.value.batch_total) * 1000) / 10
+  if (status.batch_total > 0) {
+    return Math.round((status.batch_done / status.batch_total) * 1000) / 10
   }
   return 0
 })
 
-async function pollStatus() {
-  try {
-    const next = await adminApi.getScrapeStatus()
+// 共享状态由 composable 单实例轮询，这里只监听快照变化做完成提示
+watch(
+  () => [status.status, status.batch_total, status.batch_done, status.batch_succeeded, status.batch_failed],
+  () => {
+    const next = status
     if (prevStatus === 'running' && next.status === 'idle' && prevBatchTotal > 0) {
       toast.success(
         `刮削任务已完成：共处理 ${next.batch_done || prevBatchTotal} 项（成功 ${next.batch_succeeded || 0}，失败/存疑 ${next.batch_failed || 0}）`
@@ -204,26 +194,15 @@ async function pollStatus() {
     }
     prevStatus = next.status
     prevBatchTotal = next.batch_total || 0
-    status.value = next
-  } catch {
-    // 静默忽略轮询偶发超时
-  } finally {
-    scheduleNextPoll()
   }
-}
-
-function scheduleNextPoll() {
-  if (timer) clearTimeout(timer)
-  const delay = status.value.status === 'running' ? 1800 : status.value.status === 'paused' ? 4000 : 10000
-  timer = setTimeout(pollStatus, delay)
-}
+)
 
 async function handlePause() {
   if (busyAction.value) return
   busyAction.value = 'pause'
   try {
     const res = await adminApi.pauseScrapeTask()
-    status.value = res
+    applyStatus(res)
     prevStatus = res.status
     toast.info(res.message || '已暂停刮削任务')
   } catch (err) {
@@ -238,10 +217,9 @@ async function handleResume() {
   busyAction.value = 'resume'
   try {
     const res = await adminApi.resumeScrapeTask()
-    status.value = res
+    applyStatus(res)
     prevStatus = res.status
     toast.success(res.message || '已恢复刮削任务')
-    scheduleNextPoll()
   } catch (err) {
     toast.error('恢复失败：' + err.message)
   } finally {
@@ -261,7 +239,7 @@ async function handleCancel() {
   busyAction.value = 'cancel'
   try {
     const res = await adminApi.cancelScrapeTask()
-    status.value = res
+    applyStatus(res)
     prevStatus = res.status
     prevBatchTotal = 0
     toast.info(res.message || '已取消当前刮削队列')
@@ -274,16 +252,16 @@ async function handleCancel() {
 }
 
 function handleExternalStart() {
-  pollStatus()
+  refreshStatus(true)
 }
 
 onMounted(() => {
   window.addEventListener('rx-scrape-task-started', handleExternalStart)
-  pollStatus()
+  prevStatus = status.status
+  prevBatchTotal = status.batch_total || 0
 })
 
 onUnmounted(() => {
   window.removeEventListener('rx-scrape-task-started', handleExternalStart)
-  if (timer) clearTimeout(timer)
 })
 </script>

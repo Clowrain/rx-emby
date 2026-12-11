@@ -13,26 +13,42 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ${PG_DATA_DIR:-./pg_data}:/var/lib/postgresql/data
+    # 参数按 1024M 内存档位调优；若需极限省内存可降到 512M 档：
+    # shared_buffers=96MB、effective_cache_size=320MB（其余参数可保持不变）
     command:
       - "postgres"
       - "-c"
-      - "shared_buffers=32MB"
+      - "shared_buffers=256MB"
       - "-c"
-      - "work_mem=2MB"
+      - "work_mem=4MB"
       - "-c"
-      - "maintenance_work_mem=16MB"
+      - "maintenance_work_mem=64MB"
       - "-c"
-      - "effective_cache_size=128MB"
+      - "effective_cache_size=640MB"
       - "-c"
-      - "wal_buffers=2MB"
+      - "wal_buffers=8MB"
       - "-c"
-      - "max_wal_size=128MB"
+      - "max_wal_size=512MB"
+      - "-c"
+      - "wal_compression=on"
       - "-c"
       - "checkpoint_completion_target=0.9"
       - "-c"
       - "synchronous_commit=off"
       - "-c"
       - "max_connections=15"
+      - "-c"
+      - "max_parallel_workers_per_gather=0"
+      - "-c"
+      - "max_parallel_workers=0"
+      - "-c"
+      - "max_worker_processes=2"
+      - "-c"
+      - "jit=off"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "statement_timeout=60000"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-media_admin} -d ${POSTGRES_DB:-xiaoya_media}"]
       interval: 5s
@@ -41,7 +57,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          # 该值需与上面 command 中的 1024M 档位参数匹配；极限省内存时改为 512M
+          memory: 1024M
     networks:
       - default
 

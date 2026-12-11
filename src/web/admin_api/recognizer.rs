@@ -245,7 +245,7 @@ fn is_excluded(prefix: &str, excludes: &[String]) -> bool {
     })
 }
 
-/// 按右侧 alist_path 逐级列出指定父目录的直接子文件夹统计（单次范围扫描 + moka 缓存 + 已排除目录虚拟回显）
+/// 按物理目录汇总直属文件和各子目录的文件数。
 pub(super) async fn list_recognizer_directories(
     State(state): State<Arc<AppState>>,
     Query(q): Query<DirectoryStatsQuery>,
@@ -268,50 +268,71 @@ pub(super) async fn list_recognizer_directories(
         format!("{}/%", escape_like_prefix(&parent))
     };
 
-    // 单次前缀索引范围扫描同时聚合子目录统计与当前层直属文件数（name = '' 行即直属文件汇总）
     let rows: Vec<DirectoryStatsRow> = sqlx::query_as(
         r#"
-        WITH parsed AS (
-            SELECT string_to_array(trim(both '/' from sf.alist_path), '/') AS segs,
-                   sf.folder_id,
-                   f.scrape_state
-            FROM sync_files sf
-            JOIN sync_folders f ON f.id = sf.folder_id
-            WHERE sf.alist_path LIKE $1 ESCAPE '\'
-        ),
-        classified AS (
-            SELECT CASE
-                       WHEN (COALESCE(array_length(segs, 1), 0) - 1) >= $2 THEN segs[$2]
-                       ELSE ''
-                   END AS name,
-                   CASE
-                       WHEN (COALESCE(array_length(segs, 1), 0) - 1) >= $2
-                       THEN '/' || array_to_string(segs[1:$2], '/')
-                       ELSE ''
-                   END AS prefix,
-                   (COALESCE(array_length(segs, 1), 0) - 1) > $2 AS has_child,
-                   folder_id,
-                   scrape_state
+        WITH candidate_ids AS (
+            SELECT id FROM sync_folders WHERE $8
+            UNION
+            SELECT id FROM sync_folders WHERE NOT $8 AND (
+                root_dir LIKE $1 ESCAPE '\' OR root_dir LIKE $9 ESCAPE '\'
+                OR dir_key = $4 OR root_dir = ANY($5))
+            UNION
+            SELECT id FROM sync_folders WHERE NOT $8 AND root_dir LIKE ANY($7)
+            UNION
+            SELECT folder_id FROM sync_dirs WHERE NOT $8
+                AND (sub_dir LIKE $1 ESCAPE '\' OR sub_dir = $6)
+        ), candidate_folders AS (
+            SELECT f.id, f.root_dir, f.scrape_state
+            FROM sync_folders f JOIN candidate_ids c ON c.id = f.id
+        ), child_counts AS (
+            SELECT d.folder_id, regexp_replace(d.sub_dir, '/?[^/]+$', '') AS parent,
+                   SUM(d.file_count) AS file_count
+            FROM sync_dirs d JOIN candidate_folders f ON f.id = d.folder_id
+            WHERE d.sub_dir NOT IN ('', '/')
+            GROUP BY d.folder_id, parent
+        ), directories AS (
+            SELECT d.folder_id, d.file_count - COALESCE(c.file_count, 0) AS file_count, f.scrape_state,
+                   CASE WHEN left(d.sub_dir, 1) = '/' THEN d.sub_dir
+                        ELSE '/' || concat_ws('/', NULLIF(trim(both '/' FROM regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), ''), d.sub_dir) END AS path
+            FROM sync_dirs d JOIN candidate_folders f ON f.id = d.folder_id
+            LEFT JOIN child_counts c ON c.folder_id = d.folder_id AND c.parent = d.sub_dir
+        ), parsed AS (
+            SELECT string_to_array(trim(both '/' from path), '/') AS segs,
+                   folder_id, file_count, scrape_state
+            FROM directories
+            WHERE file_count > 0 AND ($8 OR path LIKE $1 ESCAPE '\' OR rtrim(path, '/') = $6)
+        ), classified AS (
+            SELECT COALESCE(segs[$2], '') AS name,
+                   CASE WHEN cardinality(segs) >= $2 THEN '/' || array_to_string(segs[1:$2], '/')
+                        ELSE '' END AS prefix,
+                   cardinality(segs) > $2 AS has_child, folder_id, file_count, scrape_state
             FROM parsed
-            WHERE (COALESCE(array_length(segs, 1), 0) - 1) >= $3
         )
-        SELECT name,
-               prefix,
-               COUNT(*)::bigint AS file_count,
+        SELECT name, prefix, SUM(file_count)::bigint AS file_count,
                COUNT(DISTINCT folder_id)::bigint AS folder_count,
-               COUNT(*) FILTER (WHERE scrape_state IN ('failed', 'conflict', 'no_match'))::bigint
-                   AS failed_count,
+               COALESCE(SUM(file_count) FILTER (WHERE scrape_state IN ('failed', 'conflict', 'no_match')), 0)::bigint AS failed_count,
                BOOL_OR(has_child) AS has_children
         FROM classified
         GROUP BY name, prefix
         ORDER BY (name = '') DESC, failed_count DESC, file_count DESC, name ASC
-        LIMIT $4
+        LIMIT $3
         "#,
     )
     .bind(&like_pattern)
     .bind(target_depth)
-    .bind(parent_depth)
     .bind(limit + 1)
+    .bind(crate::sync::compute_dir_key(&parent))
+    .bind((0..=parent_segments.len()).flat_map(|depth| {
+        let relative = parent_segments[..depth].join("/");
+        [format!("/{relative}"), relative]
+    }).collect::<Vec<_>>())
+    .bind(&parent)
+    .bind((1..=parent_segments.len()).flat_map(|depth| {
+        let relative = escape_like_prefix(&parent_segments[..depth].join("/"));
+        [format!("/{relative}::%"), format!("{relative}::%")]
+    }).collect::<Vec<_>>())
+    .bind(parent.is_empty())
+    .bind(like_pattern.trim_start_matches('/'))
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;

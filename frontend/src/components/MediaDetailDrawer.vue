@@ -651,6 +651,7 @@
                   width="128"
                   height="72"
                   loading="lazy"
+                  decoding="async"
                   class="w-32 h-18 object-cover rounded-lg shrink-0 border border-slate-800 shadow-sm"
                 />
                 <div class="flex-1 min-w-0 space-y-1">

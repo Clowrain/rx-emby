@@ -384,11 +384,11 @@ pub(super) async fn get_user_items_with_default_sort(
     };
 
     let mut sql = DynSql::new(
-        r#"SELECT m.id, m.media_type, m.tmdb_id, m.title, m.sort_title, m.original_title, m.year, m.premiered_at, m.overview, m.genres,
+        r#"SELECT m.id, m.media_type, m.tmdb_id, m.title, m.sort_title, m.original_title, m.year, m.premiered_at, d.overview, m.genres,
                   m.rating, m.poster_path, m.backdrop_path, m.created_at,
                   CASE WHEN m.media_type = 'tv' THEN m.number_of_seasons END AS num_seasons,
                   CASE WHEN m.media_type = 'tv' THEN m.number_of_episodes END AS num_episodes
-           FROM media_works m
+           FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
            WHERE "#,
     );
     push_media_filters(&mut sql, &filters)?;
@@ -445,7 +445,7 @@ pub(super) async fn get_user_items_with_default_sort(
         } else if !rows.is_empty() && (rows.len() as i64) < limit {
             offset + rows.len() as i64
         } else {
-            let mut count_sql = DynSql::new("SELECT COUNT(*) FROM media_works m WHERE ");
+            let mut count_sql = DynSql::new("SELECT COUNT(*) FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE ");
             push_media_filters(&mut count_sql, &filters)?;
             sqlx::query_scalar_with::<Postgres, i64, _>(&count_sql.sql, count_sql.args)
                 .fetch_one(&state.db)
@@ -541,7 +541,7 @@ pub(super) async fn get_user_items_with_default_sort(
     let tv_present_counts: std::collections::HashMap<i64, (i64, i64)> = if page_mids.is_empty() {
         Default::default()
     } else {
-        let present: Vec<(i64, i32, i32)> = sqlx::query_as("SELECT DISTINCT f.work_id, sf.season_number, sf.episode_number FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=ANY($1) AND f.is_ignored=FALSE")
+        let present: Vec<(i64, i32, i32)> = sqlx::query_as("SELECT DISTINCT f.work_id, sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id WHERE f.work_id=ANY($1) AND f.is_ignored=FALSE")
             .bind(&page_mids).fetch_all(&state.db).await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
         let mut played_by_work: HashMap<i64, HashSet<(i32, i32)>> = HashMap::new();

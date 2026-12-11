@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use encoding_rs::{Encoding, GBK, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -89,12 +90,16 @@ static PTCP154_REV: Lazy<HashMap<char, u8>> = Lazy::new(|| {
 ///
 /// 同步解析也会用此函数逐段还原上游乱码路径；仅在候选通过严格校验时还原，否则保留原段。
 pub fn repair_if_mojibake(input: &str) -> String {
+    repair_segment(input).into_owned()
+}
+
+pub(crate) fn repair_segment(input: &str) -> Cow<'_, str> {
     if input.is_ascii() || input.is_empty() {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
 
     if let Some(repaired) = try_repair_segment(input) {
-        return repaired;
+        return Cow::Owned(repaired);
     }
 
     let mut out = String::with_capacity(input.len());
@@ -129,9 +134,9 @@ pub fn repair_if_mojibake(input: &str) -> String {
     }
 
     if changed {
-        out
+        Cow::Owned(out)
     } else {
-        input.to_owned()
+        Cow::Borrowed(input)
     }
 }
 

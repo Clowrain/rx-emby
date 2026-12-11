@@ -1,10 +1,11 @@
+use super::{compute_dir_key, encode_version_flags, physical_root_dir, FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE};
 use crate::sync::parser::ParsedStrmRecord;
 use anyhow::{anyhow, Context, Result};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use tracing::info;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 use tracing::warn;
 
 #[derive(Debug, Default, Clone)]
@@ -17,6 +18,7 @@ pub struct SyncDiffStats {
     pub deleted_work_ids: Vec<i64>,
 }
 
+#[cfg(test)]
 fn subtitles_digest(subtitles: &[String]) -> i64 {
     if subtitles.is_empty() {
         return 0;
@@ -32,6 +34,7 @@ fn subtitles_digest(subtitles: &[String]) -> i64 {
     i64::from_be_bytes(digest[..8].try_into().unwrap_or([0; 8]))
 }
 
+#[cfg(test)]
 fn subtitle_digest_changed(existing_digest: Option<i64>, current: &[String]) -> bool {
     existing_digest.is_some_and(|old| old != subtitles_digest(current))
 }
@@ -168,6 +171,7 @@ struct LocalLink {
 #[derive(Debug, sqlx::FromRow)]
 struct PreviousFile {
     path_hash: i64,
+    folder_id: i64,
     work_id: Option<i64>,
     root_dir: String,
     clean_title: String,
@@ -192,10 +196,10 @@ async fn previous_files(
     hashes: &[i64],
 ) -> Result<HashMap<i64, PreviousFile>> {
     let rows: Vec<PreviousFile> = sqlx::query_as(
-        r#"SELECT sf.path_hash, f.work_id, f.root_dir, f.clean_title, f.en_title, f.year,
-                  f.parsed_tmdb_id, f.parsed_imdb_id, f.inferred_media_type, sf.season_number,
-                  sf.episode_number, sf.version_tag, sf.priority_score, sf.air_date, sf.sub_title,
-                  sf.is_special, f.is_locked, sf.manual_override
+        r#"SELECT sf.path_hash, sf.folder_id, f.work_id, f.root_dir, f.clean_title, f.en_title, f.year::int,
+                  f.parsed_tmdb_id, f.parsed_imdb_id, f.inferred_media_type, sf.season_number::int,
+                  sf.episode_number::int, sf.version_tag, sf.priority_score::int, sf.air_date, sf.sub_title,
+                  (sf.flags & 1) <> 0 AS is_special, f.is_locked, (sf.flags & 2) <> 0 AS manual_override
            FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
            WHERE sf.path_hash = ANY($1)"#,
     )
@@ -217,6 +221,7 @@ async fn local_links(
                 "path_hash": r.path_hash,
                 "key": r.path_hash.to_string(),
                 "root_dir": r.root_dir,
+                "dir_key": compute_dir_key(&r.root_dir),
                 "title": r.clean_title,
                 "english": r.en_title,
                 "year": r.year,
@@ -241,9 +246,9 @@ async fn local_links(
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.season_override ELSE d.season_override END AS season_override,
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.episode_offset ELSE d.episode_offset END AS episode_offset,
                   (m.lookup_key IS NOT NULL OR d.episode_offset IS NOT NULL) AS manual
-           FROM jsonb_to_recordset($1::jsonb) AS i(path_hash bigint, key text, root_dir text, title text,
+           FROM jsonb_to_recordset($1::jsonb) AS i(path_hash bigint, key text, root_dir text, dir_key bigint, title text,
                english text, year int, media_type text, tmdb_id int, old_work_id bigint, old_manual boolean)
-           LEFT JOIN sync_folders f ON f.root_dir = i.root_dir
+           LEFT JOIN sync_folders f ON f.dir_key = i.dir_key
            LEFT JOIN LATERAL (
              SELECT CASE WHEN f.is_locked THEN f.work_id WHEN i.old_manual THEN i.old_work_id END AS work_id
            ) locked ON true
@@ -570,9 +575,9 @@ async fn dated_episode_numbers<'a>(
         .into_iter()
         .collect();
     let protected: Vec<(String, i32, i32)> = sqlx::query_as(
-        "SELECT f.root_dir, sf.season_number, sf.episode_number
+        "SELECT f.root_dir, sf.season_number::int, sf.episode_number::int
          FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
-         WHERE f.root_dir = ANY($1) AND ($2 OR f.is_locked OR sf.manual_override)
+         WHERE f.root_dir = ANY($1) AND ($2 OR f.is_locked OR ((sf.flags & 2) <> 0))
            AND NOT (sf.path_hash = ANY($3))",
     )
     .bind(&roots)
@@ -588,7 +593,7 @@ async fn dated_episode_numbers<'a>(
     }
 
     let episodes: Vec<DatedEpisode> = sqlx::query_as(
-        "SELECT work_id, season_number, episode_number, air_date, title
+        "SELECT work_id, season_number::int, episode_number::int, air_date, title
          FROM work_episodes WHERE work_id = ANY($1)",
     )
     .bind(work_ids.into_iter().collect::<Vec<_>>())
@@ -848,402 +853,22 @@ pub(super) async fn apply_sync_diff_mode(
     reparse: bool,
     truncated: bool,
 ) -> Result<SyncDiffStats> {
-    if truncated {
-        warn!(total_lines, "索引因 SYNC_MAX_LINES_LIMIT 行数上限截断，已跳过失效片源删除对账");
-    }
-    let mut tx = db.begin().await.context("开启同步事务失败")?;
-    let existing_rows: Vec<(i64, i64, bool)> = sqlx::query_as(
-        r#"
-        SELECT path_hash,
-               CASE
-                   WHEN cardinality(subtitles) IS NULL OR cardinality(subtitles) = 0 THEN 0::bigint
-                   ELSE ('x' || encode(substr(sha256(convert_to(array_to_string(subtitles, E'\n'), 'UTF8')), 1, 8), 'hex'))::bit(64)::bigint
-               END AS sub_digest,
-               f.is_locked OR sf.manual_override OR sf.priority_override IS NOT NULL
-        FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
-        "#,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .context("查询现有 sync_files path_hash/subtitles 摘要失败")?;
-    let existing_count = existing_rows.len();
-    let mut existing_sub_digests: HashMap<i64, i64> = HashMap::with_capacity(existing_count);
-    let mut protected = HashSet::new();
-    for (path_hash, sub_digest, keep) in existing_rows {
-        existing_sub_digests.insert(path_hash, sub_digest);
-        if keep {
-            protected.insert(path_hash);
-        }
-    }
+    let mut session = SyncStreamSession::begin(db, batch_size, force, reparse, truncated).await?;
+    session.process_records(records).await?;
+    session.finish(total_lines).await
+}
 
-    if existing_count > 0 && records.is_empty() {
-        return Err(anyhow!(
-            "安全熔断：本次解析出 0 条有效视频，拒绝清空现有 {} 条记录",
-            existing_count
-        ));
-    }
-
-    let mut current_set: HashSet<i64> = HashSet::with_capacity(records.len());
-    let mut subtitle_updates: Vec<serde_json::Value> = Vec::new();
-    for r in &records {
-        current_set.insert(r.path_hash);
-        let existing_digest = existing_sub_digests.get(&r.path_hash).copied();
-        if subtitle_digest_changed(existing_digest, &r.subtitles)
-            || (existing_digest.is_none() && !r.subtitles.is_empty())
-        {
-            subtitle_updates.push(serde_json::json!({
-                "path_hash": r.path_hash,
-                "subtitles": r.subtitles,
-            }));
-        }
-    }
-
-    let to_delete: Vec<i64> = if truncated {
-        Vec::new()
+fn relative_sub_dir(record: &ParsedStrmRecord) -> &str {
+    let (parent, _) = record.alist_path.rsplit_once('/').unwrap_or(("", ""));
+    let root = physical_root_dir(&record.root_dir).trim_matches('/');
+    let relative = parent.trim_start_matches('/');
+    if root.is_empty() {
+        relative
+    } else if relative == root {
+        ""
     } else {
-        existing_sub_digests
-            .keys()
-            .filter(|hash| !current_set.contains(hash) && (!reparse || !protected.contains(hash)))
-            .copied()
-            .collect()
-    };
-    drop(current_set);
-
-    let added_episodes = records
-        .iter()
-        .filter(|r| !existing_sub_digests.contains_key(&r.path_hash))
-        .count() as i32;
-    let to_insert: Vec<ParsedStrmRecord> = records
-        .into_iter()
-        .filter(|r| reparse || !existing_sub_digests.contains_key(&r.path_hash))
-        .collect();
-    drop(existing_sub_digests);
-
-    if !force && !reparse && existing_count > 0 && to_delete.len() > 100 {
-        let ratio = to_delete.len() as f64 / existing_count as f64;
-        if ratio > 0.15 {
-            return Err(anyhow!(
-                "安全熔断：自动同步检测到待移除 {} 条记录（占比 {:.1}% > 15%），已中止以防上游残缺误删；若确认上游有意精简，请在后台点击「手动触发同步」强制对账",
-                to_delete.len(),
-                ratio * 100.0
-            ));
-        }
+        relative.strip_prefix(root).and_then(|tail| tail.strip_prefix('/')).unwrap_or(parent)
     }
-
-    let deleted_episodes = to_delete.len() as i32;
-
-    if to_insert.is_empty() && subtitle_updates.is_empty() && to_delete.is_empty() {
-        info!("增量 Diff 完成：无新增、字幕变更或失效资源");
-        return Ok(SyncDiffStats {
-            total_lines,
-            ..Default::default()
-        });
-    }
-
-    let deleted_work_ids: Vec<i64> = if to_delete.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_scalar(
-            "SELECT DISTINCT f.work_id FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.path_hash = ANY($1) AND f.work_id IS NOT NULL",
-        )
-        .bind(&to_delete)
-        .fetch_all(&mut *tx)
-        .await
-        .context("查询被删除媒体对应作品失败")?
-    };
-    let mut new_folders_count = 0_i32;
-    let mut touched_folder_ids: HashSet<i64> = HashSet::new();
-    let mut inserted_file_folder_ids: HashSet<i64> = HashSet::new();
-    let mut inserted_file_path_hashes: Vec<i64> = Vec::new();
-
-    if !to_insert.is_empty() {
-        let mut previous = HashMap::new();
-        let mut links = HashMap::new();
-        for chunk in to_insert.chunks(batch_size.clamp(500, 5000)) {
-            let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
-            let old = previous_files(&mut tx, &hashes).await?;
-            links.extend(local_links(&mut tx, chunk, &old).await?);
-            previous.extend(old);
-        }
-        let eligible = |r: &ParsedStrmRecord| {
-            !previous
-                .get(&r.path_hash)
-                .is_some_and(|old| old.is_locked || old.manual_override)
-        };
-        let groups = group_links(to_insert.iter(), &links);
-        let manual_roots: HashSet<_> = to_insert
-            .iter()
-            .filter_map(|r| {
-                let link = links.get(&r.path_hash)?;
-                (link.lock_folder
-                    && groups.get(r.root_dir.as_str()).and_then(|g| g.1) == link.work_id)
-                    .then_some(r.root_dir.as_str())
-            })
-            .collect();
-        let unique_folders: Vec<_> =
-            folder_representatives(to_insert.iter().filter(|r| eligible(r)))
-                .into_values()
-                .collect();
-        let mut root_to_folder_id = HashMap::with_capacity(unique_folders.len());
-        let mut work_by_root = HashMap::new();
-        for chunk in unique_folders.chunks(batch_size.clamp(500, 5000)) {
-            let folders: Vec<_> = chunk.iter().map(|r| serde_json::json!({
-                "root_dir": r.root_dir, "raw_folder_name": r.raw_folder_name, "clean_title": r.clean_title,
-                "year": r.year, "media_type": r.inferred_media_type, "category": r.inferred_category,
-                "tmdb_id": r.tmdb_id, "en_title": r.en_title, "imdb_id": r.imdb_id,
-                "work_id": groups.get(r.root_dir.as_str()).and_then(|g| g.1),
-                "manual_lock": manual_roots.contains(r.root_dir.as_str()),
-            })).collect();
-            let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
-                r#"INSERT INTO sync_folders (root_dir, raw_folder_name, clean_title, year,
-                       inferred_media_type, category, parsed_tmdb_id, en_title, parsed_imdb_id,
-                       parse_version, work_id, scrape_state, is_locked)
-                   SELECT x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
-                       x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 1, x.work_id,
-                       CASE WHEN x.work_id IS NULL THEN 'pending'
-                            WHEN w.metadata_source = 'local' THEN 'local_verified'
-                            ELSE 'verified' END, x.manual_lock
-                   FROM jsonb_to_recordset($1::jsonb) AS x(root_dir text, raw_folder_name text,
-                       clean_title text, year int, media_type text, category text, tmdb_id int,
-                       en_title text, imdb_id text, work_id bigint, manual_lock boolean)
-                   LEFT JOIN media_works w ON w.id = x.work_id
-                   ON CONFLICT (root_dir) DO UPDATE SET
-                       raw_folder_name = CASE WHEN sync_folders.is_locked THEN sync_folders.raw_folder_name ELSE EXCLUDED.raw_folder_name END,
-                       clean_title = CASE WHEN sync_folders.is_locked THEN sync_folders.clean_title ELSE EXCLUDED.clean_title END,
-                       year = CASE WHEN sync_folders.is_locked THEN sync_folders.year ELSE EXCLUDED.year END,
-                       inferred_media_type = CASE WHEN sync_folders.is_locked THEN sync_folders.inferred_media_type ELSE EXCLUDED.inferred_media_type END,
-                       category = CASE WHEN sync_folders.is_locked THEN sync_folders.category ELSE EXCLUDED.category END,
-                       parsed_tmdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_tmdb_id
-                           WHEN $2 OR EXCLUDED.work_id IS DISTINCT FROM sync_folders.work_id THEN EXCLUDED.parsed_tmdb_id
-                           ELSE COALESCE(EXCLUDED.parsed_tmdb_id, sync_folders.parsed_tmdb_id) END,
-                       en_title = CASE WHEN sync_folders.is_locked THEN sync_folders.en_title ELSE EXCLUDED.en_title END,
-                       parsed_imdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_imdb_id ELSE EXCLUDED.parsed_imdb_id END,
-                       parse_version = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_version ELSE 1 END,
-                       work_id = CASE WHEN sync_folders.is_locked THEN sync_folders.work_id
-                           ELSE EXCLUDED.work_id END,
-                       is_locked = sync_folders.is_locked OR EXCLUDED.is_locked,
-                       scrape_state = CASE
-                           WHEN sync_folders.is_locked THEN sync_folders.scrape_state
-                           WHEN EXCLUDED.work_id IS NOT NULL THEN EXCLUDED.scrape_state
-                           WHEN $2 OR sync_folders.work_id IS NOT NULL THEN 'pending'
-                           WHEN sync_folders.scrape_state IN ('conflict', 'failed')
-                             AND (sync_folders.clean_title, sync_folders.year) IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year) THEN 'pending'
-                           ELSE sync_folders.scrape_state END,
-                       conflict_reason = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                           OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                           IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN NULL ELSE sync_folders.conflict_reason END,
-                       retry_count = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                           OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                           IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN 0 ELSE sync_folders.retry_count END,
-                       next_retry_at = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                           OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                           IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN NULL ELSE sync_folders.next_retry_at END,
-                       updated_at = NOW()
-                   RETURNING id, root_dir, (xmax = 0), work_id"#,
-            ).bind(serde_json::json!(folders)).bind(reparse)
-                .fetch_all(&mut *tx).await.context("批量 UPSERT sync_folders 失败")?;
-            for (id, root, inserted, work_id) in rows {
-                if inserted {
-                    new_folders_count += 1;
-                    // 新目录经本地识别缓存直接归并到已有作品时，同样需要推进作品 updated_at 并补齐新分集元数据
-                    if work_id.is_some() {
-                        touched_folder_ids.insert(id);
-                    }
-                } else {
-                    touched_folder_ids.insert(id);
-                }
-                work_by_root.insert(root.clone(), work_id);
-                root_to_folder_id.insert(root, id);
-            }
-        }
-
-        let work_by_root = work_by_root
-            .iter()
-            .map(|(root, work)| (root.as_str(), *work))
-            .collect();
-        let dated = dated_episode_numbers(
-            &mut tx,
-            &to_insert,
-            &work_by_root,
-            &previous,
-            &links,
-            !reparse,
-            &[],
-        )
-        .await?;
-
-        for chunk in to_insert.chunks(batch_size.clamp(500, 5000)) {
-            let files: Vec<_> = chunk.iter().filter(|r| eligible(r)).filter_map(|r| {
-                let folder = root_to_folder_id.get(&r.root_dir)?;
-                let link = links.get(&r.path_hash);
-                let (season, episode) = dated.get(&r.path_hash).copied()
-                    .unwrap_or_else(|| adjusted_numbers(r, link));
-                Some(serde_json::json!({
-                    "folder_id": folder, "season": season, "episode": episode, "alist_path": r.alist_path,
-                    "path_hash": r.path_hash, "file_name": r.file_name, "container": r.container,
-                    "version_tag": r.version_tag, "priority_score": r.priority_score, "air_date": r.air_date,
-                    "sub_title": r.sub_title, "is_special": r.is_special,
-                    "manual_override": link.is_some_and(|l| l.manual),
-                }))
-            }).collect();
-            let inserted: Vec<(i64, i64)> = sqlx::query_as(
-                r#"INSERT INTO sync_files (folder_id, season_number, episode_number, alist_path,
-                       path_hash, file_name, container, version_tag, priority_score, air_date, sub_title,
-                       is_special, manual_override)
-                   SELECT folder_id, season, episode, alist_path, path_hash, left(file_name, 512),
-                       container, left(version_tag, 128), priority_score, air_date, left(sub_title, 255),
-                       is_special, manual_override
-                   FROM jsonb_to_recordset($1::jsonb) AS x(folder_id bigint, season int, episode int,
-                       alist_path text, path_hash bigint, file_name text, container text, version_tag text,
-                       priority_score int, air_date text, sub_title text, is_special bool, manual_override bool)
-                   ON CONFLICT (path_hash) DO UPDATE SET
-                       folder_id = EXCLUDED.folder_id, season_number = EXCLUDED.season_number,
-                       episode_number = EXCLUDED.episode_number, version_tag = EXCLUDED.version_tag,
-                       priority_score = EXCLUDED.priority_score, air_date = EXCLUDED.air_date,
-                       sub_title = EXCLUDED.sub_title, is_special = EXCLUDED.is_special,
-                       manual_override = EXCLUDED.manual_override, updated_at = NOW()
-                   WHERE $2 AND NOT sync_files.manual_override
-                   RETURNING folder_id, path_hash"#,
-            ).bind(serde_json::json!(files)).bind(reparse)
-                .fetch_all(&mut *tx).await.context("批量 UPSERT sync_files 失败")?;
-            for (fid, ph) in inserted {
-                inserted_file_folder_ids.insert(fid);
-                if !reparse {
-                    inserted_file_path_hashes.push(ph);
-                }
-            }
-        }
-    }
-
-    // 同步已有视频的字幕变化，包括字幕新增、替换及移除。
-    for chunk in subtitle_updates.chunks(batch_size.max(500)) {
-        sqlx::query(
-            r#"
-            UPDATE sync_files sf SET subtitles = updates.paths
-            FROM (
-                SELECT data.path_hash,
-                       ARRAY(SELECT jsonb_array_elements_text(data.subtitles)) AS paths
-                FROM jsonb_to_recordset($1::jsonb) AS data(path_hash bigint, subtitles jsonb)
-            ) updates
-            WHERE sf.path_hash = updates.path_hash AND sf.subtitles IS DISTINCT FROM updates.paths
-        "#,
-        )
-        .bind(serde_json::json!(chunk))
-        .execute(&mut *tx)
-        .await
-        .context("批量更新外挂字幕失败")?;
-    }
-
-    if !to_delete.is_empty() {
-        sqlx::query(
-            r#"INSERT INTO recognition_cache (cache_kind, lookup_key, media_type, work_id)
-                       SELECT 'path_snapshot', sf.path_hash::text, w.media_type, w.id
-                       FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
-                       JOIN media_works w ON w.id = f.work_id WHERE sf.path_hash = ANY($1)
-                       ON CONFLICT (cache_kind, lookup_key, media_type)
-                       DO UPDATE SET work_id = EXCLUDED.work_id, updated_at = NOW()"#,
-        )
-        .bind(&to_delete)
-        .execute(&mut *tx)
-        .await?;
-        for chunk in to_delete.chunks(10_000) {
-            sqlx::query(
-                r#"DELETE FROM sync_files sf USING sync_folders f
-                           WHERE sf.folder_id = f.id AND sf.path_hash = ANY($1)
-                             AND (NOT $2 OR (NOT f.is_locked AND NOT sf.manual_override
-                                  AND sf.priority_override IS NULL))"#,
-            )
-            .bind(chunk)
-            .bind(reparse)
-            .execute(&mut *tx)
-            .await
-            .context("批量清理失效 sync_files 失败")?;
-        }
-    }
-
-    if reparse || !to_delete.is_empty() {
-        // 清理已没有任何物理文件的空 sync_folders（media_works 及其元数据缓存保留不删）
-        sqlx::query(
-            r#"
-            DELETE FROM sync_folders f
-            WHERE NOT f.is_locked AND NOT EXISTS (
-                SELECT 1 FROM sync_files sf WHERE sf.folder_id = f.id
-            )
-            "#,
-        )
-        .execute(&mut *tx)
-        .await
-        .context("清理孤儿 sync_folders 失败")?;
-    }
-
-    // 查出已绑定 work_id 且本次确实新增了视频文件的老目录：
-    // 1) 推进对应正式作品的 updated_at，使海报墙“更新时间”与 Emby DateLastContentAdded 真实反映追更/新增版本源
-    // 2) 通知刮削器增量补齐新集元数据
-    let mut updated_folder_ids = Vec::new();
-    let active_touched_folder_ids =
-        select_folders_with_inserted_files(&touched_folder_ids, &inserted_file_folder_ids);
-    if !reparse && !active_touched_folder_ids.is_empty() {
-        let rows: Vec<(i64, i64)> = sqlx::query_as(
-            r#"
-            SELECT f.id, f.work_id
-            FROM sync_folders f
-            WHERE f.id = ANY($1)
-              AND f.work_id IS NOT NULL
-              AND f.is_ignored = FALSE
-            "#,
-        )
-        .bind(&active_touched_folder_ids)
-        .fetch_all(&mut *tx)
-        .await
-        .context("查询待补齐分集的已绑定目录失败")?;
-
-        for (fid, _wid) in rows {
-            updated_folder_ids.push(fid);
-        }
-
-        // 策略 A：仅当本次新增文件带来了该作品下此前不存在的 (season_number, episode_number) 新集时，
-        // 才推进 media_works.updated_at，避免老剧/老电影洗版或补多版本将旧作品顶上首页。
-        if !inserted_file_path_hashes.is_empty() {
-            sqlx::query(
-                r#"
-                UPDATE media_works SET updated_at = NOW()
-                WHERE id IN (
-                    SELECT DISTINCT f.work_id
-                    FROM sync_files sf_new
-                    JOIN sync_folders f ON f.id = sf_new.folder_id
-                    WHERE sf_new.path_hash = ANY($1)
-                      AND f.work_id IS NOT NULL
-                      AND f.is_ignored = FALSE
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM sync_files sf_old
-                          JOIN sync_folders f_old ON f_old.id = sf_old.folder_id
-                          WHERE f_old.work_id = f.work_id
-                            AND f_old.is_ignored = FALSE
-                            AND sf_old.season_number = sf_new.season_number
-                            AND sf_old.episode_number = sf_new.episode_number
-                            AND NOT (sf_old.path_hash = ANY($1))
-                      )
-                )
-                "#,
-            )
-            .bind(&inserted_file_path_hashes)
-            .execute(&mut *tx)
-            .await
-            .context("推进新增分集作品的 updated_at 失败")?;
-        }
-    }
-
-    tx.commit().await.context("提交同步事务失败")?;
-
-    Ok(SyncDiffStats {
-        total_lines,
-        added_episodes,
-        deleted_episodes,
-        new_media_items: new_folders_count,
-        updated_folder_ids,
-        deleted_work_ids,
-    })
 }
 
 /// 流式分桶同步会话：将全量对账拆分为“按目录桶逐批 UPSERT + PG 临时表反连接删旧”，
@@ -1255,6 +880,11 @@ pub(super) struct SyncStreamSession<'a> {
     reparse: bool,
     truncated: bool,
     existing_count: usize,
+    existing_fingerprints: HashMap<i64, i64>,
+    unchanged_dirs: HashSet<i64>,
+    dirty_folder_ids: HashSet<i64>,
+    affected_work_ids: HashSet<i64>,
+    root_level_records: Vec<ParsedStrmRecord>,
     total_valid_records: usize,
     added_episodes: i32,
     new_folders_count: i32,
@@ -1272,6 +902,13 @@ impl<'a> SyncStreamSession<'a> {
         truncated: bool,
     ) -> Result<Self> {
         let mut tx = db.begin().await.context("开启同步事务失败")?;
+        sqlx::query("SELECT pg_advisory_xact_lock(728314)")
+            .execute(&mut *tx)
+            .await?;
+        let fingerprints: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT dir_key, content_hash FROM sync_folders")
+                .fetch_all(&mut *tx)
+                .await?;
         let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_files")
             .fetch_one(&mut *tx)
             .await
@@ -1290,6 +927,11 @@ impl<'a> SyncStreamSession<'a> {
             reparse,
             truncated,
             existing_count: existing_count.max(0) as usize,
+            existing_fingerprints: fingerprints.into_iter().collect(),
+            unchanged_dirs: HashSet::new(),
+            dirty_folder_ids: HashSet::new(),
+            affected_work_ids: HashSet::new(),
+            root_level_records: Vec::new(),
             total_valid_records: 0,
             added_episodes: 0,
             new_folders_count: 0,
@@ -1299,13 +941,49 @@ impl<'a> SyncStreamSession<'a> {
         })
     }
 
-    pub(super) async fn process_bucket(&mut self, records: Vec<ParsedStrmRecord>) -> Result<()> {
+    pub(super) async fn process_bucket(&mut self, mut records: Vec<ParsedStrmRecord>) -> Result<()> {
+        let root_level = records.extract_if(.., |record| {
+            // 无物理父目录的逻辑根可跨顶级路径，最后统一计算指纹。
+            physical_root_dir(&record.root_dir).is_empty()
+        });
+        self.root_level_records.extend(root_level);
+        self.process_records(records).await
+    }
+
+    async fn process_records(&mut self, mut records: Vec<ParsedStrmRecord>) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
         self.total_valid_records += records.len();
 
-        let bucket_hashes: Vec<i64> = records.iter().map(|r| r.path_hash).collect();
+        records.sort_unstable_by(|a, b| {
+            (&a.root_dir, relative_sub_dir(a), &a.file_name, a.path_hash)
+                .cmp(&(&b.root_dir, relative_sub_dir(b), &b.file_name, b.path_hash))
+        });
+        let mut fingerprints = HashMap::new();
+        let mut leaf = Vec::new();
+        for files in records.chunk_by(|a, b| a.root_dir == b.root_dir) {
+            let dir_key = compute_dir_key(&files[0].root_dir);
+            let mut directory = Xxh3::new();
+            for record in files {
+                leaf.clear();
+                // 索引只有路径和字幕，未知的文件大小在指纹中固定为 null。
+                serde_json::to_writer(&mut leaf, &(relative_sub_dir(record), None::<i64>, record))?;
+                directory.update(&xxh3_64(&leaf).to_le_bytes());
+            }
+            // 0 表示目录尚无可用于完整对账的指纹。
+            let content_hash = directory.digest() as i64;
+            let content_hash = if content_hash == 0 { 1 } else { content_hash };
+            if !self.reparse && self.existing_fingerprints.get(&dir_key) == Some(&content_hash) {
+                self.unchanged_dirs.insert(dir_key);
+            } else {
+                fingerprints.insert(dir_key, (if self.truncated { 0 } else { content_hash }, files.len()));
+            }
+        }
+        records.retain(|record| !self.unchanged_dirs.contains(&compute_dir_key(&record.root_dir)));
+        let to_insert = records;
+        let reparse = self.reparse;
+        let bucket_hashes: Vec<i64> = to_insert.iter().map(|r| r.path_hash).collect();
         for chunk in bucket_hashes.chunks(10_000) {
             sqlx::query(
                 "INSERT INTO sync_seen_hashes (path_hash) SELECT UNNEST($1::bigint[]) ON CONFLICT DO NOTHING",
@@ -1315,51 +993,6 @@ impl<'a> SyncStreamSession<'a> {
             .await
             .context("写入流式对账临时表失败")?;
         }
-
-        let mut existing_sub_digests: HashMap<i64, i64> = HashMap::new();
-        for chunk in bucket_hashes.chunks(10_000) {
-            let rows: Vec<(i64, i64)> = sqlx::query_as(
-                r#"
-                SELECT path_hash,
-                       CASE
-                           WHEN cardinality(subtitles) IS NULL OR cardinality(subtitles) = 0 THEN 0::bigint
-                           ELSE ('x' || encode(substr(sha256(convert_to(array_to_string(subtitles, E'\n'), 'UTF8')), 1, 8), 'hex'))::bit(64)::bigint
-                       END AS sub_digest
-                FROM sync_files
-                WHERE path_hash = ANY($1)
-                "#,
-            )
-            .bind(chunk)
-            .fetch_all(&mut *self.tx)
-            .await
-            .context("查询桶内现有 sync_files 摘要失败")?;
-            existing_sub_digests.extend(rows);
-        }
-        drop(bucket_hashes);
-
-        let mut subtitle_updates: Vec<serde_json::Value> = Vec::new();
-        for r in &records {
-            let existing_digest = existing_sub_digests.get(&r.path_hash).copied();
-            if subtitle_digest_changed(existing_digest, &r.subtitles)
-                || (existing_digest.is_none() && !r.subtitles.is_empty())
-            {
-                subtitle_updates.push(serde_json::json!({
-                    "path_hash": r.path_hash,
-                    "subtitles": r.subtitles,
-                }));
-            }
-        }
-
-        self.added_episodes += records
-            .iter()
-            .filter(|r| !existing_sub_digests.contains_key(&r.path_hash))
-            .count() as i32;
-        let reparse = self.reparse;
-        let to_insert: Vec<ParsedStrmRecord> = records
-            .into_iter()
-            .filter(|r| reparse || !existing_sub_digests.contains_key(&r.path_hash))
-            .collect();
-        drop(existing_sub_digests);
 
         if !to_insert.is_empty() {
             let mut previous = HashMap::new();
@@ -1375,6 +1008,7 @@ impl<'a> SyncStreamSession<'a> {
                     .get(&r.path_hash)
                     .is_some_and(|old| old.is_locked || old.manual_override)
             };
+            self.added_episodes += (to_insert.len() - previous.len()) as i32;
             let groups = group_links(to_insert.iter(), &links);
             let manual_roots: HashSet<_> = to_insert
                 .iter()
@@ -1386,33 +1020,49 @@ impl<'a> SyncStreamSession<'a> {
                 })
                 .collect();
             let unique_folders: Vec<_> =
-                folder_representatives(to_insert.iter().filter(|r| eligible(r)))
+                folder_representatives(to_insert.iter())
                     .into_values()
                     .collect();
             let mut root_to_folder_id = HashMap::with_capacity(unique_folders.len());
             let mut work_by_root = HashMap::new();
             for chunk in unique_folders.chunks(self.batch_size) {
-                let folders: Vec<_> = chunk.iter().map(|r| serde_json::json!({
+                let folders: Vec<_> = chunk.iter().map(|r| {
+                    let dir_key = compute_dir_key(&r.root_dir);
+                    let (content_hash, file_count) = fingerprints[&dir_key];
+                    serde_json::json!({
+                    "dir_key": dir_key, "content_hash": content_hash, "file_count": file_count,
                     "root_dir": r.root_dir, "raw_folder_name": r.raw_folder_name, "clean_title": r.clean_title,
                     "year": r.year, "media_type": r.inferred_media_type, "category": r.inferred_category,
                     "tmdb_id": r.tmdb_id, "en_title": r.en_title, "imdb_id": r.imdb_id,
                     "work_id": groups.get(r.root_dir.as_str()).and_then(|g| g.1),
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
-                })).collect();
+                    })
+                }).collect();
+                let dir_keys: Vec<_> = chunk.iter().map(|r| compute_dir_key(&r.root_dir)).collect();
+                let previous_work_ids: Vec<Option<i64>> = sqlx::query_scalar(
+                    "SELECT work_id FROM sync_folders WHERE dir_key = ANY($1)
+                     ORDER BY id FOR NO KEY UPDATE",
+                )
+                .bind(&dir_keys)
+                .fetch_all(&mut *self.tx)
+                .await?;
+                self.affected_work_ids.extend(previous_work_ids.into_iter().flatten());
+
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
-                    r#"INSERT INTO sync_folders (root_dir, raw_folder_name, clean_title, year,
+                    r#"INSERT INTO sync_folders (dir_key, content_hash, file_count, root_dir, raw_folder_name, clean_title, year,
                            inferred_media_type, category, parsed_tmdb_id, en_title, parsed_imdb_id,
-                           parse_version, work_id, scrape_state, is_locked)
-                       SELECT x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
+                           parse_version, work_id, scrape_state, is_locked, conflict_kind)
+                       SELECT x.dir_key, x.content_hash, x.file_count, x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
                            x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 1, x.work_id,
                            CASE WHEN x.work_id IS NULL THEN 'pending'
                                 WHEN w.metadata_source = 'local' THEN 'local_verified'
-                                ELSE 'verified' END, x.manual_lock
-                       FROM jsonb_to_recordset($1::jsonb) AS x(root_dir text, raw_folder_name text,
-                           clean_title text, year int, media_type text, category text, tmdb_id int,
+                                ELSE 'verified' END, x.manual_lock, 0::smallint
+                       FROM jsonb_to_recordset($1::jsonb) AS x(dir_key bigint, content_hash bigint, file_count int, root_dir text, raw_folder_name text,
+                           clean_title text, year smallint, media_type text, category text, tmdb_id int,
                            en_title text, imdb_id text, work_id bigint, manual_lock boolean)
                        LEFT JOIN media_works w ON w.id = x.work_id
-                       ON CONFLICT (root_dir) DO UPDATE SET
+                       ON CONFLICT (dir_key) DO UPDATE SET
+                           content_hash = EXCLUDED.content_hash,
                            raw_folder_name = CASE WHEN sync_folders.is_locked THEN sync_folders.raw_folder_name ELSE EXCLUDED.raw_folder_name END,
                            clean_title = CASE WHEN sync_folders.is_locked THEN sync_folders.clean_title ELSE EXCLUDED.clean_title END,
                            year = CASE WHEN sync_folders.is_locked THEN sync_folders.year ELSE EXCLUDED.year END,
@@ -1437,9 +1087,12 @@ impl<'a> SyncStreamSession<'a> {
                            conflict_reason = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
                                OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
                                IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN NULL ELSE sync_folders.conflict_reason END,
+                           conflict_kind = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
+                               OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
+                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN 0::smallint ELSE sync_folders.conflict_kind END,
                            retry_count = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
                                OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN 0 ELSE sync_folders.retry_count END,
+                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN 0::smallint ELSE sync_folders.retry_count END,
                            next_retry_at = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
                                OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
                                IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN NULL ELSE sync_folders.next_retry_at END,
@@ -1452,13 +1105,10 @@ impl<'a> SyncStreamSession<'a> {
                 .await
                 .context("批量 UPSERT sync_folders 失败")?;
                 for (id, root, inserted, work_id) in rows {
+                    self.dirty_folder_ids.insert(id);
+                    self.touched_folder_ids.insert(id);
                     if inserted {
                         self.new_folders_count += 1;
-                        if work_id.is_some() {
-                            self.touched_folder_ids.insert(id);
-                        }
-                    } else {
-                        self.touched_folder_ids.insert(id);
                     }
                     work_by_root.insert(root.clone(), work_id);
                     root_to_folder_id.insert(root, id);
@@ -1476,82 +1126,98 @@ impl<'a> SyncStreamSession<'a> {
                 &previous,
                 &links,
                 !reparse,
-                &[],
+                &bucket_hashes,
             )
             .await?;
 
             for chunk in to_insert.chunks(self.batch_size) {
-                let files: Vec<_> = chunk.iter().filter(|r| eligible(r)).filter_map(|r| {
+                let files: Vec<_> = chunk.iter().filter_map(|r| {
                     let folder = root_to_folder_id.get(&r.root_dir)?;
                     let link = links.get(&r.path_hash);
                     let (season, episode) = dated.get(&r.path_hash).copied()
                         .unwrap_or_else(|| adjusted_numbers(r, link));
+                    let flags = (if r.is_special { FLAG_IS_SPECIAL } else { 0 })
+                        | (if link.is_some_and(|l| l.manual) { FLAG_MANUAL_OVERRIDE } else { 0 });
                     Some(serde_json::json!({
-                        "folder_id": folder, "season": season, "episode": episode, "alist_path": r.alist_path,
-                        "path_hash": r.path_hash, "file_name": r.file_name, "container": r.container,
-                        "version_tag": r.version_tag, "priority_score": r.priority_score, "air_date": r.air_date,
-                        "sub_title": r.sub_title, "is_special": r.is_special,
-                        "manual_override": link.is_some_and(|l| l.manual),
+                        "folder_id": folder, "season": season, "episode": episode,
+                        "sub_dir": relative_sub_dir(r), "path_hash": r.path_hash,
+                        "file_name": r.file_name, "container": r.container,
+                        "version_tag": r.version_tag, "version_flags": encode_version_flags(&r.version_tag),
+                        "priority_score": r.priority_score, "air_date": r.air_date,
+                        "sub_title": r.sub_title, "flags": flags, "subtitles": r.subtitles,
+                        "preserve": !eligible(r),
                     }))
                 }).collect();
-                let inserted: Vec<(i64, i64)> = sqlx::query_as(
-                    r#"INSERT INTO sync_files (folder_id, season_number, episode_number, alist_path,
-                           path_hash, file_name, container, version_tag, priority_score, air_date, sub_title,
-                           is_special, manual_override)
-                       SELECT folder_id, season, episode, alist_path, path_hash, left(file_name, 512),
-                           container, left(version_tag, 128), priority_score, air_date, left(sub_title, 255),
-                           is_special, manual_override
-                       FROM jsonb_to_recordset($1::jsonb) AS x(folder_id bigint, season int, episode int,
-                           alist_path text, path_hash bigint, file_name text, container text, version_tag text,
-                           priority_score int, air_date text, sub_title text, is_special bool, manual_override bool)
+                let written: Vec<(i64, i64)> = sqlx::query_as(
+                    r#"INSERT INTO sync_files (folder_id, season_number, episode_number, sub_dir,
+                           path_hash, file_name, container, version_tag, priority_score, air_date,
+                           sub_title, flags, version_flags, subtitles)
+                       SELECT folder_id, season, episode, sub_dir, path_hash, file_name,
+                           container, left(version_tag, 128), priority_score, air_date,
+                           left(sub_title, 255), flags, version_flags, subtitles
+                       FROM jsonb_to_recordset($1::jsonb) AS x(folder_id bigint, season smallint,
+                           episode smallint, sub_dir text, path_hash bigint, file_name text,
+                           container text, version_tag text, priority_score smallint, air_date text,
+                           sub_title text, flags smallint, version_flags int, subtitles text[], preserve bool)
+                       WHERE NOT preserve
                        ON CONFLICT (path_hash) DO UPDATE SET
-                           folder_id = EXCLUDED.folder_id, season_number = EXCLUDED.season_number,
-                           episode_number = EXCLUDED.episode_number, version_tag = EXCLUDED.version_tag,
+                           folder_id = EXCLUDED.folder_id, sub_dir = EXCLUDED.sub_dir,
+                           file_name = EXCLUDED.file_name, container = EXCLUDED.container,
+                           season_number = EXCLUDED.season_number, episode_number = EXCLUDED.episode_number,
+                           version_tag = EXCLUDED.version_tag, version_flags = EXCLUDED.version_flags,
                            priority_score = EXCLUDED.priority_score, air_date = EXCLUDED.air_date,
-                           sub_title = EXCLUDED.sub_title, is_special = EXCLUDED.is_special,
-                           manual_override = EXCLUDED.manual_override, updated_at = NOW()
-                       WHERE $2 AND NOT sync_files.manual_override
+                           sub_title = EXCLUDED.sub_title, flags = EXCLUDED.flags,
+                           subtitles = EXCLUDED.subtitles, updated_at = NOW()
+                       WHERE (sync_files.flags & 2) = 0
+                         AND (sync_files.folder_id, sync_files.sub_dir, sync_files.file_name,
+                              sync_files.container, sync_files.season_number, sync_files.episode_number,
+                              sync_files.version_tag, sync_files.version_flags, sync_files.priority_score,
+                              sync_files.air_date, sync_files.sub_title, sync_files.flags, sync_files.subtitles)
+                             IS DISTINCT FROM
+                             (EXCLUDED.folder_id, EXCLUDED.sub_dir, EXCLUDED.file_name,
+                              EXCLUDED.container, EXCLUDED.season_number, EXCLUDED.episode_number,
+                              EXCLUDED.version_tag, EXCLUDED.version_flags, EXCLUDED.priority_score,
+                              EXCLUDED.air_date, EXCLUDED.sub_title, EXCLUDED.flags, EXCLUDED.subtitles)
                        RETURNING folder_id, path_hash"#,
                 )
                 .bind(serde_json::json!(files))
-                .bind(reparse)
                 .fetch_all(&mut *self.tx)
                 .await
                 .context("批量 UPSERT sync_files 失败")?;
-                for (fid, ph) in inserted {
-                    self.inserted_file_folder_ids.insert(fid);
-                    if !reparse {
-                        self.inserted_file_path_hashes.push(ph);
+                for (fid, ph) in written {
+                    if let Some(old) = previous.get(&ph) {
+                        if old.folder_id != fid {
+                            self.dirty_folder_ids.insert(old.folder_id);
+                        }
+                    } else {
+                        self.inserted_file_folder_ids.insert(fid);
+                        if !reparse {
+                            self.inserted_file_path_hashes.push(ph);
+                        }
                     }
+                }
+                let protected: Vec<_> = files.iter().filter(|file| file["preserve"].as_bool() == Some(true)).collect();
+                if !protected.is_empty() {
+                    sqlx::query(
+                        "UPDATE sync_files sf SET subtitles = x.subtitles
+                         FROM jsonb_to_recordset($1::jsonb) AS x(path_hash bigint, subtitles text[])
+                         WHERE sf.path_hash = x.path_hash AND sf.subtitles IS DISTINCT FROM x.subtitles",
+                    )
+                    .bind(serde_json::json!(protected))
+                    .execute(&mut *self.tx)
+                    .await?;
                 }
             }
         }
 
-        for chunk in subtitle_updates.chunks(self.batch_size) {
-            sqlx::query(
-                r#"
-                UPDATE sync_files sf SET subtitles = updates.paths
-                FROM (
-                    SELECT data.path_hash,
-                           ARRAY(SELECT jsonb_array_elements_text(data.subtitles)) AS paths
-                    FROM jsonb_to_recordset($1::jsonb) AS data(path_hash bigint, subtitles jsonb)
-                ) updates
-                WHERE sf.path_hash = updates.path_hash AND sf.subtitles IS DISTINCT FROM updates.paths
-                "#,
-            )
-            .bind(serde_json::json!(chunk))
-            .execute(&mut *self.tx)
-            .await
-            .context("批量更新外挂字幕失败")?;
-        }
-
         drop(to_insert);
-        drop(subtitle_updates);
         crate::state::trim_process_memory();
         Ok(())
     }
 
     pub(super) async fn finish(mut self, total_lines: i32) -> Result<SyncDiffStats> {
+        let root_level = std::mem::take(&mut self.root_level_records);
+        self.process_records(root_level).await?;
         if self.truncated {
             warn!(
                 total_lines,
@@ -1575,11 +1241,12 @@ impl<'a> SyncStreamSession<'a> {
                 FROM sync_files sf
                 JOIN sync_folders f ON f.id = sf.folder_id
                 LEFT JOIN sync_seen_hashes s ON s.path_hash = sf.path_hash
-                WHERE s.path_hash IS NULL
-                  AND (NOT $1 OR (NOT f.is_locked AND NOT sf.manual_override AND sf.priority_override IS NULL))
+                WHERE s.path_hash IS NULL AND NOT (f.dir_key = ANY($2))
+                  AND (NOT $1 OR (NOT f.is_locked AND (sf.flags & 2) = 0 AND sf.priority_override IS NULL))
                 "#,
             )
             .bind(self.reparse)
+            .bind(self.unchanged_dirs.iter().copied().collect::<Vec<_>>())
             .fetch_all(&mut *self.tx)
             .await
             .context("查询待清理失效 sync_files 失败")?
@@ -1626,32 +1293,87 @@ impl<'a> SyncStreamSession<'a> {
                 .await?;
             }
             for chunk in to_delete.chunks(10_000) {
-                sqlx::query(
+                let removed: Vec<i64> = sqlx::query_scalar(
                     r#"DELETE FROM sync_files sf USING sync_folders f
                        WHERE sf.folder_id = f.id AND sf.path_hash = ANY($1)
-                         AND (NOT $2 OR (NOT f.is_locked AND NOT sf.manual_override
-                              AND sf.priority_override IS NULL))"#,
+                         AND (NOT $2 OR (NOT f.is_locked AND (sf.flags & 2) = 0
+                              AND sf.priority_override IS NULL))
+                       RETURNING sf.folder_id"#,
                 )
                 .bind(chunk)
                 .bind(self.reparse)
-                .execute(&mut *self.tx)
+                .fetch_all(&mut *self.tx)
                 .await
                 .context("批量清理失效 sync_files 失败")?;
+                self.dirty_folder_ids.extend(removed);
             }
         }
 
-        if self.reparse || !to_delete.is_empty() {
+        if !self.dirty_folder_ids.is_empty() {
+            let dirty: Vec<_> = self.dirty_folder_ids.iter().copied().collect();
+            let current_work_ids: Vec<Option<i64>> = sqlx::query_scalar(
+                "SELECT work_id FROM sync_folders WHERE id = ANY($1)
+                 ORDER BY id FOR NO KEY UPDATE",
+            )
+            .bind(&dirty)
+            .fetch_all(&mut *self.tx)
+            .await?;
+            self.affected_work_ids.extend(current_work_ids.into_iter().flatten());
+
             sqlx::query(
                 r#"
                 DELETE FROM sync_folders f
-                WHERE NOT f.is_locked AND NOT EXISTS (
+                WHERE f.id = ANY($1) AND NOT f.is_locked AND NOT EXISTS (
                     SELECT 1 FROM sync_files sf WHERE sf.folder_id = f.id
                 )
                 "#,
             )
+            .bind(&dirty)
             .execute(&mut *self.tx)
             .await
             .context("清理孤儿 sync_folders 失败")?;
+
+            let removed_from: Vec<_> = self.dirty_folder_ids
+                .difference(&self.touched_folder_ids)
+                .copied()
+                .collect();
+            sqlx::query(
+                "UPDATE sync_folders SET content_hash = 0
+                 WHERE id = ANY($1) AND content_hash <> 0",
+            )
+            .bind(&removed_from)
+            .execute(&mut *self.tx)
+            .await?;
+            refresh_sync_dirs(&mut self.tx, &dirty).await?;
+            if self.reparse && !self.truncated {
+                // 强制重解析会保留消失的人工记录，下次普通同步仍需对账。
+                sqlx::query(
+                    "UPDATE sync_folders f SET content_hash = 0
+                     WHERE f.content_hash <> 0 AND EXISTS (
+                         SELECT 1 FROM sync_files sf
+                         WHERE sf.folder_id = f.id AND NOT EXISTS (
+                             SELECT 1 FROM sync_seen_hashes s WHERE s.path_hash = sf.path_hash
+                         )
+                     )",
+                )
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            sqlx::query(
+                "UPDATE sync_folders f
+                 SET file_count = c.file_count
+                 FROM (
+                     SELECT d.id,
+                            (SELECT COUNT(*)::int FROM sync_files sf WHERE sf.folder_id = d.id) AS file_count
+                     FROM unnest($1::bigint[]) AS d(id)
+                 ) c
+                 WHERE f.id = c.id AND f.file_count IS DISTINCT FROM c.file_count",
+            )
+            .bind(&dirty)
+            .execute(&mut *self.tx)
+            .await?;
+            let work_ids: Vec<_> = self.affected_work_ids.iter().copied().collect();
+            refresh_work_counts(&mut self.tx, &work_ids).await?;
         }
 
         let mut updated_folder_ids = Vec::new();
@@ -1711,6 +1433,12 @@ impl<'a> SyncStreamSession<'a> {
             }
         }
 
+        if !self.dirty_folder_ids.is_empty() {
+            sqlx::query("SELECT refresh_stats_snapshot()")
+                .execute(&mut *self.tx)
+                .await?;
+        }
+
         self.tx.commit().await.context("提交同步事务失败")?;
 
         Ok(SyncDiffStats {
@@ -1724,13 +1452,62 @@ impl<'a> SyncStreamSession<'a> {
     }
 }
 
+pub(crate) async fn refresh_work_counts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    work_ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT id FROM media_works WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
+        .bind(work_ids).execute(&mut **tx).await?;
+    sqlx::query(
+        "UPDATE media_works w SET
+           active_folder_count = (SELECT COUNT(*)::int FROM sync_folders f WHERE f.work_id = w.id AND NOT f.is_ignored),
+           active_file_count = (SELECT COALESCE(SUM(f.file_count), 0)::int FROM sync_folders f WHERE f.work_id = w.id AND NOT f.is_ignored),
+           version_flags = (SELECT COALESCE(bit_or(sf.version_flags), 0) FROM sync_files sf
+                            JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = w.id AND NOT f.is_ignored)
+         WHERE w.id = ANY($1)"
+    ).bind(work_ids).execute(&mut **tx).await?;
+    Ok(())
+}
+
+pub(super) async fn refresh_sync_dirs(conn: &mut sqlx::PgConnection, folders: &[i64]) -> Result<()> {
+    sqlx::query(
+        r#"WITH RECURSIVE paths(folder_id, sub_dir) AS (
+               SELECT folder_id, sub_dir FROM sync_files WHERE folder_id = ANY($1)
+               UNION ALL
+               SELECT folder_id, regexp_replace(sub_dir, '/?[^/]+$', '')
+               FROM paths WHERE sub_dir <> '' AND sub_dir <> '/'
+           ), counts AS (
+               SELECT folder_id, sub_dir, COUNT(*)::int AS file_count,
+                      CASE WHEN trim(both '/' FROM sub_dir) = '' THEN 0
+                           ELSE cardinality(string_to_array(trim(both '/' FROM sub_dir), '/'))
+                      END::smallint AS depth
+               FROM paths GROUP BY folder_id, sub_dir
+           ), stale AS (
+               DELETE FROM sync_dirs d WHERE d.folder_id = ANY($1) AND NOT EXISTS (
+                   SELECT 1 FROM counts c WHERE c.folder_id = d.folder_id AND c.sub_dir = d.sub_dir
+               )
+           )
+           INSERT INTO sync_dirs (folder_id, sub_dir, depth, file_count)
+           SELECT folder_id, sub_dir, depth, file_count FROM counts
+           ON CONFLICT (folder_id, sub_dir) DO UPDATE
+           SET depth = EXCLUDED.depth, file_count = EXCLUDED.file_count
+           WHERE (sync_dirs.depth, sync_dirs.file_count)
+                 IS DISTINCT FROM (EXCLUDED.depth, EXCLUDED.file_count)"#,
+    )
+    .bind(folders)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         deduplicate_records, select_folders_with_inserted_files, subtitle_digest_changed,
         subtitles_digest,
     };
-    use crate::sync::parser::ParsedStrmRecord;
+    use super::{compute_dir_key, encode_version_flags, physical_root_dir, FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE};
+use crate::sync::parser::ParsedStrmRecord;
     use std::collections::HashSet;
 
     fn sample_record(

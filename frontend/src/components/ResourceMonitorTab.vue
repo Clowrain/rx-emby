@@ -18,16 +18,48 @@ const toast = useToast()
 const loading = ref(true)
 const sampling = ref(false)
 const data = ref(null)
+const METRICS_POLL_MS = 30000
 let pollTimer = null
+let polling = false
+let inflight = null
 
 async function fetchMetrics() {
-  try {
-    data.value = await adminApi.getResourceMetrics()
-  } catch (err) {
-    toast.error('加载资源监控数据失败：' + err.message)
-  } finally {
-    loading.value = false
+  if (inflight) return inflight
+  inflight = (async () => {
+    try {
+      data.value = await adminApi.getResourceMetrics()
+    } catch (err) {
+      toast.error('加载资源监控数据失败：' + err.message)
+    } finally {
+      loading.value = false
+      inflight = null
+    }
+  })()
+  return inflight
+}
+
+// 串行 setTimeout 链 + 切后台暂停
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer)
+  pollTimer = null
+  if (!polling || document.hidden) return
+  pollTimer = setTimeout(async () => {
+    pollTimer = null
+    if (!polling || document.hidden) return
+    await fetchMetrics()
+    scheduleNextPoll()
+  }, METRICS_POLL_MS)
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    return
   }
+  if (polling) fetchMetrics().then(scheduleNextPoll)
 }
 
 async function handleSampleNow() {
@@ -172,12 +204,20 @@ function exportAuditCsv() {
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   fetchMetrics()
-  pollTimer = setInterval(fetchMetrics, 30000)
+  polling = true
+  scheduleNextPoll()
 })
 
 onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  polling = false
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+  inflight = null
 })
 </script>
 

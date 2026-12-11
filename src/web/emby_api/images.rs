@@ -452,7 +452,7 @@ async fn resolve_item_image_meta(
             LEFT JOIN work_episodes e
               ON e.work_id = w.id AND e.season_number = $2 AND e.episode_number = $3
             WHERE w.id = $1
-              AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)
+              AND w.active_folder_count > 0
             "#,
         )
         .bind(wid)
@@ -480,7 +480,7 @@ async fn resolve_item_image_meta(
             LEFT JOIN work_seasons ws
               ON ws.work_id = w.id AND ws.season_number = $2 AND ws.poster_path IS NOT NULL
             WHERE w.id = $1
-              AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)
+              AND w.active_folder_count > 0
             "#,
         )
         .bind(wid)
@@ -500,7 +500,7 @@ async fn resolve_item_image_meta(
     };
 
     let paths: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT poster_path, backdrop_path FROM media_works w WHERE id = $1 AND EXISTS (SELECT 1 FROM sync_folders f WHERE f.work_id = w.id AND f.is_ignored = FALSE)")
+        sqlx::query_as("SELECT poster_path, backdrop_path FROM media_works w WHERE id = $1 AND w.active_folder_count > 0")
             .bind(wid)
             .fetch_optional(&state.db)
             .await
@@ -748,11 +748,8 @@ pub(super) async fn fetch_virtual_library_top_media_images(
     match sqlx::query_as(&format!(
         r#"
         SELECT m.backdrop_path, m.poster_path
-        FROM media_works m
-        WHERE EXISTS (
-            SELECT 1 FROM sync_folders f
-            WHERE f.work_id = m.id AND f.is_ignored = FALSE
-        )
+        FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
+        WHERE m.active_folder_count > 0
           AND (m.backdrop_path IS NOT NULL OR m.poster_path IS NOT NULL)
           AND $1::jsonb IS NOT NULL AND {}
         ORDER BY {order_by}, m.rating DESC, m.id DESC

@@ -40,6 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/admin/cache/stats", get(system::image_cache_stats))
         .route("/api/admin/cache/evict", post(system::trigger_cache_evict))
         .route("/api/admin/media", get(media::list_admin_media))
+        .route("/api/admin/media/repair_counts", post(media::repair_counts))
         .route(
             "/api/admin/media/:id/detail",
             get(media::get_admin_media_detail),
