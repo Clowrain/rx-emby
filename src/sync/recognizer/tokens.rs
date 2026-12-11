@@ -372,7 +372,20 @@ pub(super) fn scan(s: &str) -> Tokens {
     }
     let normalized = trim(title).replace(['.', '_'], " ");
     let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    let normalized = RELEASE_GROUP_TAIL.replace(&normalized, "").trim().to_owned();
+    let normalized = if let Some(m) = RELEASE_GROUP_TAIL.find(&normalized) {
+        let head = normalized[..m.start()].trim();
+        let tail = &normalized[m.start()..];
+        let has_space_before_dash = tail.starts_with(char::is_whitespace);
+        if (has_space_before_dash && head.chars().count() >= 2)
+            || (head.contains(' ') && head.chars().count() >= 4)
+        {
+            head.to_owned()
+        } else {
+            normalized
+        }
+    } else {
+        normalized
+    };
     let normalized = LANG_VERSION_TAIL.replace(&normalized, "").trim().to_owned();
     let (title, english) = if let Some(c) = TITLES.captures(&normalized) {
         (trim(&c[1]).to_owned(), Some(trim(&c[2]).to_owned()))

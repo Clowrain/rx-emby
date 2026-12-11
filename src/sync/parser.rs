@@ -331,8 +331,12 @@ pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
         "collection",
         "movies",
     ];
-    let lower = seg.to_lowercase();
-    if matches!(seg, "电影" | "音乐" | "动画") {
+    let trimmed = seg.trim();
+    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(trimmed, "电影" | "音乐" | "动画") {
         return true;
     }
     COLLECTION_KEYWORDS.iter().any(|kw| lower.contains(kw))
