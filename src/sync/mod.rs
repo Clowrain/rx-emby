@@ -610,7 +610,9 @@ fn build_sync_http_client(proxy_url: Option<&str>) -> Result<Client> {
         return Ok(client.clone());
     }
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(600))
         .redirect(reqwest::redirect::Policy::limited(3));
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = Proxy::all(p).with_context(|| format!("无效的同步代理地址: {}", p))?;

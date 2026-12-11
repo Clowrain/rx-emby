@@ -902,6 +902,10 @@ impl<'a> SyncStreamSession<'a> {
         truncated: bool,
     ) -> Result<Self> {
         let mut tx = db.begin().await.context("开启同步事务失败")?;
+        sqlx::query("SET LOCAL statement_timeout = 0")
+            .execute(&mut *tx)
+            .await
+            .context("解除同步事务语句超时限制失败")?;
         sqlx::query("SELECT pg_advisory_xact_lock(728314)")
             .execute(&mut *tx)
             .await?;
@@ -1232,7 +1236,7 @@ impl<'a> SyncStreamSession<'a> {
             ));
         }
 
-        let to_delete: Vec<i64> = if self.truncated {
+        let to_delete: Vec<i64> = if self.truncated || self.existing_count == 0 {
             Vec::new()
         } else {
             sqlx::query_scalar(
