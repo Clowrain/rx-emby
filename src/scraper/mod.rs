@@ -1117,8 +1117,32 @@ async fn scrape_single_folder_inner(
             if source != "tmdb" && effective_type == "tv" {
                 resolver::seed_local_episodes(&mut tx, work_id, folder.id).await?;
             }
-            sqlx::query("UPDATE media_works SET updated_at=NOW() WHERE id=$1")
-                .bind(work_id).execute(&mut *tx).await?;
+            // 策略 A：仅当该目录为作品带来了此前不存在的 (season_number, episode_number)（含首次入库）时，
+            // 才推进 media_works.updated_at，避免老片多源归并或重解析补版本把旧作品顶到首页。
+            sqlx::query(
+                r#"
+                UPDATE media_works SET updated_at = NOW()
+                WHERE id = $1
+                  AND EXISTS (
+                      SELECT 1 FROM sync_files sf_new
+                      WHERE sf_new.folder_id = $2
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM sync_files sf_old
+                            JOIN sync_folders f_old ON f_old.id = sf_old.folder_id
+                            WHERE f_old.work_id = $1
+                              AND f_old.id <> $2
+                              AND f_old.is_ignored = FALSE
+                              AND sf_old.season_number = sf_new.season_number
+                              AND sf_old.episode_number = sf_new.episode_number
+                        )
+                  )
+                "#,
+            )
+            .bind(work_id)
+            .bind(folder.id)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             invalidate_admin_stats(state).await;
             broadcast_verified_work(state, work_id, &category);
@@ -1339,7 +1363,7 @@ async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::External
 }
 
 async fn persist_tmdb(state: &AppState, meta: ScrapedMetadata) -> Result<ResolvedFolder> {
-    let id = upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?;
+    let id = upsert_media_work(state, &meta, WorkUpsertMode::MetadataRefreshOnly).await?;
     Ok(ResolvedFolder::Work(id, "tmdb".into(), meta.category))
 }
 

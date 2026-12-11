@@ -954,6 +954,7 @@ pub(super) async fn apply_sync_diff_mode(
     let mut new_folders_count = 0_i32;
     let mut touched_folder_ids: HashSet<i64> = HashSet::new();
     let mut inserted_file_folder_ids: HashSet<i64> = HashSet::new();
+    let mut inserted_file_path_hashes: Vec<i64> = Vec::new();
 
     if !to_insert.is_empty() {
         let mut previous = HashMap::new();
@@ -1085,7 +1086,7 @@ pub(super) async fn apply_sync_diff_mode(
                     "manual_override": link.is_some_and(|l| l.manual),
                 }))
             }).collect();
-            let inserted: Vec<i64> = sqlx::query_scalar(
+            let inserted: Vec<(i64, i64)> = sqlx::query_as(
                 r#"INSERT INTO sync_files (folder_id, season_number, episode_number, alist_path,
                        path_hash, file_name, container, version_tag, priority_score, air_date, sub_title,
                        is_special, manual_override)
@@ -1102,10 +1103,15 @@ pub(super) async fn apply_sync_diff_mode(
                        sub_title = EXCLUDED.sub_title, is_special = EXCLUDED.is_special,
                        manual_override = EXCLUDED.manual_override, updated_at = NOW()
                    WHERE $2 AND NOT sync_files.manual_override
-                   RETURNING folder_id"#,
+                   RETURNING folder_id, path_hash"#,
             ).bind(serde_json::json!(files)).bind(reparse)
                 .fetch_all(&mut *tx).await.context("批量 UPSERT sync_files 失败")?;
-            inserted_file_folder_ids.extend(inserted);
+            for (fid, ph) in inserted {
+                inserted_file_folder_ids.insert(fid);
+                if !reparse {
+                    inserted_file_path_hashes.push(ph);
+                }
+            }
         }
     }
 
@@ -1191,19 +1197,40 @@ pub(super) async fn apply_sync_diff_mode(
         .await
         .context("查询待补齐分集的已绑定目录失败")?;
 
-        let mut touched_work_ids = HashSet::with_capacity(rows.len());
-        for (fid, wid) in rows {
+        for (fid, _wid) in rows {
             updated_folder_ids.push(fid);
-            touched_work_ids.insert(wid);
         }
 
-        if !touched_work_ids.is_empty() {
-            let work_ids: Vec<i64> = touched_work_ids.into_iter().collect();
-            sqlx::query("UPDATE media_works SET updated_at = NOW() WHERE id = ANY($1)")
-                .bind(&work_ids)
-                .execute(&mut *tx)
-                .await
-                .context("推进已更新正式作品的 updated_at 失败")?;
+        // 策略 A：仅当本次新增文件带来了该作品下此前不存在的 (season_number, episode_number) 新集时，
+        // 才推进 media_works.updated_at，避免老剧/老电影洗版或补多版本将旧作品顶上首页。
+        if !inserted_file_path_hashes.is_empty() {
+            sqlx::query(
+                r#"
+                UPDATE media_works SET updated_at = NOW()
+                WHERE id IN (
+                    SELECT DISTINCT f.work_id
+                    FROM sync_files sf_new
+                    JOIN sync_folders f ON f.id = sf_new.folder_id
+                    WHERE sf_new.path_hash = ANY($1)
+                      AND f.work_id IS NOT NULL
+                      AND f.is_ignored = FALSE
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM sync_files sf_old
+                          JOIN sync_folders f_old ON f_old.id = sf_old.folder_id
+                          WHERE f_old.work_id = f.work_id
+                            AND f_old.is_ignored = FALSE
+                            AND sf_old.season_number = sf_new.season_number
+                            AND sf_old.episode_number = sf_new.episode_number
+                            AND NOT (sf_old.path_hash = ANY($1))
+                      )
+                )
+                "#,
+            )
+            .bind(&inserted_file_path_hashes)
+            .execute(&mut *tx)
+            .await
+            .context("推进新增分集作品的 updated_at 失败")?;
         }
     }
 
@@ -1233,6 +1260,7 @@ pub(super) struct SyncStreamSession<'a> {
     new_folders_count: i32,
     touched_folder_ids: HashSet<i64>,
     inserted_file_folder_ids: HashSet<i64>,
+    inserted_file_path_hashes: Vec<i64>,
 }
 
 impl<'a> SyncStreamSession<'a> {
@@ -1267,6 +1295,7 @@ impl<'a> SyncStreamSession<'a> {
             new_folders_count: 0,
             touched_folder_ids: HashSet::new(),
             inserted_file_folder_ids: HashSet::new(),
+            inserted_file_path_hashes: Vec::new(),
         })
     }
 
@@ -1465,7 +1494,7 @@ impl<'a> SyncStreamSession<'a> {
                         "manual_override": link.is_some_and(|l| l.manual),
                     }))
                 }).collect();
-                let inserted: Vec<i64> = sqlx::query_scalar(
+                let inserted: Vec<(i64, i64)> = sqlx::query_as(
                     r#"INSERT INTO sync_files (folder_id, season_number, episode_number, alist_path,
                            path_hash, file_name, container, version_tag, priority_score, air_date, sub_title,
                            is_special, manual_override)
@@ -1482,14 +1511,19 @@ impl<'a> SyncStreamSession<'a> {
                            sub_title = EXCLUDED.sub_title, is_special = EXCLUDED.is_special,
                            manual_override = EXCLUDED.manual_override, updated_at = NOW()
                        WHERE $2 AND NOT sync_files.manual_override
-                       RETURNING folder_id"#,
+                       RETURNING folder_id, path_hash"#,
                 )
                 .bind(serde_json::json!(files))
                 .bind(reparse)
                 .fetch_all(&mut *self.tx)
                 .await
                 .context("批量 UPSERT sync_files 失败")?;
-                self.inserted_file_folder_ids.extend(inserted);
+                for (fid, ph) in inserted {
+                    self.inserted_file_folder_ids.insert(fid);
+                    if !reparse {
+                        self.inserted_file_path_hashes.push(ph);
+                    }
+                }
             }
         }
 
@@ -1640,19 +1674,40 @@ impl<'a> SyncStreamSession<'a> {
             .await
             .context("查询待补齐分集的已绑定目录失败")?;
 
-            let mut touched_work_ids = HashSet::with_capacity(rows.len());
-            for (fid, wid) in rows {
+            for (fid, _wid) in rows {
                 updated_folder_ids.push(fid);
-                touched_work_ids.insert(wid);
             }
 
-            if !touched_work_ids.is_empty() {
-                let work_ids: Vec<i64> = touched_work_ids.into_iter().collect();
-                sqlx::query("UPDATE media_works SET updated_at = NOW() WHERE id = ANY($1)")
-                    .bind(&work_ids)
-                    .execute(&mut *self.tx)
-                    .await
-                    .context("推进已更新正式作品的 updated_at 失败")?;
+            // 策略 A：仅当本次新增文件带来了该作品下此前不存在的 (season_number, episode_number) 新集时，
+            // 才推进 media_works.updated_at，避免老剧/老电影洗版或补多版本将旧作品顶上首页。
+            if !self.inserted_file_path_hashes.is_empty() {
+                sqlx::query(
+                    r#"
+                    UPDATE media_works SET updated_at = NOW()
+                    WHERE id IN (
+                        SELECT DISTINCT f.work_id
+                        FROM sync_files sf_new
+                        JOIN sync_folders f ON f.id = sf_new.folder_id
+                        WHERE sf_new.path_hash = ANY($1)
+                          AND f.work_id IS NOT NULL
+                          AND f.is_ignored = FALSE
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM sync_files sf_old
+                              JOIN sync_folders f_old ON f_old.id = sf_old.folder_id
+                              WHERE f_old.work_id = f.work_id
+                                AND f_old.is_ignored = FALSE
+                                AND sf_old.season_number = sf_new.season_number
+                                AND sf_old.episode_number = sf_new.episode_number
+                                AND NOT (sf_old.path_hash = ANY($1))
+                          )
+                    )
+                    "#,
+                )
+                .bind(&self.inserted_file_path_hashes)
+                .execute(&mut *self.tx)
+                .await
+                .context("推进新增分集作品的 updated_at 失败")?;
             }
         }
 
