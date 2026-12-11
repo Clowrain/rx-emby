@@ -1364,14 +1364,20 @@ impl<'a> SyncStreamSession<'a> {
                 .await?;
             }
             sqlx::query(
-                "UPDATE sync_folders f
-                 SET file_count = c.file_count
-                 FROM (
-                     SELECT d.id,
-                            (SELECT COUNT(*)::int FROM sync_files sf WHERE sf.folder_id = d.id) AS file_count
-                     FROM unnest($1::bigint[]) AS d(id)
-                 ) c
-                 WHERE f.id = c.id AND f.file_count IS DISTINCT FROM c.file_count",
+                "WITH dirty AS (
+                     SELECT DISTINCT unnest($1::bigint[]) AS id
+                 ),
+                 counts AS (
+                     SELECT sf.folder_id, COUNT(*)::int AS file_count
+                     FROM sync_files sf
+                     JOIN dirty d ON d.id = sf.folder_id
+                     GROUP BY sf.folder_id
+                 )
+                 UPDATE sync_folders f
+                 SET file_count = COALESCE(c.file_count, 0)
+                 FROM dirty d
+                 LEFT JOIN counts c ON c.folder_id = d.id
+                 WHERE f.id = d.id AND f.file_count IS DISTINCT FROM COALESCE(c.file_count, 0)",
             )
             .bind(&dirty)
             .execute(&mut *self.tx)
@@ -1406,7 +1412,8 @@ impl<'a> SyncStreamSession<'a> {
 
             // 策略 A：仅当本次新增文件带来了该作品下此前不存在的 (season_number, episode_number) 新集时，
             // 才推进 media_works.updated_at，避免老剧/老电影洗版或补多版本将旧作品顶上首页。
-            if !self.inserted_file_path_hashes.is_empty() {
+            // 首次空库全量同步（existing_count == 0）跳过对比几十万元素的 ANY($1)，且保留历史 media_works 原有 updated_at 顺序。
+            if self.existing_count > 0 && !self.inserted_file_path_hashes.is_empty() {
                 sqlx::query(
                     r#"
                     UPDATE media_works SET updated_at = NOW()
@@ -1460,16 +1467,54 @@ pub(crate) async fn refresh_work_counts(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     work_ids: &[i64],
 ) -> Result<(), sqlx::Error> {
+    if work_ids.is_empty() {
+        return Ok(());
+    }
     sqlx::query("SELECT id FROM media_works WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
-        .bind(work_ids).execute(&mut **tx).await?;
+        .bind(work_ids)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(
-        "UPDATE media_works w SET
-           active_folder_count = (SELECT COUNT(*)::int FROM sync_folders f WHERE f.work_id = w.id AND NOT f.is_ignored),
-           active_file_count = (SELECT COALESCE(SUM(f.file_count), 0)::int FROM sync_folders f WHERE f.work_id = w.id AND NOT f.is_ignored),
-           version_flags = (SELECT COALESCE(bit_or(sf.version_flags), 0) FROM sync_files sf
-                            JOIN sync_folders f ON f.id = sf.folder_id WHERE f.work_id = w.id AND NOT f.is_ignored)
-         WHERE w.id = ANY($1)"
-    ).bind(work_ids).execute(&mut **tx).await?;
+        r#"
+        WITH target_works AS (
+            SELECT DISTINCT unnest($1::bigint[]) AS id
+        ),
+        folder_agg AS (
+            SELECT f.work_id,
+                   COUNT(*)::int AS active_folder_count,
+                   COALESCE(SUM(f.file_count), 0)::int AS active_file_count
+            FROM sync_folders f
+            JOIN target_works tw ON tw.id = f.work_id
+            WHERE NOT f.is_ignored
+            GROUP BY f.work_id
+        ),
+        flag_agg AS (
+            SELECT f.work_id,
+                   COALESCE(bit_or(sf.version_flags), 0) AS version_flags
+            FROM sync_folders f
+            JOIN target_works tw ON tw.id = f.work_id
+            JOIN sync_files sf ON sf.folder_id = f.id
+            WHERE NOT f.is_ignored
+            GROUP BY f.work_id
+        )
+        UPDATE media_works w
+        SET active_folder_count = COALESCE(fa.active_folder_count, 0),
+            active_file_count = COALESCE(fa.active_file_count, 0),
+            version_flags = COALESCE(fl.version_flags, 0)
+        FROM target_works tw
+        LEFT JOIN folder_agg fa ON fa.work_id = tw.id
+        LEFT JOIN flag_agg fl ON fl.work_id = tw.id
+        WHERE w.id = tw.id
+          AND (
+              w.active_folder_count IS DISTINCT FROM COALESCE(fa.active_folder_count, 0)
+              OR w.active_file_count IS DISTINCT FROM COALESCE(fa.active_file_count, 0)
+              OR w.version_flags IS DISTINCT FROM COALESCE(fl.version_flags, 0)
+          )
+        "#,
+    )
+    .bind(work_ids)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
