@@ -1522,12 +1522,49 @@ async fn find_imdb(state: &AppState, id: Option<&str>, kind: &str) -> Result<Opt
 }
 
 async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>, kind: &str) -> Result<Option<ResolvedFolder>> {
+    let mut exact_year_fallback: Option<resolver::ExternalSearchCandidate> = None;
     for search_year in std::iter::once(None).chain(year.into_iter().flat_map(|y| [Some(y), y.checked_sub(1), y.checked_add(1)]).flatten().map(Some)) {
         for title in titles {
             let mut hits = state.search_tmdb_candidates(title, search_year, Some(kind)).await?;
+            // 跨语种/别名兜底候选：带精确年份搜索且结果高度聚焦（<=3 条）、首条与本地年份及类型完全一致，
+            // 解决英文片名查非英语作品（如俄/日/希伯来语原名）时 zh-CN 标题字面相似度为 0 的误拒。
+            if exact_year_fallback.is_none()
+                && year.is_some()
+                && search_year == year
+                && !hits.is_empty()
+                && hits.len() <= 3
+                && title.chars().count() >= 4
+            {
+                if let Some(first) = hits.first() {
+                    if first.media_type == kind && first.year == year {
+                        exact_year_fallback = Some(first.clone());
+                    }
+                }
+            }
             hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, title, year, Some(kind))));
             for hit in hits.iter().take_while(|hit| resolver::score(hit, title, year, Some(kind)) > 0) {
                 if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(Some(work)); }
+            }
+        }
+    }
+    if let Some(candidate) = exact_year_fallback {
+        if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? {
+            return Ok(Some(work));
+        }
+    }
+    // 剧集去尾单数字季号兜底（如 `家政夫三田园4` -> `家政夫三田园`）
+    if kind == "tv" {
+        for title in titles {
+            let trimmed = title.trim();
+            if let Some(last) = trimmed.chars().last().filter(|c| ('2'..='9').contains(c)) {
+                let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
+                if base.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count() >= 2 {
+                    let mut hits = state.search_tmdb_candidates(base, year, Some(kind)).await?;
+                    hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, base, year, Some(kind))));
+                    for hit in hits.iter().take_while(|hit| resolver::score(hit, base, year, Some(kind)) > 0) {
+                        if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(Some(work)); }
+                    }
+                }
             }
         }
     }
@@ -2398,6 +2435,11 @@ mod scheduled_task_tests {
             root_dir: "/active/3".into(),
             raw_folder_name: "3".into(),
             clean_title: "在库老作品".into(),
+            en_title: None,
+            imdb_id: None,
+            air_date: None,
+            sub_title: None,
+            is_special: false,
             year: Some(2020),
             tmdb_id: Some(1003),
             inferred_media_type: "movie".into(),

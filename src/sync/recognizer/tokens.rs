@@ -9,7 +9,7 @@ macro_rules! pattern {
 
 pattern!(
     TECH,
-    r"(?i)(^|[^a-z])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10plus|hdr10\+?|hdr|sdr|dovi|dv|dolby[ ._-]?vision|(?:ddpa?|ddp?|aac|eac3|ac3|lpcm|dts(?:[ ._-]?hd)?|flac|truehd|atmos)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdremux|bdrip|remux)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
+    r"(?i)(^|[^a-z])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10plus|hdr10\+?|hdr|sdr|dovi|dv|dolby[ ._-]?vision|(?:ddpa?|ddp?|aac|eac3|ac3|lpcm|dts(?:[ ._-]?hd)?|flac|truehd|atmos)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdremux|bdrip|dvdrip|remux|linetv|stan)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
 );
 pattern!(
     PROMO_TAIL,
@@ -25,7 +25,19 @@ pattern!(
 );
 pattern!(
     BRACKET_NOISE,
-    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|繁简|音轨|菜单|花絮|官译|国配|dts|truehd|atmos|lpcm|ac3|hevc|uhd|bluray|bdremux|bdrip|remux|1080p|2160p|4k|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb|ttg|cmct|ourbits|hdhome|audies|ubits|pter|wiki|hdchina|beitai|mteam)[^\]】]*[\]】]"
+    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|繁简|音轨|菜单|花絮|官译|国配|dts|truehd|atmos|lpcm|ac3|aac|hevc|avc|uhd|bluray|bdremux|bdrip|remux|1080p|2160p|720p|480p|60fps|4k|mp4|mkv|gb|jp|chs|cht|big5|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb|ttg|cmct|ourbits|hdhome|audies|ubits|pter|wiki|hdchina|beitai|mteam)[^\]】]*[\]】]"
+);
+pattern!(
+    EMPTY_BRACKETS,
+    r"\[\s*\]|【\s*】|\(\s*\)|（\s*）"
+);
+pattern!(
+    LEADING_SUBGROUP,
+    r"^\[([A-Za-z0-9._\-& ]{2,24})\]\s+(.+)$"
+);
+pattern!(
+    CJK_BRACKET_EN,
+    r"^(.+?\p{Han}.*?)\s*\[([A-Za-z][^\]]+)\]$"
 );
 pattern!(
     DISC_EXTRA_DESC,
@@ -298,14 +310,18 @@ pub(super) fn scan(s: &str) -> Tokens {
         }
     }
     let s = DISC_PART_EP.replace_all(&s, " ");
-    if episode.is_none() && loose(&s).is_none() {
-        if let Some(ep) = PART
+    if episode.is_none() {
+        if let Some(part_ep) = PART
             .captures(&s)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
             .map(|m| if m.as_str() == "上" { 1 } else { 2 })
         {
-            episode = Some(ep);
-            part_only_episode = true;
+            if let Some(real_ep) = loose(&s) {
+                episode = Some(real_ep);
+            } else {
+                episode = Some(part_ep);
+                part_only_episode = true;
+            }
         }
     }
     let s = PART.replace_all(&s, " ");
@@ -321,6 +337,18 @@ pub(super) fn scan(s: &str) -> Tokens {
         let post = c.get(3).map_or("", |m| m.as_str());
         format!("{pre} {post}")
     });
+    let s = EMPTY_BRACKETS.replace_all(&s, " ");
+    let s = EMPTY_BRACKETS.replace_all(&s, " ");
+    let s = if let Some(c) = LEADING_SUBGROUP.captures(s.trim()) {
+        let rest = trim(&c[2]);
+        if !rest.is_empty() && rest.chars().any(char::is_alphabetic) {
+            c[2].to_owned()
+        } else {
+            s.into_owned()
+        }
+    } else {
+        s.into_owned()
+    };
     let s_for_special = DISC_EXTRA_DESC.replace_all(&s, " ");
     let special_hit = SPECIAL.is_match(&s_for_special)
         || (!has_explicit_ep && OP_ED_SPECIAL.is_match(&s_for_special));
@@ -342,7 +370,7 @@ pub(super) fn scan(s: &str) -> Tokens {
     } else {
         None
     };
-    let mut title = trim(&s);
+    let mut title = s.trim();
     let mut year = None;
     let valid_years: Vec<_> = YEAR
         .captures_iter(title)
@@ -353,7 +381,8 @@ pub(super) fn scan(s: &str) -> Tokens {
         })
         .collect();
     if let Some(&(m, y)) = valid_years.last() {
-        let before = trim(&title[..m.start()]);
+        let before_raw = title[..m.start()].trim_end_matches(|c: char| c.is_whitespace() || "[({（【".contains(c));
+        let before = trim(before_raw);
         let after = trim(&title[m.end()..]);
         let is_title_1900 = y == 1900
             && (before.to_ascii_lowercase().ends_with("of")
@@ -363,13 +392,16 @@ pub(super) fn scan(s: &str) -> Tokens {
         if !is_title_1900 {
             if !before.is_empty() {
                 year = Some(y);
-                title = before;
+                title = before_raw.trim();
             } else if after.chars().any(char::is_alphabetic) {
                 year = Some(y);
                 title = after;
             }
         }
     }
+    let bracket_split = CJK_BRACKET_EN
+        .captures(title)
+        .map(|c| (trim(&c[1]).to_owned(), trim(&c[2]).to_owned()));
     let normalized = trim(title).replace(['.', '_'], " ");
     let normalized = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     let normalized = if let Some(m) = RELEASE_GROUP_TAIL.find(&normalized) {
@@ -387,7 +419,9 @@ pub(super) fn scan(s: &str) -> Tokens {
         normalized
     };
     let normalized = LANG_VERSION_TAIL.replace(&normalized, "").trim().to_owned();
-    let (title, english) = if let Some(c) = TITLES.captures(&normalized) {
+    let (title, english) = if let Some((cn, en)) = bracket_split {
+        (cn, Some(en))
+    } else if let Some(c) = TITLES.captures(&normalized) {
         (trim(&c[1]).to_owned(), Some(trim(&c[2]).to_owned()))
     } else if let Some(c) = REVERSE_TITLES.captures(&normalized) {
         (trim(&c[2]).to_owned(), Some(trim(&c[1]).to_owned()))

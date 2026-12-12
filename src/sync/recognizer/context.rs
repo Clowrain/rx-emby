@@ -231,7 +231,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                 .is_some_and(|leaves| leaves.len() > 1 && leaves.contains(*leaf))
         }) {
             if let Some(caps) = INDEX.captures(leaf) {
-                let (name, _) = words::apply(rules, &caps[1], &mut Vec::new());
+                let (name, _) = words::apply(rules, &caps[2], &mut Vec::new());
                 let parsed = tokens::scan(&name);
                 let (raw, _) = words::apply(rules, leaf, &mut Vec::new());
                 let raw = tokens::scan(&raw);

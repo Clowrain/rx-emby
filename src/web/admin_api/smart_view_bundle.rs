@@ -883,6 +883,7 @@ mod tests {
                 icon_type: "movies".into(),
                 sort_order: 10,
                 is_enabled: true,
+                audience: vec![],
                 cover_image: Some(assigned_key.clone()),
                 filter_rules: VirtualLibraryRule::default(),
             }],

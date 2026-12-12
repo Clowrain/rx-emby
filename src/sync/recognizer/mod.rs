@@ -1,6 +1,8 @@
 mod context;
 mod filter;
 pub(crate) mod mojibake;
+#[cfg(test)]
+mod tests;
 mod tokens;
 mod words;
 
