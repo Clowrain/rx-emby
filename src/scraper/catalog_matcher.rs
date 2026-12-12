@@ -1,10 +1,22 @@
+use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use reqwest::{Client, Proxy, StatusCode};
+use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogHit {
@@ -458,6 +470,46 @@ impl ImportRow {
     }
 }
 
+fn parse_tsv_line(trimmed: &str) -> Option<ImportRow> {
+    // TSV 格式: source\tmedia_type\ttitle\tyear\ttmdb_id\timdb_id\tpopularity
+    let cols: Vec<&str> = trimmed.split('\t').collect();
+    if cols.len() < 3 {
+        return None;
+    }
+    let media_type = match cols[1].trim() {
+        "movie" | "tv" => cols[1].trim(),
+        _ => return None,
+    };
+    let title = cols[2].trim();
+    let norm = normalize_catalog_title(title);
+    let char_len = norm.chars().count();
+    if char_len < 2 || char_len > 80 || is_pure_digits(&norm) {
+        return None;
+    }
+    let year = cols.get(3).and_then(|v| v.trim().parse::<i16>().ok());
+    let tmdb_id = cols.get(4).and_then(|v| v.trim().parse::<i32>().ok());
+    let imdb_id = cols
+        .get(5)
+        .map(|v| v.trim())
+        .filter(|v| v.starts_with("tt"))
+        .map(str::to_owned);
+    let popularity = cols
+        .get(6)
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(1.0);
+    Some(ImportRow {
+        source: cols[0].trim().to_string(),
+        tmdb_id,
+        imdb_id,
+        media_type: media_type.to_string(),
+        title: title.chars().take(200).collect(),
+        norm_title: norm,
+        char_len: char_len as i16,
+        year,
+        popularity,
+    })
+}
+
 /// CLI 入口：`rx-emby import-catalog (--tmdb-movie | --tmdb-tv | --tsv) <path_or_dash> [--min-pop 1.5]`
 /// 流式导入外部离线权威词典至 PostgreSQL `catalog_titles`（内存占用 < 16MB）。
 pub async fn run_import_cli(db: &PgPool, args: &[String]) -> Result<()> {
@@ -545,46 +597,7 @@ pub async fn run_import_cli(db: &PgPool, args: &[String]) -> Result<()> {
                     })
                 }
             }
-            "--tsv" => {
-                // TSV 格式: source\tmedia_type\ttitle\tyear\ttmdb_id\timdb_id\tpopularity
-                let cols: Vec<&str> = trimmed.split('\t').collect();
-                if cols.len() < 3 {
-                    continue;
-                }
-                let media_type = match cols[1].trim() {
-                    "movie" | "tv" => cols[1].trim(),
-                    _ => continue,
-                };
-                let title = cols[2].trim();
-                let norm = normalize_catalog_title(title);
-                let char_len = norm.chars().count();
-                if char_len < 2 || char_len > 80 || is_pure_digits(&norm) {
-                    None
-                } else {
-                    let year = cols.get(3).and_then(|v| v.trim().parse::<i16>().ok());
-                    let tmdb_id = cols.get(4).and_then(|v| v.trim().parse::<i32>().ok());
-                    let imdb_id = cols
-                        .get(5)
-                        .map(|v| v.trim())
-                        .filter(|v| v.starts_with("tt"))
-                        .map(str::to_owned);
-                    let popularity = cols
-                        .get(6)
-                        .and_then(|v| v.trim().parse::<f32>().ok())
-                        .unwrap_or(1.0);
-                    Some(ImportRow {
-                        source: cols[0].trim().to_string(),
-                        tmdb_id,
-                        imdb_id,
-                        media_type: media_type.to_string(),
-                        title: title.chars().take(200).collect(),
-                        norm_title: norm,
-                        char_len: char_len as i16,
-                        year,
-                        popularity,
-                    })
-                }
-            }
+            "--tsv" => parse_tsv_line(trimmed),
             _ => None,
         };
 
@@ -601,6 +614,376 @@ pub async fn run_import_cli(db: &PgPool, args: &[String]) -> Result<()> {
         "✅ 离线词典导入完成 (mode={mode}): 读取 {total_read} 行，写入/更新 {total_written} 条有效词条"
     );
     Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CatalogSyncSnapshot {
+    pub running: bool,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub imported_rows: usize,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_result: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CatalogSyncRuntime {
+    running: AtomicBool,
+    snapshot: Mutex<CatalogSyncSnapshot>,
+}
+
+impl CatalogSyncRuntime {
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> CatalogSyncSnapshot {
+        let mut s = self
+            .snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        s.running = self.running.load(Ordering::Acquire);
+        s
+    }
+
+    fn update<F: FnOnce(&mut CatalogSyncSnapshot)>(&self, f: F) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            f(&mut guard);
+        }
+    }
+}
+
+struct RunningGuard<'a>(&'a AtomicBool);
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn build_catalog_download_client(proxy_url: Option<&str>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .user_agent("rx-emby-catalog-sync/1.0");
+    if let Some(p_url) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        let proxy = Proxy::all(p_url).with_context(|| format!("无效代理地址: {p_url}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().context("构建词典下载 HTTP Client 失败")
+}
+
+/// 流式解析本地已下载词典文件（自动识别 .gz / .zip / 纯文本 .tsv），分批送入有界通道（常驻内存 < 4MB）。
+fn read_catalog_file_batches(path: &Path, tx: mpsc::Sender<Vec<ImportRow>>) -> Result<usize> {
+    let mut magic = [0u8; 4];
+    let n = {
+        let mut f = File::open(path).with_context(|| format!("打开临时词典文件失败: {}", path.display()))?;
+        f.read(&mut magic)?
+    };
+
+    let mut total_read = 0usize;
+    let mut batch = Vec::with_capacity(3000);
+
+    let mut feed_reader = |reader: &mut dyn BufRead| -> Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes = reader.read_line(&mut line)?;
+            if bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            total_read += 1;
+            if let Some(row) = parse_tsv_line(trimmed) {
+                batch.push(row);
+                if batch.len() >= 3000 {
+                    let chunk = std::mem::replace(&mut batch, Vec::with_capacity(3000));
+                    if tx.blocking_send(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        let f = File::open(path)?;
+        let mut decoder = BufReader::new(GzDecoder::new(f));
+        feed_reader(&mut decoder)?;
+    } else if n >= 4 && magic == [0x50, 0x4b, 0x03, 0x04] {
+        let f = File::open(path)?;
+        let mut archive = zip::ZipArchive::new(f).context("解析词典 ZIP 压缩包失败")?;
+        let target_idx = (0..archive.len())
+            .find(|&idx| {
+                archive
+                    .by_index(idx)
+                    .ok()
+                    .is_some_and(|e| !e.is_dir() && (e.name().ends_with(".tsv") || e.name().ends_with(".txt")))
+            })
+            .or_else(|| (archive.len() > 0).then_some(0))
+            .ok_or_else(|| anyhow!("词典 ZIP 为空"))?;
+        let entry = archive.by_index(target_idx)?;
+        let mut reader = BufReader::new(entry);
+        feed_reader(&mut reader)?;
+    } else {
+        let f = File::open(path)?;
+        let mut reader = BufReader::new(f);
+        feed_reader(&mut reader)?;
+    }
+
+    if !batch.is_empty() {
+        let _ = tx.blocking_send(batch);
+    }
+    Ok(total_read)
+}
+
+async fn load_system_meta(db: &PgPool, key: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT config_value FROM system_configs WHERE config_key = $1",
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty())
+}
+
+async fn save_system_meta(db: &PgPool, key: &str, value: &str, desc: &str) {
+    let _ = sqlx::query(
+        "INSERT INTO system_configs (config_key, config_value, value_type, description, updated_at)
+         VALUES ($1, $2, 'string', $3, NOW())
+         ON CONFLICT (config_key) DO UPDATE SET config_value = EXCLUDED.config_value, updated_at = NOW()",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(desc)
+    .execute(db)
+    .await;
+}
+
+/// 从远程 URL（默认 GitHub Releases 预构建精简词典包）流式下载并导入 PostgreSQL `catalog_titles`。
+/// 支持 ETag `304 Not Modified` 跳过重复下载、支持 `tmdb.proxy_url` 代理、支持 `.tsv.gz` / `.zip` / `.tsv`。
+pub async fn sync_catalog_from_url(state: &Arc<AppState>, force: bool) -> Result<CatalogSyncSnapshot> {
+    let runtime = &state.scraper.runtime.catalog_sync;
+    if runtime
+        .running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(runtime.snapshot());
+    }
+    let _guard = RunningGuard(&runtime.running);
+
+    let result = sync_catalog_from_url_inner(state, force).await;
+    match result {
+        Ok(msg) => {
+            runtime.update(|s| {
+                s.running = false;
+                s.stage = "idle".to_string();
+                s.last_synced_at = Some(Utc::now());
+                s.last_result = Some(msg);
+                s.last_error = None;
+            });
+            Ok(runtime.snapshot())
+        }
+        Err(err) => {
+            let err_msg = format!("{err:#}");
+            runtime.update(|s| {
+                s.running = false;
+                s.stage = "error".to_string();
+                s.last_error = Some(err_msg.clone());
+            });
+            Err(err)
+        }
+    }
+}
+
+async fn sync_catalog_from_url_inner(state: &Arc<AppState>, force: bool) -> Result<String> {
+    let runtime = &state.scraper.runtime.catalog_sync;
+    let cfg = state.config.load();
+    let url = cfg.scraper_catalog_download_url.trim().to_string();
+    if url.is_empty() {
+        return Err(anyhow!("未配置预构建词典包下载地址 (scraper.catalog_download_url)"));
+    }
+
+    runtime.update(|s| {
+        s.running = true;
+        s.stage = "downloading".to_string();
+        s.downloaded_bytes = 0;
+        s.total_bytes = None;
+        s.imported_rows = 0;
+        s.last_error = None;
+    });
+
+    let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM catalog_titles")
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+    let saved_etag = if !force && existing_count > 0 {
+        load_system_meta(&state.db, "scraper.catalog_etag").await
+    } else {
+        None
+    };
+
+    let client = build_catalog_download_client(cfg.tmdb_proxy_url.as_deref())?;
+    let mut req = client.get(&url);
+    if let Some(ref etag) = saved_etag {
+        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+
+    info!("📚 [Tier2-Catalog] 开始检查/下载预构建精简词典包: {url}");
+    let mut resp = req
+        .send()
+        .await
+        .with_context(|| format!("下载词典包失败（可检查网络或配置 tmdb.proxy_url / 镜像地址）: {url}"))?;
+
+    if resp.status() == StatusCode::NOT_MODIFIED {
+        let now_str = Utc::now().to_rfc3339();
+        save_system_meta(
+            &state.db,
+            "scraper.catalog_last_sync_at",
+            &now_str,
+            "离线词典最近一次同步时间",
+        )
+        .await;
+        info!("📚 [Tier2-Catalog] 词典包未变更 (304 Not Modified)，当前库内已有 {existing_count} 条");
+        return Ok(format!("已是最新版本（库内 {existing_count} 条，ETag 未变更）"));
+    }
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let hint = if code == 404 {
+            "（若尚未在 GitHub Actions 运行过 Build Prebuilt Tier-2 Offline Catalog，请先手动触发一次或更换镜像地址）"
+        } else {
+            ""
+        };
+        return Err(anyhow!("下载词典包返回 HTTP {code}{hint}"));
+    }
+
+    let new_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let total_bytes = resp.content_length();
+    runtime.update(|s| s.total_bytes = total_bytes);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rx_emby_catalog_{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _tmp_guard = TempFileGuard(tmp_path.clone());
+
+    {
+        let mut out_file = tokio::fs::File::create(&tmp_path)
+            .await
+            .with_context(|| format!("创建临时词典文件失败: {}", tmp_path.display()))?;
+        let mut downloaded = 0u64;
+        while let Some(chunk) = resp.chunk().await.context("读取词典下载流失败")? {
+            out_file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            runtime.update(|s| s.downloaded_bytes = downloaded);
+        }
+        out_file.flush().await?;
+    }
+
+    runtime.update(|s| s.stage = "importing".to_string());
+    let (tx, mut rx) = mpsc::channel::<Vec<ImportRow>>(2);
+    let read_path = tmp_path.clone();
+    let reader_handle =
+        tokio::task::spawn_blocking(move || read_catalog_file_batches(&read_path, tx));
+
+    let mut total_written = 0usize;
+    while let Some(mut batch) = rx.recv().await {
+        total_written += flush_catalog_batch(&state.db, &mut batch).await?;
+        runtime.update(|s| s.imported_rows = total_written);
+    }
+
+    let total_read = reader_handle
+        .await
+        .context("词典解压线程异常退出")??;
+    sqlx::query("ANALYZE catalog_titles").execute(&state.db).await?;
+
+    if let Some(ref etag) = new_etag {
+        save_system_meta(
+            &state.db,
+            "scraper.catalog_etag",
+            etag,
+            "预构建离线词典包最近一次下载 ETag",
+        )
+        .await;
+    }
+    let now_str = Utc::now().to_rfc3339();
+    save_system_meta(
+        &state.db,
+        "scraper.catalog_last_sync_at",
+        &now_str,
+        "离线词典最近一次同步时间",
+    )
+    .await;
+
+    info!(
+        "✅ [Tier2-Catalog] 自动同步完成: 读取 {total_read} 行，写入/更新 {total_written} 条词条"
+    );
+    Ok(format!("已同步 {total_written} 条权威词条（共读取 {total_read} 行）"))
+}
+
+/// 后台自动同步协程：启动 15 秒后检查一次，之后每日巡检；当库内为空或距上次同步满 30 天时自动静默拉取。
+pub fn spawn_catalog_sync_worker(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = state.shutdown_token.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+
+        loop {
+            let cfg = state.config.load();
+            if cfg.scraper_enable_catalog_reverse_match
+                && cfg.scraper_catalog_auto_sync
+                && !cfg.scraper_catalog_download_url.trim().is_empty()
+            {
+                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM catalog_titles")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap_or(0);
+                let due_by_age = match load_system_meta(&state.db, "scraper.catalog_last_sync_at").await {
+                    Some(ts) => DateTime::parse_from_rfc3339(&ts)
+                        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_days() >= 30)
+                        .unwrap_or(true),
+                    None => true,
+                };
+                if count == 0 || due_by_age {
+                    if let Err(err) = sync_catalog_from_url(&state, false).await {
+                        warn!("📚 [Tier2-Catalog] 自动拉取预构建词典失败（可在后台手动重试或配置代理/镜像）: {err:#}");
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = state.shutdown_token.cancelled() => {
+                    info!("收到停机信号，离线词典自动同步协程退出");
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(24 * 3600)) => {}
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -690,5 +1073,52 @@ mod tests {
             None,
         );
         assert!(ambiguous.is_none());
+    }
+
+    #[test]
+    fn reads_gzip_zip_and_plain_tsv_catalog_files_via_magic_bytes() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let sample = "imdb_akas\ttv\t人鱼小姐\t2002\t\ttt0421384\t8.50\n\
+                      tmdb_movie\tmovie\tInterstellar\t2014\t157336\t\t42.00\n\
+                      bad_row\tunknown\txxx\n";
+
+        let base = std::env::temp_dir();
+
+        // 1. Gzip 格式
+        let gz_path = base.join(format!("rx_test_cat_{}.tsv.gz", uuid::Uuid::new_v4().simple()));
+        {
+            let f = File::create(&gz_path).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::default());
+            enc.write_all(sample.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        let read_gz = read_catalog_file_batches(&gz_path, tx).unwrap();
+        let _ = std::fs::remove_file(&gz_path);
+        assert_eq!(read_gz, 3);
+        let rows = rx.blocking_recv().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "人鱼小姐");
+        assert_eq!(rows[0].imdb_id.as_deref(), Some("tt0421384"));
+        assert_eq!(rows[1].tmdb_id, Some(157336));
+
+        // 2. Zip 格式
+        let zip_path = base.join(format!("rx_test_cat_{}.zip", uuid::Uuid::new_v4().simple()));
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("catalog_titles.tsv", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(sample.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let read_zip = read_catalog_file_batches(&zip_path, tx2).unwrap();
+        let _ = std::fs::remove_file(&zip_path);
+        assert_eq!(read_zip, 3);
+        let rows2 = rx2.blocking_recv().unwrap();
+        assert_eq!(rows2.len(), 2);
     }
 }

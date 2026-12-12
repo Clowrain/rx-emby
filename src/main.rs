@@ -91,6 +91,8 @@ async fn main() -> Result<()> {
     );
     let sync_worker = sync::spawn_sync_worker(app_state.clone());
     let scraper_worker = scraper::spawn_scrape_worker(app_state.clone(), priority_rx);
+    let catalog_sync_worker =
+        scraper::catalog_matcher::spawn_catalog_sync_worker(app_state.clone());
     let image_cache_worker = image_cache::spawn_image_lru_worker(app_state.clone());
     let resource_monitor = monitor::spawn_resource_monitor(app_state.clone());
 
@@ -131,16 +133,18 @@ async fn main() -> Result<()> {
     .await?;
 
     let workers = async {
-        let (session, sync, scraper, image_cache, monitor) = tokio::join!(
+        let (session, sync, scraper, catalog_sync, image_cache, monitor) = tokio::join!(
             session_cleanup,
             sync_worker,
             scraper_worker,
+            catalog_sync_worker,
             image_cache_worker,
             resource_monitor,
         );
         session.context("等待会话清理任务退出失败")?;
         sync.context("等待同步调度器退出失败")?;
         scraper.context("等待刮削调度器退出失败")?;
+        catalog_sync.context("等待离线词典自动同步任务退出失败")?;
         image_cache.context("等待图片缓存任务退出失败")?;
         monitor.context("等待资源监控任务退出失败")?;
         Ok::<(), anyhow::Error>(())

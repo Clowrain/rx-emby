@@ -748,6 +748,13 @@ fn validate_runtime_config(cfg: &DynamicConfig) -> Result<()> {
             "LLM API base",
         )?;
     }
+    if !cfg.scraper_catalog_download_url.trim().is_empty() {
+        validate_url(
+            &cfg.scraper_catalog_download_url,
+            &["http", "https"],
+            "catalog download",
+        )?;
+    }
     anyhow::ensure!(
         matches!(
             cfg.scraper_llm_reasoning_effort.as_str(),

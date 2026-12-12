@@ -183,6 +183,7 @@ pub struct ScrapeRuntime {
     history: std::sync::Mutex<VecDeque<ScrapeTaskRecord>>,
     wake: Notify,
     pub llm_throttle: llm::LlmThrottle,
+    pub catalog_sync: catalog_matcher::CatalogSyncRuntime,
 }
 
 pub struct ScrapeSnapshot {

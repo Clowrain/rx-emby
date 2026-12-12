@@ -72,8 +72,11 @@ pub(super) async fn get_funnel_status(
     Ok(Json(json!({
         "catalog": {
             "enabled": cfg.scraper_enable_catalog_reverse_match,
+            "auto_sync": cfg.scraper_catalog_auto_sync,
+            "download_url": cfg.scraper_catalog_download_url,
             "total": catalog_total,
             "by_source": catalog_sources,
+            "sync": state.scraper.runtime.catalog_sync.snapshot(),
         },
         "llm": {
             "enabled": cfg.scraper_llm_enabled,
@@ -128,6 +131,38 @@ pub(super) async fn run_llm_batch(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
     Ok(Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct TriggerCatalogSyncReq {
+    force: Option<bool>,
+}
+
+/// 异步触发预构建精简词典包下载与流式导入，避免长连接超时。
+pub(super) async fn trigger_catalog_sync(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<TriggerCatalogSyncReq>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let force = body.and_then(|b| b.0.force).unwrap_or(false);
+    if state.scraper.runtime.catalog_sync.is_running() {
+        return Ok(Json(json!({
+            "status": "already_running",
+            "message": "离线词典同步任务正在运行中",
+            "sync": state.scraper.runtime.catalog_sync.snapshot(),
+        })));
+    }
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = crate::scraper::catalog_matcher::sync_catalog_from_url(&state_clone, force).await {
+            tracing::warn!("手动触发离线词典同步失败: {err:#}");
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    Ok(Json(json!({
+        "status": "started",
+        "message": "已启动预构建离线词典下载与流式导入任务",
+        "sync": state.scraper.runtime.catalog_sync.snapshot(),
+    })))
 }
 
 #[derive(Deserialize)]

@@ -190,6 +190,7 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/admin/sync/reparse", post(recognizer::reparse_sync))
         .route("/api/admin/funnel/status", get(funnel::get_funnel_status))
+        .route("/api/admin/catalog/sync", post(funnel::trigger_catalog_sync))
         .route("/api/admin/llm/models", get(funnel::list_llm_models))
         .route("/api/admin/llm/dry-run", post(funnel::dry_run_llm))
         .route("/api/admin/llm/run-batch", post(funnel::run_llm_batch))

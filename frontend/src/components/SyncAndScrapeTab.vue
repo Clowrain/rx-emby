@@ -31,6 +31,8 @@ const SOURCE_AND_FALLBACK_KEYS = [
   'scraper.no_match_policy',
   'scraper.auto_local_categories',
   'scraper.enable_catalog_reverse_match',
+  'scraper.catalog_auto_sync',
+  'scraper.catalog_download_url',
   'scraper.llm_enabled',
   'scraper.llm_api_base_url',
   'scraper.llm_api_key',

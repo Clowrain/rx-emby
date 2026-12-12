@@ -93,7 +93,7 @@
 
 4. **4 级媒体识别漏斗（`migrations/002_recognition_funnel.sql`, `src/scraper/{catalog_matcher,llm,browse_tree}.rs`）**
    - **Tier 1（极简规则 + 置信度）**：`compute_parse_confidence` 为每个目录打分（`2=高置信`、`1=低置信脏串`）并写入 `sync_folders.parse_confidence`；长尾脏串不再堆叠脆弱正则。
-   - **Tier 2（离线权威片名词典反向匹配）**：`catalog_titles` 仅导入外部权威导出（IMDb `title.basics` + `title.akas` 经 `docs/sql/build_imdb_catalog.py` 转换，或 TMDB 官方每日 `.json.gz` 导出，经 `rx-emby import-catalog` 流式入库），严禁回灌库内自解析脏片名；查询走 PostgreSQL B-Tree + `pg_trgm` 索引（零应用内存占用），受最小词长、英文单词边界、年份容差 `<= 1`、最长优先与歧义退回 5 道护栏约束，命中后仍需经 TMDB 校验入库（`match_tier = 2`）。
+   - **Tier 2（离线权威片名词典反向匹配）**：`catalog_titles` 仅导入外部权威导出（默认由 `.github/workflows/build-catalog.yml` 每月自动构建 IMDb `basics+akas+ratings` + TMDB 每日导出精简包并发布到 `catalog-latest` Release，`rx-emby` 启动空库或每 30 天通过 `scraper.catalog_download_url` 配合 ETag 304 流式自动下载/解压入库，支持 `.tsv.gz` / `.zip` / `.tsv` 与 `tmdb.proxy_url` 代理，亦支持 `rx-emby import-catalog` 命令行导入），严禁回灌库内自解析脏片名；查询走 PostgreSQL B-Tree + `pg_trgm` 索引（零应用内存占用），受最小词长、英文单词边界、年份容差 `<= 1`、最长优先与歧义退回 5 道护栏约束，命中后仍需经 TMDB 校验入库（`match_tier = 2`）。
    - **Tier 3（LLM 长尾批量兜底）**：通过 OpenAI / CPAMC 兼容网关按紧凑 TSV 批量解析（默认每批 60 目录、冷却间隔与每日配额护栏、429 15 分钟熔断、兼容 SSE/非流式与可选 `reasoning_effort`）；结果永久写入 `recognition_cache(cache_kind='llm_parse')`；**LLM 永不直接绑定 `tmdb_id`**，`eligible=true` 必须回流 TMDB 校验（`match_tier = 3`），`eligible=false` 直接路由至 Tier 4。
    - **Tier 4（方案 4B 预计算物理目录树）**：当 `scraper.no_match_policy = 'browse_folder'` 时，未命中或非标准影视目录创建 `category = '网盘目录'` 的 `local` 作品并增量维护 `browse_nodes` 预计算树（`match_tier = 4`），Emby 侧暴露独立视图 `lib_folders` / `bdir_<node_id>`（O(1) 索引 + 512 容量 Moka 缓存，零全盘扫描），100% 复用既有播放/字幕/直链契约；Web 后台支持分层浏览与一键「转正入海报墙」（自动裁剪 `browse_nodes` 并记忆 `manual_override`）。
 

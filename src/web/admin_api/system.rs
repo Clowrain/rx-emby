@@ -92,15 +92,20 @@ async fn validate_config_update(key: &str, value: &str) -> Result<(), String> {
         _ => {}
     }
     let url_scheme = match key {
-        "tmdb.api_base_url" | "tmdb.image_base_url" | "alist.base_url" | "scraper.llm_api_base_url" => {
-            Some(&["http", "https"][..])
-        }
+        "tmdb.api_base_url"
+        | "tmdb.image_base_url"
+        | "alist.base_url"
+        | "scraper.llm_api_base_url"
+        | "scraper.catalog_download_url" => Some(&["http", "https"][..]),
         "tmdb.proxy_url" => Some(&["http", "https", "socks5", "socks5h"][..]),
         _ => None,
     };
     if let Some(schemes) = url_scheme {
         if value.trim().is_empty()
-            && matches!(key, "alist.base_url" | "scraper.llm_api_base_url")
+            && matches!(
+                key,
+                "alist.base_url" | "scraper.llm_api_base_url" | "scraper.catalog_download_url"
+            )
         {
             return Ok(());
         }

@@ -85,6 +85,8 @@ pub struct ScraperSection {
     pub no_match_policy: String,
     pub auto_local_categories: String,
     pub enable_catalog_reverse_match: bool,
+    pub catalog_auto_sync: bool,
+    pub catalog_download_url: String,
     pub llm_enabled: bool,
     pub llm_api_base_url: String,
     pub llm_api_key: String,
@@ -106,6 +108,8 @@ impl Default for ScraperSection {
             no_match_policy: "archive".to_string(),
             auto_local_categories: "纪录片,综艺".to_string(),
             enable_catalog_reverse_match: true,
+            catalog_auto_sync: true,
+            catalog_download_url: "https://github.com/Clowrain/rx-emby/releases/download/catalog-latest/catalog_titles.tsv.gz".to_string(),
             llm_enabled: false,
             llm_api_base_url: String::new(),
             llm_api_key: String::new(),
@@ -213,6 +217,8 @@ pub struct DynamicConfig {
     pub scraper_no_match_policy: String,
     pub scraper_auto_local_categories: String,
     pub scraper_enable_catalog_reverse_match: bool,
+    pub scraper_catalog_auto_sync: bool,
+    pub scraper_catalog_download_url: String,
     pub scraper_llm_enabled: bool,
     pub scraper_llm_api_base_url: String,
     pub scraper_llm_api_key: String,
@@ -294,6 +300,8 @@ impl BootstrapFileConfig {
         env_str("SCRAPER_NO_MATCH_POLICY", &mut self.scraper.no_match_policy);
         env_str("SCRAPER_AUTO_LOCAL_CATEGORIES", &mut self.scraper.auto_local_categories);
         env_parse("SCRAPER_ENABLE_CATALOG_REVERSE_MATCH", &mut self.scraper.enable_catalog_reverse_match);
+        env_parse("SCRAPER_CATALOG_AUTO_SYNC", &mut self.scraper.catalog_auto_sync);
+        env_str("SCRAPER_CATALOG_DOWNLOAD_URL", &mut self.scraper.catalog_download_url);
         env_parse("SCRAPER_LLM_ENABLED", &mut self.scraper.llm_enabled);
         env_str("SCRAPER_LLM_API_BASE_URL", &mut self.scraper.llm_api_base_url);
         env_str("SCRAPER_LLM_API_KEY", &mut self.scraper.llm_api_key);
@@ -362,6 +370,8 @@ impl BootstrapFileConfig {
             scraper_no_match_policy: self.scraper.no_match_policy,
             scraper_auto_local_categories: self.scraper.auto_local_categories,
             scraper_enable_catalog_reverse_match: self.scraper.enable_catalog_reverse_match,
+            scraper_catalog_auto_sync: self.scraper.catalog_auto_sync,
+            scraper_catalog_download_url: self.scraper.catalog_download_url.trim().to_string(),
             scraper_llm_enabled: self.scraper.llm_enabled,
             scraper_llm_api_base_url: self.scraper.llm_api_base_url.trim_end_matches('/').to_string(),
             scraper_llm_api_key: self.scraper.llm_api_key,
@@ -591,6 +601,20 @@ impl DynamicConfig {
             "bool",
             "启用外部离线词典反向匹配（Tier 2）",
             |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "scraper.catalog_auto_sync",
+            self.scraper_catalog_auto_sync,
+            "bool",
+            "自动下载并定期更新预构建精简词典包（默认每 30 天检查 ETag）",
+            |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "scraper.catalog_download_url",
+            self.scraper_catalog_download_url,
+            "string",
+            "预构建精简词典包下载地址（支持 .tsv.gz / .zip / .tsv 及加速镜像）",
+            |s: &str| Ok::<_, ()>(s.trim().to_string())
         );
         merge_field!(
             "scraper.llm_enabled",

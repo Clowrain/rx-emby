@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, onUnmounted } from 'vue'
 import {
   Layers,
   BookOpen,
@@ -12,6 +12,7 @@ import {
   Home,
   ArrowLeft,
   RefreshCw,
+  Download,
   Search,
   Sparkles,
   Play,
@@ -29,6 +30,8 @@ const toast = useToast()
 
 const status = ref(null)
 const loadingStatus = ref(false)
+const syncingCatalog = ref(false)
+let catalogPollTimer = null
 
 // LLM 模型拉取与 10 条试跑
 const models = ref([])
@@ -66,11 +69,60 @@ async function loadStatus() {
   loadingStatus.value = true
   try {
     status.value = await adminApi.getFunnelStatus()
+    if (status.value?.catalog?.sync?.running) {
+      scheduleCatalogPoll()
+    } else {
+      stopCatalogPoll()
+    }
   } catch (err) {
     toast.error('加载识别漏斗状态失败：' + err.message)
   } finally {
     loadingStatus.value = false
   }
+}
+
+function scheduleCatalogPoll() {
+  if (catalogPollTimer) return
+  catalogPollTimer = setInterval(() => {
+    loadStatus()
+  }, 2000)
+}
+
+function stopCatalogPoll() {
+  if (catalogPollTimer) {
+    clearInterval(catalogPollTimer)
+    catalogPollTimer = null
+  }
+}
+
+async function handleSyncCatalog(force = false) {
+  syncingCatalog.value = true
+  try {
+    const res = await adminApi.syncCatalog(force)
+    toast.success(res.message || '已开始同步预构建词典包')
+    await loadStatus()
+    scheduleCatalogPoll()
+  } catch (err) {
+    toast.error('触发词典同步失败：' + err.message)
+  } finally {
+    syncingCatalog.value = false
+  }
+}
+
+function formatCatalogProgress(sync) {
+  if (!sync) return ''
+  if (sync.stage === 'downloading') {
+    const dlMb = ((sync.downloaded_bytes || 0) / 1024 / 1024).toFixed(1)
+    if (sync.total_bytes) {
+      const totalMb = (sync.total_bytes / 1024 / 1024).toFixed(1)
+      return `下载中 ${dlMb} / ${totalMb} MB`
+    }
+    return `下载中 ${dlMb} MB`
+  }
+  if (sync.stage === 'importing') {
+    return `流式导入中 ${(sync.imported_rows || 0).toLocaleString()} 条…`
+  }
+  return '同步中…'
 }
 
 async function loadBrowseNodes(nextParentId = parentId.value) {
@@ -239,6 +291,10 @@ onMounted(() => {
   loadStatus()
   loadBrowseNodes(0)
 })
+
+onUnmounted(() => {
+  stopCatalogPoll()
+})
 </script>
 
 <template>
@@ -268,19 +324,28 @@ onMounted(() => {
             <BookOpen class="w-3.5 h-3.5 text-sky-400" />
             Tier 2 · 离线权威词典
           </span>
-          <span
-            class="font-mono text-[11px]"
-            :class="status?.catalog?.enabled ? 'text-sky-400' : 'text-slate-500'"
+          <button
+            type="button"
+            @click="handleSyncCatalog(false)"
+            :disabled="syncingCatalog || status?.catalog?.sync?.running"
+            class="cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] bg-sky-500/15 border border-sky-500/30 text-sky-300 hover:bg-sky-500/25 disabled:opacity-50"
           >
-            {{ status?.catalog?.enabled ? '已开启' : '已关闭' }}
-          </span>
+            <Download class="w-3 h-3" :class="{ 'animate-bounce': status?.catalog?.sync?.running }" />
+            <span>{{ status?.catalog?.sync?.running ? '同步中' : '同步词典包' }}</span>
+          </button>
         </div>
         <div class="text-xl font-bold text-white tabular-nums">
           {{ (status?.catalog?.total || 0).toLocaleString() }}
           <span class="text-xs font-normal text-slate-400">词条</span>
         </div>
-        <p class="text-[11px] text-slate-500">
-          反向捞回 {{ tierSummary(2).folders.toLocaleString() }} 目录 · 零应用内存占用
+        <p v-if="status?.catalog?.sync?.running" class="text-[11px] text-sky-300 font-mono">
+          {{ formatCatalogProgress(status.catalog.sync) }}
+        </p>
+        <p v-else-if="status?.catalog?.sync?.last_error" class="text-[11px] text-rose-400 truncate" :title="status.catalog.sync.last_error">
+          {{ status.catalog.sync.last_error }}
+        </p>
+        <p v-else class="text-[11px] text-slate-500 truncate" :title="status?.catalog?.sync?.last_result || ''">
+          {{ status?.catalog?.sync?.last_result || `反向捞回 ${tierSummary(2).folders.toLocaleString()} 目录 · 自动更新${status?.catalog?.auto_sync ? '开' : '关'}` }}
         </p>
       </div>
 

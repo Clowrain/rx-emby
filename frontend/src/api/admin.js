@@ -226,6 +226,13 @@ export const adminApi = {
   getFunnelStatus() {
     return requestJson('/api/admin/funnel/status')
   },
+  syncCatalog(force = false) {
+    return requestJson('/api/admin/catalog/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force })
+    })
+  },
   listLlmModels() {
     return requestJson('/api/admin/llm/models')
   },

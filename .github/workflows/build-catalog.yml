@@ -1,0 +1,108 @@
+name: Build Prebuilt Tier-2 Offline Catalog
+
+on:
+  schedule:
+    # 每月 1 日 UTC 03:00 自动重建权威精简词典包
+    - cron: "0 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      min_votes:
+        description: "非中文译名作品最低 IMDb 投票数（默认 50）"
+        required: false
+        default: "50"
+
+permissions:
+  contents: write
+
+jobs:
+  build-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download official IMDb datasets
+        run: |
+          mkdir -p /tmp/catalog
+          curl -fsSL --retry 3 -o /tmp/catalog/title.basics.tsv.gz https://datasets.imdbws.com/title.basics.tsv.gz
+          curl -fsSL --retry 3 -o /tmp/catalog/title.akas.tsv.gz https://datasets.imdbws.com/title.akas.tsv.gz
+          curl -fsSL --retry 3 -o /tmp/catalog/title.ratings.tsv.gz https://datasets.imdbws.com/title.ratings.tsv.gz
+
+      - name: Download latest official TMDB daily exports (best effort)
+        run: |
+          for days_ago in 1 2 3; do
+            D=$(date -u -d "-${days_ago} days" +"%m_%d_%Y")
+            echo "Trying TMDB export date: ${D}"
+            if curl -fsSL -o /tmp/catalog/movie_ids.json.gz "http://files.tmdb.org/p/exports/movie_ids_${D}.json.gz" \
+              && curl -fsSL -o /tmp/catalog/tv_series_ids.json.gz "http://files.tmdb.org/p/exports/tv_series_ids_${D}.json.gz"; then
+              echo "Downloaded TMDB exports for ${D}"
+              exit 0
+            fi
+          done
+          echo "::warning::TMDB daily export unavailable, continuing with IMDb-only catalog"
+          rm -f /tmp/catalog/movie_ids.json.gz /tmp/catalog/tv_series_ids.json.gz
+
+      - name: Build compact deduplicated catalog_titles.tsv.gz
+        run: |
+          MIN_VOTES="${{ github.event.inputs.min_votes || '50' }}"
+          EXTRA_ARGS=()
+          if [ -f /tmp/catalog/movie_ids.json.gz ]; then
+            EXTRA_ARGS+=(--tmdb-movie /tmp/catalog/movie_ids.json.gz)
+          fi
+          if [ -f /tmp/catalog/tv_series_ids.json.gz ]; then
+            EXTRA_ARGS+=(--tmdb-tv /tmp/catalog/tv_series_ids.json.gz)
+          fi
+          python3 docs/sql/build_imdb_catalog.py \
+            --basics /tmp/catalog/title.basics.tsv.gz \
+            --akas /tmp/catalog/title.akas.tsv.gz \
+            --ratings /tmp/catalog/title.ratings.tsv.gz \
+            "${EXTRA_ARGS[@]}" \
+            --min-votes "${MIN_VOTES}" \
+            --output /tmp/catalog/catalog_titles.tsv.gz
+
+          ROWS=$(gzip -dc /tmp/catalog/catalog_titles.tsv.gz | wc -l | tr -d ' ')
+          BYTES=$(stat -c%s /tmp/catalog/catalog_titles.tsv.gz)
+          SHA256=$(sha256sum /tmp/catalog/catalog_titles.tsv.gz | awk '{print $1}')
+          BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          cat <<EOF > /tmp/catalog/catalog_manifest.json
+          {
+            "built_at": "${BUILT_AT}",
+            "rows": ${ROWS},
+            "size_bytes": ${BYTES},
+            "sha256": "${SHA256}",
+            "min_votes": ${MIN_VOTES}
+          }
+          EOF
+          cat /tmp/catalog/catalog_manifest.json
+
+      - name: Publish rolling Release (catalog-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="catalog-latest"
+          NOTES="自动构建的 Tier 2 离线权威片名词典包（IMDb 中/港/台/日/韩/英美官方片名与别名 + TMDB 官方每日导出）。
+
+          \`\`\`json
+          $(cat /tmp/catalog/catalog_manifest.json)
+          \`\`\`
+
+          RX-Emby 默认自动拉取此 Release 的 \`catalog_titles.tsv.gz\`，无需手工运行 Python。"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              /tmp/catalog/catalog_titles.tsv.gz \
+              /tmp/catalog/catalog_manifest.json \
+              --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" \
+              /tmp/catalog/catalog_titles.tsv.gz \
+              /tmp/catalog/catalog_manifest.json \
+              --title "Tier-2 Prebuilt Offline Catalog (Latest)" \
+              --notes "${NOTES}"
+          fi
