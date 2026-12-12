@@ -378,6 +378,8 @@ pub(super) fn is_category_bucket_dir(seg: &str) -> bool {
             | "综艺"
             | "音乐"
             | "纪录片"
+            | "儿童"
+            | "少儿"
             | "刮削失败"
             | "每日更新"
             | "日本"
@@ -405,6 +407,12 @@ pub(super) fn is_category_bucket_dir(seg: &str) -> bool {
             | "英国"
             | "法国"
             | "德国"
+            | "宇宙"
+            | "宇宙太空"
+            | "动画片"
+            | "国语配音"
+            | "movies"
+            | "Movies"
     )
 }
 
@@ -413,17 +421,17 @@ pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
         "合集",
         "系列",
         "全集",
-        "宇宙",
+        "电影宇宙",
+        "漫威宇宙",
+        "扩展宇宙",
+        "x战警宇宙",
+        "招魂宇宙",
+        "怪兽宇宙",
         "电影合集",
         "系列电影",
-        "国语配音",
         "演唱会",
-        "纪录片",
-        "动画片",
         "剧场版合集",
-        "bdrip",
         "collection",
-        "movies",
     ];
     let trimmed = seg.trim();
     if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {

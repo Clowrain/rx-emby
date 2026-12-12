@@ -57,7 +57,7 @@
 ### 2. 目录回溯与归属（`src/sync/recognizer/mod.rs`, `src/sync/parser.rs`）
 
 1. **分类与辅助目录跳过**
-   - `is_collection_or_category_folder` 跳过单个英文字母索引目录（`A~Z`）与精确匹配的国别/分类桶（`日本`、`欧美`、`国漫`、`日漫`、`港台`、`外语`、`纪录片` 等，仅整段相等触发，保护《日本沉没》等真实片名）。
+   - `is_collection_or_category_folder` 跳过单个英文字母索引目录（`A~Z`）与精确匹配的国别/分类桶（`日本`、`欧美`、`国漫`、`日漫`、`港台`、`外语`、`纪录片`、`动画片`、`宇宙`、`宇宙太空` 等，仅整段相等触发，保护《日本沉没》《数码宝贝07宇宙：应用怪兽》《关口知宏中国铁道大纪行》等真实片名）；子串合集词仅保留明确合集/电影宇宙词（`合集`/`系列`/`全集`/`电影宇宙`/`漫威宇宙` 等），不包含 `宇宙`/`bdrip`/`纪录片`/`动画片`。
    - `mod.rs` 回溯时跳过纯 4 位年份子目录、年份区间、数字区间合集子目录（如 `1-12合集`、`01-20全集`）、特别篇目录，以及原始名或剥季号后命中 `is_auxiliary_subdir` 的子目录（含中英文纯语种/音轨标签 `English`/`Chinese`/`国语`/`粤语`、`S04(繁体字幕)`、`TV动画版 1080 h265 10bit`）；当文件名本身为纯语种/结构词且落于合集目录时继续向上回溯至真实作品目录（如 `大块头玛泽 Big Muzzy/1-12合集/English.avi` 归属 `大块头玛泽`，保护《The English Patient》等真实片名）。
    - 文件无独立年份且文件名片名为纯 4 位年份（`1900..=2028`，如 `吞噬星空剧场版 决战原始星/2026.2160p.WEB-DL.mp4`），且父目录为不同名的真实片名时，转作 `year` 并回溯取父目录片名（保护 `1917 (2019)`、`2012 (2009)` 及 `韩国原盘/1987.iso`）。
 2. **电影分段单文件保持 `movie`**
@@ -101,7 +101,9 @@
 
 1. **Tier 1 刮削校验（`src/scraper/mod.rs`, `douban.rs`）**
    - `parsed_tmdb_id` 复用本地 `media_works` 时校验标题相关性与年份差（`<= 2`）；单文件目录（`ep_count <= 1 && max_season <= 1`）直查 `tv` 失败时回退 `movie`。
-   - `search_tmdb_titles` 主搜（`score > 0`）无命中时，启用两类兜底：① 带精确年份（`search_year == year`）且结果 `<= 3` 条、首条年份与类型完全一致的跨语种候选；② `tv` 剧集末尾单数字 `2..=9`（`家政夫三田园4`）去尾数字重试。
+   - 没有明确 ID 时，置信度 `<= 1` 的目录跳过 Tier 1 按片名复用和外部搜索，交给 Tier 2 词典。同步入库仅对高置信且带年份的目录复用片名匹配结果。
+   - 无年份时，归一化后不足 6 个字符的 ASCII 片名、至多 2 个汉字的中文片名跳过关键词查询。其余片名须与候选的译名或原名完全相同。合并中英文查询返回的同类型候选，仅有一个作品 ID 时才绑定；TMDB 出现多个同名 ID 时转入 LLM 或按未命中策略处理。
+   - 带年份的 TMDB 搜索要求片名或原名的归一化相似度至少 75%。年份与类型吻合仍须通过片名校验。带年份剧集可对末尾单数字 `2..=9` 去尾重试（如 `家政夫三田园4`）。
    - 豆瓣 `/j/subject_suggest` 过滤 `celebrity` 影人条目，JSON-LD 解析前清理未转义 ASCII 控制字符。
 2. **Tier 2 离线词典（`src/scraper/catalog_matcher.rs`, `.github/workflows/build-catalog.yml`）**
    - 词典仅来自外部数据源：GitHub Actions 每月由 `docs/sql/build_imdb_catalog.py` 合并 IMDb（`basics + akas + ratings`）与 TMDB 每日导出生成 `catalog_titles.tsv.gz` 发布到 `catalog-latest` Release；服务端启动 15 秒后及每 24 小时检查一次，空库或满 30 天时流式下载（支持 ETag `304`、`tmdb.proxy_url`、`.tsv.gz`/`.zip`/`.tsv` 魔数识别，批大小 3000 行）。亦可通过 `rx-emby import-catalog` 命令行导入。
@@ -124,6 +126,7 @@
 ```bash
 # 识别与 4 级漏斗单元测试（每次改动后必跑）
 cargo test --bin rx-emby sync::recognizer::tests
+cargo test --bin rx-emby scraper::title_search_tests
 cargo test --bin rx-emby scraper::catalog_matcher::tests
 cargo test --bin rx-emby scraper::llm::tests
 cargo test --bin rx-emby scraper::browse_tree::tests

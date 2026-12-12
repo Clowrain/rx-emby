@@ -567,3 +567,35 @@ fn generic_language_filename_under_range_collection_walks_up_to_show_folder() {
     assert_eq!(recs[2].year, Some(1993));
     assert_eq!(recs[2].inferred_media_type, "movie");
 }
+
+#[test]
+fn titles_containing_universe_or_bdrip_not_treated_as_collection_folders() {
+    let recs = recognize(&[
+        // 正例 1：片名含「宇宙」的剧集目录必须被当作真实作品目录，保留片名与年份 2016
+        "/动漫/儿童/【合集】爷青回/数码宝贝(1999) [七季全]/数码宝贝07宇宙：应用怪兽(2016) [国语]/S01E01.mkv",
+        // 正例 2：片名含 BDRip 的番剧目录不能被当作合集跳过
+        "/动漫/日漫/[LoliHouse] Danganronpa 3 [BDRip 1080p HEVC-10bit FLAC]/01.mkv",
+        "/动漫/日漫/[LoliHouse] Danganronpa 3 [BDRip 1080p HEVC-10bit FLAC]/02.mkv",
+        // 正例 3：片名含「纪录片」的作品目录不能被当作合集跳过
+        "/纪录片/历史/[道兰][NHK纪录片]关口知宏中国铁道大纪行/01.mp4",
+        "/纪录片/历史/[道兰][NHK纪录片]关口知宏中国铁道大纪行/02.mp4",
+        "/纪录片/历史/[道兰][NHK纪录片]关口知宏中国铁道大纪行/03.mp4",
+        // 护栏：真正的电影宇宙合集目录仍按合集拆分为独立电影
+        "/电影/漫威电影宇宙/钢铁侠 (2008).mkv",
+    ]);
+    assert_eq!(recs[0].clean_title, "数码宝贝07宇宙：应用怪兽");
+    assert_eq!(recs[0].year, Some(2016));
+    assert_eq!(recs[0].inferred_media_type, "tv");
+    assert_eq!((recs[0].season_number, recs[0].episode_number), (1, 1));
+    assert!(!recs[0].root_dir.contains("::"));
+
+    assert_eq!(recs[1].clean_title, "Danganronpa 3");
+    assert_eq!(recs[1].inferred_media_type, "tv");
+
+    assert!(recs[3].clean_title.contains("关口知宏中国铁道大纪行"));
+    assert_eq!(recs[3].inferred_media_type, "tv");
+
+    assert_eq!(recs[6].clean_title, "钢铁侠");
+    assert_eq!(recs[6].year, Some(2008));
+    assert_eq!(recs[6].inferred_media_type, "movie");
+}

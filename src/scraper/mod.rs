@@ -1483,30 +1483,26 @@ async fn reusable_by_tmdb(state: &AppState, kind: &str, tmdb_id: i32) -> Result<
 }
 
 async fn reusable_by_title(state: &AppState, kind: &str, year: Option<i32>, title: &str) -> Result<Vec<IndexedWork>> {
+    // 无年份时，库内只有一条同名记录也无法排除外部同名作品。
+    let Some(year) = year else { return Ok(Vec::new()); };
     let cache = &state.scraper.runtime.reusable_works.by_title;
-    let key = reusable_title_key(kind, year, title);
+    let key = reusable_title_key(kind, Some(year), title);
     if let Some(works) = cache.get(&key).await {
         return Ok(works);
     }
 
-    let year_filter = if year.is_some() { "year = $3" } else { "year IS NULL" };
     // 两个分支分别使用 title 和 original_title 的表达式索引。
-    let sql = format!(
-        "(SELECT id, metadata_source, category, title, original_title, year FROM media_works
-          WHERE media_type = $1 AND {year_filter} AND metadata_source <> 'local' AND lower(title) = lower($2)
+    let sql = "(SELECT id, metadata_source, category, title, original_title, year FROM media_works
+          WHERE media_type = $1 AND year = $3 AND metadata_source <> 'local' AND lower(title) = lower($2)
           LIMIT 2)
          UNION
          (SELECT id, metadata_source, category, title, original_title, year FROM media_works
-          WHERE media_type = $1 AND {year_filter} AND metadata_source <> 'local'
+          WHERE media_type = $1 AND year = $3 AND metadata_source <> 'local'
             AND original_title IS NOT NULL AND lower(original_title) = lower($2)
           LIMIT 2)
-         LIMIT 2"
-    );
-    let mut query = sqlx::query_as::<_, IndexedWork>(&sql).bind(kind).bind(title);
-    if let Some(year) = year {
-        query = query.bind(year);
-    }
-    let works = query.fetch_all(&state.db).await?;
+         LIMIT 2";
+    let works = sqlx::query_as::<_, IndexedWork>(sql)
+        .bind(kind).bind(title).bind(year).fetch_all(&state.db).await?;
     if !works.is_empty() {
         cache.insert(key, works.clone()).await;
     }
@@ -1522,6 +1518,7 @@ async fn resolve_folder(
         titles.push(en);
     }
 
+    let allow_title_search = !generic && folder.parse_confidence > 1;
     if let Some(id) = folder.work_id {
         let work = sqlx::query_as::<_, IndexedWork>(
             "SELECT id, metadata_source, category, title, original_title, year FROM media_works
@@ -1546,7 +1543,7 @@ async fn resolve_folder(
                 return Ok(work.into_resolution(kind));
             }
         }
-    } else if !generic {
+    } else if allow_title_search {
         let mut matched: Option<IndexedWork> = None;
         'titles: for title in &titles {
             for work in reusable_by_title(state, kind, folder.year, title).await? {
@@ -1563,6 +1560,7 @@ async fn resolve_folder(
     }
 
     let has_tmdb = tmdb_configured(state);
+    let mut ambiguous_title = false;
     if has_tmdb {
         if let Some(id) = folder.parsed_tmdb_id {
             for try_kind in [kind, if kind == "tv" { "movie" } else { "tv" }] {
@@ -1587,17 +1585,14 @@ async fn resolve_folder(
         if let Some(candidate) = find_imdb(state, folder.parsed_imdb_id.as_deref(), kind).await? {
             if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? { return Ok(work); }
         }
-        // Tier 2 前置路由：低置信度脏目录先查离线权威片名词典，避免拿脏串浪费 TMDB API 配额
-        if !generic && folder.parse_confidence <= 1 {
-            if let Some(work) = try_catalog_reverse_match(state, folder, kind, has_tmdb).await? {
-                return Ok(work);
+        if allow_title_search {
+            match search_tmdb_titles(state, &titles, folder.year, kind).await? {
+                TitleSearch::Matched(work) => return Ok(work),
+                TitleSearch::Ambiguous => ambiguous_title = true,
+                TitleSearch::NoMatch => {}
             }
         }
-        if !generic {
-            if let Some(work) = search_tmdb_titles(state, &titles, folder.year, kind).await? { return Ok(work); }
-        }
-        // Tier 2 后置兜底：高置信度直查未命中时，再用离线权威词典反扫原始目录名
-        if !generic && folder.parse_confidence > 1 {
+        if !generic && !ambiguous_title {
             if let Some(work) = try_catalog_reverse_match(state, folder, kind, has_tmdb).await? {
                 return Ok(work);
             }
@@ -1609,23 +1604,32 @@ async fn resolve_folder(
         else if state.config.load().scraper_enable_douban_fallback
             && matches!(folder.category.as_str(), "电影" | "电视剧" | "纪录片" | "综艺") { Some("douban") }
         else { None };
-    if let Some(source) = source {
-        for title in titles {
-            let candidates = resolver::search_external_candidates(state, source, title, folder.year, Some(kind)).await?;
-            if let Some(best) = candidates.into_iter().next().filter(|c| resolver::score(c, title, folder.year, Some(kind)) > 0) {
-                let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
-                if has_tmdb {
-                    if let Some(hit) = find_imdb(state, detail.imdb_id.as_deref(), kind).await? {
-                        if let Some(work) = resolve_tmdb_candidate(state, &hit).await? { return Ok(work); }
-                    }
-                    let aliases: Vec<&str> = detail.candidate.original_title.as_deref().into_iter()
-                        .chain(detail.aliases.iter().map(String::as_str)).filter(|s| !s.is_empty() && *s != title).collect();
-                    if let Some(work) = search_tmdb_titles(state, &aliases, detail.candidate.year.or(folder.year), kind).await? {
-                        return Ok(work);
-                    }
-                }
-                return Ok(ResolvedFolder::External { detail, match_tier: 1 });
+    if let Some(source) = source.filter(|_| allow_title_search && !ambiguous_title) {
+        let best = if folder.year.is_none() {
+            let mut hits = search_yearless_titles(state, source, &titles, kind).await?;
+            if hits.len() == 1 { hits.pop() } else { None }
+        } else {
+            let mut best = None;
+            for title in &titles {
+                let hits = resolver::search_external_candidates(state, source, title, folder.year, Some(kind)).await?;
+                best = hits.into_iter().next().filter(|c| resolver::score(c, title, folder.year, Some(kind)) > 0);
+                if best.is_some() { break; }
             }
+            best
+        };
+        if let Some(best) = best {
+            let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
+            if has_tmdb {
+                if let Some(hit) = find_imdb(state, detail.imdb_id.as_deref(), kind).await? {
+                    if let Some(work) = resolve_tmdb_candidate(state, &hit).await? { return Ok(work); }
+                }
+                let aliases: Vec<&str> = detail.candidate.original_title.as_deref().into_iter()
+                    .chain(detail.aliases.iter().map(String::as_str)).filter(|s| !s.is_empty()).collect();
+                if let TitleSearch::Matched(work) = search_tmdb_titles(state, &aliases, detail.candidate.year.or(folder.year), kind).await? {
+                    return Ok(work);
+                }
+            }
+            return Ok(ResolvedFolder::External { detail, match_tier: 1 });
         }
     }
 
@@ -1664,7 +1668,7 @@ async fn resolve_folder(
                 }
             }
             if has_tmdb {
-                if let Some(work) = search_tmdb_titles(state, &llm_titles, llm_year, llm_kind).await? {
+                if let TitleSearch::Matched(work) = search_tmdb_titles(state, &llm_titles, llm_year, llm_kind).await? {
                     return Ok(work.with_tier(3));
                 }
             }
@@ -1737,7 +1741,7 @@ async fn try_catalog_reverse_match(
                 return Ok(Some(work.with_tier(2)));
             }
         }
-        if let Some(work) =
+        if let TitleSearch::Matched(work) =
             search_tmdb_titles(state, &[hit.title.as_str()], hit.year.or(folder.year), kind).await?
         {
             return Ok(Some(work.with_tier(2)));
@@ -1756,35 +1760,64 @@ async fn find_imdb(state: &AppState, id: Option<&str>, kind: &str) -> Result<Opt
     Ok(state.find_tmdb_by_imdb_id(id).await?.into_iter().find(|hit| hit.media_type == kind))
 }
 
-async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>, kind: &str) -> Result<Option<ResolvedFolder>> {
-    let mut exact_year_fallback: Option<resolver::ExternalSearchCandidate> = None;
-    for search_year in std::iter::once(None).chain(year.into_iter().flat_map(|y| [Some(y), y.checked_sub(1), y.checked_add(1)]).flatten().map(Some)) {
-        for title in titles {
-            let mut hits = state.search_tmdb_candidates(title, search_year, Some(kind)).await?;
-            // 跨语种/别名兜底候选：带精确年份搜索且结果高度聚焦（<=3 条）、首条与本地年份及类型完全一致，
-            // 解决英文片名查非英语作品（如俄/日/希伯来语原名）时 zh-CN 标题字面相似度为 0 的误拒。
-            if exact_year_fallback.is_none()
-                && year.is_some()
-                && search_year == year
-                && !hits.is_empty()
-                && hits.len() <= 3
-                && title.chars().count() >= 4
-            {
-                if let Some(first) = hits.first() {
-                    if first.media_type == kind && first.year == year {
-                        exact_year_fallback = Some(first.clone());
-                    }
-                }
-            }
-            hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, title, year, Some(kind))));
-            for hit in hits.iter().take_while(|hit| resolver::score(hit, title, year, Some(kind)) > 0) {
-                if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(Some(work)); }
-            }
+enum TitleSearch {
+    NoMatch,
+    Ambiguous,
+    Matched(ResolvedFolder),
+}
+
+fn eligible_yearless_title(title: &str) -> bool {
+    let name = normalize_for_match(title);
+    if name.is_ascii() {
+        return name.len() >= 6;
+    }
+    !(name.chars().all(|c| ('一'..='鿿').contains(&c)) && name.chars().count() <= 2)
+}
+
+// 同一作品可能同时命中译名和原名，只有不同 ID 才构成歧义。
+fn collect_exact_matches(
+    matches: &mut Vec<resolver::ExternalSearchCandidate>, title: &str,
+    candidates: Vec<resolver::ExternalSearchCandidate>,
+) {
+    let query = normalize_for_match(title);
+    for hit in candidates {
+        let exact = normalize_for_match(&hit.title) == query
+            || hit.original_title.as_deref().is_some_and(|name| normalize_for_match(name) == query);
+        if exact && !matches.iter().any(|m| m.external_id == hit.external_id) {
+            matches.push(hit);
+            if matches.len() == 2 { break; }
         }
     }
-    if let Some(candidate) = exact_year_fallback {
-        if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? {
-            return Ok(Some(work));
+}
+
+async fn search_yearless_titles(
+    state: &AppState, source: &str, titles: &[&str], kind: &str,
+) -> Result<Vec<resolver::ExternalSearchCandidate>> {
+    let mut matches = Vec::new();
+    for &title in titles.iter().filter(|t| eligible_yearless_title(t)) {
+        let hits = resolver::search_external_candidates(state, source, title, None, Some(kind)).await?;
+        collect_exact_matches(&mut matches, title, hits);
+        if matches.len() == 2 { break; }
+    }
+    Ok(matches)
+}
+
+async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>, kind: &str) -> Result<TitleSearch> {
+    let Some(y) = year else {
+        let hits = search_yearless_titles(state, "tmdb", titles, kind).await?;
+        return Ok(match hits.as_slice() {
+            [] => TitleSearch::NoMatch,
+            [hit] => resolve_tmdb_candidate(state, hit).await?.map_or(TitleSearch::NoMatch, TitleSearch::Matched),
+            _ => TitleSearch::Ambiguous,
+        });
+    };
+    for search_year in [None, year, y.checked_sub(1), y.checked_add(1)] {
+        for title in titles {
+            let mut hits = state.search_tmdb_candidates(title, search_year, Some(kind)).await?;
+            hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, title, year, Some(kind))));
+            for hit in hits.iter().take_while(|hit| resolver::score(hit, title, year, Some(kind)) > 0) {
+                if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(TitleSearch::Matched(work)); }
+            }
         }
     }
     // 剧集去尾单数字季号兜底（如 `家政夫三田园4` -> `家政夫三田园`）
@@ -1797,13 +1830,13 @@ async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>
                     let mut hits = state.search_tmdb_candidates(base, year, Some(kind)).await?;
                     hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, base, year, Some(kind))));
                     for hit in hits.iter().take_while(|hit| resolver::score(hit, base, year, Some(kind)) > 0) {
-                        if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(Some(work)); }
+                        if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(TitleSearch::Matched(work)); }
                     }
                 }
             }
         }
     }
-    Ok(None)
+    Ok(TitleSearch::NoMatch)
 }
 
 async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::ExternalSearchCandidate) -> Result<Option<ResolvedFolder>> {
@@ -2363,6 +2396,50 @@ fn is_placeholder_episode_title(name: &str, ep_num: i32) -> bool {
     trimmed == format!("第{}集", ep_num)
         || trimmed == format!("第 {} 集", ep_num)
         || trimmed.eq_ignore_ascii_case(&format!("episode {}", ep_num))
+}
+
+#[cfg(test)]
+mod title_search_tests {
+    use super::*;
+
+    fn candidate(id: &str, title: &str, original: &str, year: i32) -> resolver::ExternalSearchCandidate {
+        serde_json::from_value(serde_json::json!({
+            "source": "tmdb", "external_id": id, "media_type": "tv",
+            "title": title, "original_title": original, "year": year,
+        })).unwrap()
+    }
+
+    #[test]
+    fn yearless_search_requires_a_distinctive_title() {
+        for title in ["Up", "Alien", "A.B.", "英雄", "雪", " [ ] "] {
+            assert!(!eligible_yearless_title(title), "{title}");
+        }
+        for title in ["Aliens", "Big Muzzy", "大块头玛泽", "宇宙骑士"] {
+            assert!(eligible_yearless_title(title), "{title}");
+        }
+    }
+
+    #[test]
+    fn yearless_aliases_require_one_exact_work_across_queries() {
+        let original = candidate("10", "大块头玛泽", "Big Muzzy", 1986);
+        let remake = candidate("20", "大块头玛泽", "Big Muzzy", 2013);
+        let mut hits = Vec::new();
+        collect_exact_matches(&mut hits, "Big Muzzy", vec![candidate("30", "另一部作品", "Big Fuzzy", 2000)]);
+        assert!(hits.is_empty());
+        collect_exact_matches(&mut hits, "BIG-MUZZY", vec![original.clone()]);
+        collect_exact_matches(&mut hits, "大块头玛泽", vec![original]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].external_id, "10");
+        collect_exact_matches(&mut hits, "大块头玛泽", vec![remake]);
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn release_year_alone_does_not_qualify_a_candidate() {
+        let hit = candidate("10", "大块头玛泽", "Big Muzzy", 1986);
+        assert_eq!(resolver::score(&hit, "English", Some(1986), Some("tv")), 0);
+        assert!(resolver::score(&hit, "Big Muzzy", Some(1986), Some("tv")) > 0);
+    }
 }
 
 #[cfg(test)]

@@ -236,6 +236,9 @@ async fn local_links(
                 "tmdb_id": r.tmdb_id,
                 "old_work_id": old_work_id,
                 "old_manual": old_manual,
+                "allow_title_reuse": r.year.is_some() && super::recognizer::compute_parse_confidence(
+                    &r.clean_title, r.year, r.en_title.as_deref(),
+                ) > 1,
                 "identity_changed": identity_changed,
             })
         })
@@ -253,7 +256,7 @@ async fn local_links(
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.episode_offset ELSE d.episode_offset END AS episode_offset,
                   (m.lookup_key IS NOT NULL OR d.episode_offset IS NOT NULL) AS manual
            FROM jsonb_to_recordset($1::jsonb) AS i(path_hash bigint, key text, root_dir text, dir_key bigint, title text,
-               english text, year int, media_type text, tmdb_id int, old_work_id bigint, old_manual boolean, identity_changed boolean)
+               english text, year int, media_type text, tmdb_id int, old_work_id bigint, old_manual boolean, identity_changed boolean, allow_title_reuse boolean)
            {folder_join}
            LEFT JOIN LATERAL (
              SELECT CASE WHEN f.is_locked THEN f.work_id WHEN i.old_manual THEN i.old_work_id END AS work_id
@@ -304,7 +307,7 @@ async fn local_links(
                  AND lower(w.original_title) IN (lower(i.title), lower(i.english))
              ) candidate
              HAVING count(*) = 1
-           ) t ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id) IS NULL
+           ) t ON i.allow_title_reuse AND COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id) IS NULL
            LEFT JOIN LATERAL (
              SELECT min(rc.work_id) AS work_id FROM recognition_cache rc
              JOIN media_works w ON w.id = rc.work_id
@@ -316,7 +319,7 @@ async fn local_links(
                AND rc.year IS NOT DISTINCT FROM i.year AND rc.work_id IS NOT NULL
                AND rc.lookup_key IN (i.title, i.english, lower(i.title), lower(i.english))
              HAVING count(DISTINCT rc.work_id) = 1
-           ) c ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id) IS NULL
+           ) c ON i.allow_title_reuse AND COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id) IS NULL
            LEFT JOIN media_works target
              ON target.id = COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id, p.work_id, t.id, c.work_id)"#;
     let folder_join = if empty_start {
