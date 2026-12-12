@@ -62,7 +62,8 @@ const promoteModal = reactive({
   parsedYear: null,
   hint_tmdb_id: null,
   tmdbId: '',
-  mediaType: ''
+  mediaType: '',
+  category: ''
 })
 
 async function loadStatus() {
@@ -230,7 +231,28 @@ function openPromoteModal(node) {
   promoteModal.hint_tmdb_id = null
   promoteModal.tmdbId = ''
   promoteModal.mediaType = node.inferred_media_type || ''
+  promoteModal.category = node.category || ''
   promoteModal.visible = true
+}
+
+async function handlePromoteLocal() {
+  if (!promoteModal.targetId) return
+  binding.value = true
+  try {
+    const res = await adminApi.promoteBrowseFolderLocal(promoteModal.targetId, {
+      title: promoteModal.parsedTitle || undefined,
+      category: promoteModal.category || undefined,
+      media_type: promoteModal.mediaType || undefined,
+      year: promoteModal.parsedYear ?? undefined
+    })
+    toast.success(res.message || '已作为本地作品转入海报墙并移出网盘目录树')
+    promoteModal.visible = false
+    await Promise.all([loadStatus(), loadBrowseNodes(parentId.value)])
+  } catch (err) {
+    toast.error('转入海报墙失败：' + err.message)
+  } finally {
+    binding.value = false
+  }
 }
 
 async function handlePromoteSubmit(payload) {
@@ -672,6 +694,7 @@ onUnmounted(() => {
       :binding="binding"
       @close="promoteModal.visible = false"
       @submit="handlePromoteSubmit"
+      @convert-local="handlePromoteLocal"
     />
   </div>
 </template>

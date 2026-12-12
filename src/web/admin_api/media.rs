@@ -206,6 +206,10 @@ pub(super) async fn list_admin_media(
             FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
             WHERE m.active_folder_count > 0"
     ));
+    let requested_category = q.category.as_deref().filter(|v| !v.is_empty());
+    if requested_category != Some(crate::scraper::browse_tree::BROWSE_CATEGORY) {
+        sql.push(" AND m.category <> '网盘目录'");
+    }
     for (column, value) in [("category", q.category), ("media_type", q.media_type)] {
         if let Some(value) = value.filter(|value| !value.is_empty()) {
             let param = sql.bind(value)?;

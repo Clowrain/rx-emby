@@ -1200,11 +1200,12 @@ async fn scrape_single_folder_inner(
             .flatten();
             // 若已有 LLM 缓存且判定 eligible=true，说明待二次校验，不能被旧 no_match 缓存短路
             if !llm_cached.as_ref().is_some_and(|p| p.eligible) {
-                let auto_local = cfg.scraper_no_match_policy == "auto_local"
-                    || cfg
-                        .scraper_auto_local_categories
-                        .split(',')
-                        .any(|cat| cat.trim() == folder.category.as_str());
+                let auto_local = cfg.scraper_no_match_policy != "browse_folder"
+                    && (cfg.scraper_no_match_policy == "auto_local"
+                        || cfg
+                            .scraper_auto_local_categories
+                            .split(',')
+                            .any(|cat| cat.trim() == folder.category.as_str()));
                 let browse_folder = cfg.scraper_no_match_policy == "browse_folder"
                     && (!cfg.scraper_llm_enabled || llm_cached.is_some());
                 if browse_folder {
@@ -1329,8 +1330,12 @@ async fn scrape_single_folder_inner(
                 true
             };
             let browse_folder = cfg.scraper_no_match_policy == "browse_folder" && has_llm_cache;
-            let auto_local = cfg.scraper_no_match_policy == "auto_local"
-                || cfg.scraper_auto_local_categories.split(',').any(|cat| cat.trim() == folder.category.as_str());
+            let auto_local = cfg.scraper_no_match_policy != "browse_folder"
+                && (cfg.scraper_no_match_policy == "auto_local"
+                    || cfg
+                        .scraper_auto_local_categories
+                        .split(',')
+                        .any(|cat| cat.trim() == folder.category.as_str()));
             if browse_folder {
                 tx.commit().await?;
                 resolver::convert_browse_folder(state, folder.id).await?;

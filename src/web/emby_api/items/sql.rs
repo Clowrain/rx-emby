@@ -174,6 +174,8 @@ pub(super) fn push_media_filters(
 
     if let Some(cat) = &f.category_filter {
         sql.push_bind_push(" AND m.category = ", cat.to_string(), "")?;
+    } else if f.explicit_ids.is_none() {
+        sql.push(" AND m.category <> '网盘目录'");
     }
 
     if let Some(p) = &f.search_pattern {

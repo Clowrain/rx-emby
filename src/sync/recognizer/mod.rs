@@ -142,9 +142,16 @@ impl Recognizer {
             let is_pure_year_dir = repaired_seg.len() == 4
                 && repaired_seg.bytes().all(|b| b.is_ascii_digit())
                 && matches!(repaired_seg.parse::<i32>(), Ok(1900..=2099));
+            let is_range_collection_subdir = repaired_seg
+                .trim()
+                .strip_suffix("合集")
+                .or_else(|| repaired_seg.trim().strip_suffix("全集"))
+                .or_else(|| repaired_seg.trim().strip_suffix('集'))
+                .is_some_and(|head| tokens::range(head.trim()));
             if token.title.is_empty()
                 || is_pure_year_dir
                 || tokens::range(&repaired_seg)
+                || is_range_collection_subdir
                 || parser::is_auxiliary_subdir(&repaired_seg)
                 || parser::is_auxiliary_subdir(&token.title)
                 || token.special.is_some()
@@ -157,6 +164,10 @@ impl Recognizer {
                 leaf = repaired_seg;
                 folder = token;
                 folder_offset = offset;
+            } else if parser::is_generic_non_title(&file.title) {
+                // 文件名为纯语言/结构词（如 `English.avi`、`国语.mp4`）且落于 `合集/全集` 子目录时，继续上溯寻找真实作品目录
+                root = above;
+                continue;
             }
             break;
         }

@@ -345,6 +345,127 @@ pub(super) async fn promote_browse_folder(
     })))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct PromoteBrowseLocalReq {
+    title: Option<String>,
+    category: Option<String>,
+    media_type: Option<String>,
+    year: Option<i32>,
+}
+
+/// 将无 TMDB 条目的 Tier 4「网盘目录」叶子转正为正式海报墙的本地作品（可指定片名与分类），锁定防覆盖并移出网盘目录树。
+pub(super) async fn promote_browse_folder_local(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    body: Option<Json<PromoteBrowseLocalReq>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let row: Option<(Option<i64>, String, String, String, Option<i32>)> = sqlx::query_as(
+        "SELECT work_id, inferred_media_type, category, clean_title, year::int FROM sync_folders WHERE id = $1 FOR UPDATE",
+    )
+    .bind(folder_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some((existing_work_id, inferred_type, folder_cat, clean_title, folder_year)) = row else {
+        return Err((StatusCode::NOT_FOUND, "目录不存在".into()));
+    };
+
+    let target_cat = req
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| matches!(*c, "电影" | "电视剧" | "动漫" | "纪录片" | "综艺"))
+        .unwrap_or_else(|| {
+            if matches!(
+                folder_cat.as_str(),
+                "电影" | "电视剧" | "动漫" | "纪录片" | "综艺"
+            ) {
+                folder_cat.as_str()
+            } else {
+                "电影"
+            }
+        });
+    let target_type = req
+        .media_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| matches!(*t, "movie" | "tv"))
+        .unwrap_or(inferred_type.as_str());
+    let target_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(clean_title.as_str());
+    let target_year = req.year.or(folder_year);
+
+    let work_id = if let Some(wid) = existing_work_id {
+        sqlx::query(
+            "UPDATE media_works SET category = $1, title = LEFT($2, 255), media_type = $3, year = $4, is_locked = TRUE, updated_at = NOW() WHERE id = $5",
+        )
+        .bind(target_cat)
+        .bind(target_title)
+        .bind(target_type)
+        .bind(target_year)
+        .bind(wid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        sqlx::query(
+            "UPDATE sync_folders SET scrape_state = 'local_verified', is_locked = TRUE, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(folder_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        crate::scraper::browse_tree::remove_browse_leaf(&mut tx, folder_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        wid
+    } else {
+        tx.commit()
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let wid = crate::scraper::resolver::convert_folder_to_local_work(&state, folder_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        sqlx::query(
+            "UPDATE media_works SET category = $1, title = LEFT($2, 255), media_type = $3, year = $4, is_locked = TRUE, updated_at = NOW() WHERE id = $5",
+        )
+        .bind(target_cat)
+        .bind(target_title)
+        .bind(target_type)
+        .bind(target_year)
+        .bind(wid)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        wid
+    };
+
+    state.caches.browse_node_cache.invalidate_all();
+    state.caches.metadata_tag_map_cache.invalidate_all();
+    crate::scraper::invalidate_admin_stats(&state);
+
+    Ok(Json(json!({
+        "status": "ok",
+        "folder_id": folder_id,
+        "work_id": work_id,
+        "category": target_cat,
+        "message": format!("已转正为「{target_cat}」海报墙本地作品并移出网盘目录树"),
+    })))
+}
+
 pub(super) async fn ignore_browse_folder(
     State(state): State<Arc<AppState>>,
     Path(folder_id): Path<i64>,

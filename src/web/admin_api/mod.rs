@@ -200,6 +200,10 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             post(funnel::promote_browse_folder),
         )
         .route(
+            "/api/admin/browse-nodes/:id/promote-local",
+            post(funnel::promote_browse_folder_local),
+        )
+        .route(
             "/api/admin/browse-nodes/:id/ignore",
             post(funnel::ignore_browse_folder),
         )

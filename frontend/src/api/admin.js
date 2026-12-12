@@ -262,6 +262,13 @@ export const adminApi = {
       body: JSON.stringify(payload)
     })
   },
+  promoteBrowseFolderLocal(folderId, payload = {}) {
+    return requestJson(`/api/admin/browse-nodes/${folderId}/promote-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+  },
   ignoreBrowseFolder(folderId) {
     return requestJson(`/api/admin/browse-nodes/${folderId}/ignore`, {
       method: 'POST'

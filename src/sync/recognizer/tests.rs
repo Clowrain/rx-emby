@@ -540,3 +540,30 @@ fn category_bucket_blackhole_cn_embedded_year_movie_special_and_confidence() {
     assert_eq!(compute_parse_confidence("BD18502 [星河战队3]", Some(2008), None), 1);
     assert_eq!(compute_parse_confidence("致", None, None), 1);
 }
+
+#[test]
+fn generic_language_filename_under_range_collection_walks_up_to_show_folder() {
+    use crate::sync::parser;
+
+    let recs = recognize(&[
+        // 正例：1-12合集/English.avi 不得把纯语言词 English 识别为独立电影送往 TMDB
+        "刮削失败/动漫/儿童/大块头玛泽 Big Muzzy/1-12合集/English.strm#http://xiaoya.host:5678/d/动漫/儿童/大块头玛泽%20Big%20Muzzy/1-12合集/English.avi?sign=SIGN_STR",
+        // 护栏 1：含 English 的真实电影片名不受影响
+        "/电影/欧美/The English Patient (1996)/The.English.Patient.1996.1080p.mkv",
+        // 护栏 2：普通合集目录下的真实电影保持独立电影
+        "/电影/经典合集/霸王别姬 (1993).mkv",
+    ]);
+    assert_eq!(recs[0].clean_title, "大块头玛泽");
+    assert_eq!(recs[0].en_title.as_deref(), Some("Big Muzzy"));
+    assert_eq!(recs[0].root_dir, "动漫/儿童/大块头玛泽 Big Muzzy");
+
+    assert_eq!(recs[1].clean_title, "The English Patient");
+    assert_eq!(recs[1].year, Some(1996));
+    assert!(!parser::is_generic_non_title("Johnny English"));
+    assert!(parser::is_generic_non_title("English"));
+    assert!(parser::is_generic_non_title("Chinese"));
+
+    assert_eq!(recs[2].clean_title, "霸王别姬");
+    assert_eq!(recs[2].year, Some(1993));
+    assert_eq!(recs[2].inferred_media_type, "movie");
+}

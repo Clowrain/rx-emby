@@ -58,7 +58,7 @@
 
 1. **分类与辅助目录跳过**
    - `is_collection_or_category_folder` 跳过单个英文字母索引目录（`A~Z`）与精确匹配的国别/分类桶（`日本`、`欧美`、`国漫`、`日漫`、`港台`、`外语`、`纪录片` 等，仅整段相等触发，保护《日本沉没》等真实片名）。
-   - `mod.rs` 回溯时跳过纯 4 位年份子目录、年份区间、特别篇目录，以及原始名或剥季号后命中 `is_auxiliary_subdir` 的子目录（`S04(繁体字幕)`、`TV动画版 1080 h265 10bit`）。
+   - `mod.rs` 回溯时跳过纯 4 位年份子目录、年份区间、数字区间合集子目录（如 `1-12合集`、`01-20全集`）、特别篇目录，以及原始名或剥季号后命中 `is_auxiliary_subdir` 的子目录（含中英文纯语种/音轨标签 `English`/`Chinese`/`国语`/`粤语`、`S04(繁体字幕)`、`TV动画版 1080 h265 10bit`）；当文件名本身为纯语种/结构词且落于合集目录时继续向上回溯至真实作品目录（如 `大块头玛泽 Big Muzzy/1-12合集/English.avi` 归属 `大块头玛泽`，保护《The English Patient》等真实片名）。
    - 文件无独立年份且文件名片名为纯 4 位年份（`1900..=2028`，如 `吞噬星空剧场版 决战原始星/2026.2160p.WEB-DL.mp4`），且父目录为不同名的真实片名时，转作 `year` 并回溯取父目录片名（保护 `1917 (2019)`、`2012 (2009)` 及 `韩国原盘/1987.iso`）。
 2. **电影分段单文件保持 `movie`**
    - 位于 `电影` 分类下且仅由 `Part 1/2`、`Disc 01/02`、`CD 1/2`、`（上）/（下）` 触发 `part_only_episode` 时，保持 `is_tv = false`。
@@ -112,8 +112,9 @@
    - 验证门禁：LLM 仅输出清洗后的 `(eligible, media_type, title_zh, title_en, year)`，由系统回查本地复用与 TMDB 校验后再绑定，不接受 LLM 直接指定 `tmdb_id`。
 4. **Tier 4 网盘目录树（`src/scraper/browse_tree.rs`, `src/web/emby_api/{views,items/list,items/detail}.rs`）**
    - `browse_nodes` 预计算物理目录祖先链与叶子节点，目录节点与叶节点使用分离前缀哈希（`d:` / `f:`）防路径碰撞。
+   - 严格隔离海报墙：后台「海报墙 → 全部媒体」、总览统计 `refresh_stats_snapshot()`、Emby 首页最近添加/全局列表与智能视图均过滤 `category <> '网盘目录'`；当 `scraper.no_match_policy = 'browse_folder'` 时不再回退 `auto_local`。
    - Emby 侧暴露独立视图 `lib_folders`（「网盘目录」）与 `bdir_<node_id>`，按 `idx_browse_nodes_parent` 分页查询并配 512 容量 Moka `browse_node_cache`。
-   - 叶节点通过 `POST /api/admin/browse-nodes/:id/promote` 转正入 TMDB 海报墙时，自动从 `browse_nodes` 移除并向上裁剪空祖先，同时写入 `manual_override`。
+   - 叶节点支持两种方式转正入海报墙：`POST /api/admin/browse-nodes/:id/promote`（绑定 TMDB/豆瓣/Bangumi 并记 `manual_override`）或 `POST /api/admin/browse-nodes/:id/promote-local`（无 TMDB 条目直接转为指定分类的锁定本地作品），均自动从 `browse_nodes` 移除并裁剪空祖先。
 
 ---
 
