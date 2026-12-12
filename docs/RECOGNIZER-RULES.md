@@ -84,6 +84,7 @@
 2. **带日期集号保护与策略 A**
    - `dated_episode_numbers` 的 `EXPLICIT` 覆盖 `(?i)(?:(?-u:\b)EP?\d+|第\s*\d+\s*[集期话話回])`，保护带重播日期的剧集集号不被整体顺延。
    - 策略 A：仅当同步或刮削归并带来此前不存在的 `(season_number, episode_number)` 时推进 `media_works.updated_at`，洗版与多源归并不置顶首页。
+   - 重解析防粘连：`local_links` 检测到未锁定文件的 `root_dir` 或 `clean_title` 因规则升级发生变化（`identity_changed`）时，跳过旧 `old_work_id` 与 `path_snapshot` 继承，避免历史错绑粘回新目录；同时 `mt`/`t`/`c` 复用查询过滤 `category <> '网盘目录'`。
 
 ---
 

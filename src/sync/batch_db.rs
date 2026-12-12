@@ -209,6 +209,21 @@ async fn local_links(
     let input: Vec<_> = records
         .iter()
         .map(|r| {
+            let prev = previous.get(&r.path_hash);
+            let old_manual = prev.is_some_and(|old| {
+                old.root_dir == r.root_dir && (old.is_locked || old.manual_override)
+            });
+            // 当新版识别规则修正了未锁定文件的 root_dir 或 clean_title 时，禁止继承旧的错绑 work_id / path_snapshot
+            let identity_changed = prev.is_some_and(|old| {
+                !old.is_locked
+                    && !old.manual_override
+                    && (old.root_dir != r.root_dir || old.clean_title != r.clean_title)
+            });
+            let old_work_id = if identity_changed {
+                None
+            } else {
+                prev.and_then(|old| old.work_id)
+            };
             serde_json::json!({
                 "path_hash": r.path_hash,
                 "key": r.path_hash.to_string(),
@@ -219,9 +234,9 @@ async fn local_links(
                 "year": r.year,
                 "media_type": r.inferred_media_type,
                 "tmdb_id": r.tmdb_id,
-                "old_work_id": previous.get(&r.path_hash).and_then(|old| old.work_id),
-                "old_manual": previous.get(&r.path_hash)
-                    .is_some_and(|old| old.root_dir == r.root_dir && (old.is_locked || old.manual_override)),
+                "old_work_id": old_work_id,
+                "old_manual": old_manual,
+                "identity_changed": identity_changed,
             })
         })
         .collect();
@@ -238,7 +253,7 @@ async fn local_links(
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.episode_offset ELSE d.episode_offset END AS episode_offset,
                   (m.lookup_key IS NOT NULL OR d.episode_offset IS NOT NULL) AS manual
            FROM jsonb_to_recordset($1::jsonb) AS i(path_hash bigint, key text, root_dir text, dir_key bigint, title text,
-               english text, year int, media_type text, tmdb_id int, old_work_id bigint, old_manual boolean)
+               english text, year int, media_type text, tmdb_id int, old_work_id bigint, old_manual boolean, identity_changed boolean)
            {folder_join}
            LEFT JOIN LATERAL (
              SELECT CASE WHEN f.is_locked THEN f.work_id WHEN i.old_manual THEN i.old_work_id END AS work_id
@@ -254,6 +269,7 @@ async fn local_links(
              ORDER BY (rc.media_type = '') DESC, (rc.media_type = COALESCE(f.inferred_media_type, i.media_type)) DESC, rc.updated_at DESC, rc.id DESC LIMIT 1
            ) d ON true
            LEFT JOIN media_works mt ON mt.tmdb_id = i.tmdb_id AND mt.media_type = i.media_type
+               AND mt.category <> '网盘目录'
                AND (i.year IS NULL OR mt.year IS NULL OR abs(mt.year::bigint - i.year) <= 1)
                AND COALESCE(locked.work_id, m.work_id, d.work_id) IS NULL
            LEFT JOIN LATERAL (
@@ -262,24 +278,27 @@ async fn local_links(
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
              ORDER BY (w.id = f.work_id) DESC NULLS LAST LIMIT 1
-           ) o ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id) IS NULL
+           ) o ON NOT i.identity_changed AND COALESCE(locked.work_id, m.work_id, d.work_id, mt.id) IS NULL
            LEFT JOIN LATERAL (
              SELECT rc.work_id FROM recognition_cache rc JOIN media_works w ON w.id = rc.work_id
              WHERE rc.cache_kind = 'path_snapshot' AND rc.lookup_key = i.key
                AND w.media_type = i.media_type
+               AND w.category <> '网盘目录'
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
              ORDER BY (rc.media_type = i.media_type) DESC, rc.updated_at DESC, rc.id DESC LIMIT 1
-           ) p ON COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id) IS NULL
+           ) p ON NOT i.identity_changed AND COALESCE(locked.work_id, m.work_id, d.work_id, mt.id, o.id) IS NULL
            LEFT JOIN LATERAL (
              SELECT min(candidate.id) AS id FROM (
                SELECT w.id FROM media_works w
                WHERE w.media_type = i.media_type AND w.year = i.year
+                 AND w.category <> '网盘目录'
                  AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                  AND lower(w.title) IN (lower(i.title), lower(i.english))
                UNION
                SELECT w.id FROM media_works w
                WHERE w.media_type = i.media_type AND w.year = i.year
+                 AND w.category <> '网盘目录'
                  AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                  AND w.original_title IS NOT NULL
                  AND lower(w.original_title) IN (lower(i.title), lower(i.english))
@@ -290,6 +309,7 @@ async fn local_links(
              SELECT min(rc.work_id) AS work_id FROM recognition_cache rc
              JOIN media_works w ON w.id = rc.work_id
              WHERE w.media_type = i.media_type
+               AND w.category <> '网盘目录'
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
                AND rc.cache_kind = 'title_match' AND rc.media_type IN (i.media_type, '')
