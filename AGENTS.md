@@ -5,19 +5,22 @@
 |------|---------|
 | Backend check | `cargo check` |
 | Recognizer regression tests | `cargo test --bin rx-emby sync::recognizer::tests` |
+| Playback & AList tests | `cargo test --bin rx-emby web::emby_api::playback && cargo test --bin rx-emby web::emby_api::subtitles && cargo test --bin rx-emby web::emby_api::compat_tests && cargo test --bin rx-emby alist::tests` |
+| Frontend tests | `cd frontend && npm test` |
 | Frontend build | `cd frontend && npm run build` |
 | Scrape audit SQL | `docker exec -i rx-emby-pg psql -U media_admin -d xiaoya_media < docs/sql/scrape_audit.sql` |
 
 ## External References
-| Need | File |
-|------|------|
-| Recognizer & scraper rules (REQUIRED before editing) | `docs/RECOGNIZER-RULES.md` |
-| Emby REST API contract | `docs/EMBY-REST-API-SPEC.md` |
-| Emby compatibility plan | `docs/EMBY-API-COMPATIBILITY-PLAN.md` |
-| Scrape audit queries | `docs/sql/scrape_audit.sql` |
+Read the matching document before editing files in its scope:
+
+| When editing | Read first |
+|--------------|------------|
+| `src/web/emby_api/`, `src/alist/`, or sync path normalization | `docs/PLAYBACK-RULES.md` |
+| `src/sync/recognizer/`, `src/sync/parser.rs`, `src/sync/batch_db.rs`, or `src/scraper/` | `docs/RECOGNIZER-RULES.md` |
+| Emby Dev protocol reference (verify active routes in `src/web/emby_api/mod.rs`) | `docs/EMBY-REST-API-SPEC.md` |
+| Database scrape quality audit | `docs/sql/scrape_audit.sql` |
 
 ## Key Conventions
-- **Recognizer / scraper changes**: Before editing `src/sync/recognizer/`, `src/sync/parser.rs`, `src/sync/batch_db.rs`, or `src/scraper/`, read `docs/RECOGNIZER-RULES.md`.
-- **Mandatory regression & doc sync**: Any change to recognition, episode/season parsing, version scoring, or scraping rules MUST add both positive and guard cases to `src/sync/recognizer/tests.rs`, pass `cargo test --bin rx-emby sync::recognizer::tests`, and update `docs/RECOGNIZER-RULES.md` in the same change.
-- **No blind rule relaxation**: Verify guardrails against real library edge cases (e.g., `[1931]` movie years vs `S02E1964` long-running anime, `X-Men` hyphen titles vs `-Group` tails, `UHD原盘` vs `4kyu.cc`, `A Quiet Place` vs `O Offer尽调局`).
-- **Frontend output**: `cd frontend && npm run build` emits static assets to `web_ui/`; do not edit `web_ui/` by hand.
+- **Recognizer / scraper gate**: Add both positive and guard cases to `src/sync/recognizer/tests.rs`, pass `cargo test --bin rx-emby sync::recognizer::tests`, and update `docs/RECOGNIZER-RULES.md` in the same change. Validate rule changes against real library edge cases (e.g., `[1931]` movie years vs `S02E1964` anime, `X-Men` hyphen titles vs `-Group` tails, `UHD原盘` vs `4kyu.cc`, `A Quiet Place` vs `O Offer尽调局`).
+- **Playback chain gate**: Preserve dual `/emby/*` + `/*` mounting, `EmbyQuery` extraction, non-blocking `HEAD` + 3.5s Soft-Await, `alist_path_locks` singleflight, UA-bound CDN cache isolation, and `xxh3_64` path hashing. Pass the playback & AList tests and update `docs/PLAYBACK-RULES.md` when contracts change.
+- **Frontend assets**: Edit source files under `frontend/` and regenerate `web_ui/` via `cd frontend && npm run build`; treat `web_ui/` as build output.
