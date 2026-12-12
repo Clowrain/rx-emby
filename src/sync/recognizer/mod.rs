@@ -85,6 +85,7 @@ pub fn test_recognize_lines(
 }
 
 const YEARLESS_TITLE_CONFLICT: &str = "无年份文件的片名与作品目录不一致";
+const BARE_EPISODE_NEEDS_CONTEXT: &str = "纯数字文件名缺少季集目录或同级分集上下文";
 
 pub(super) struct Recognizer {
     filters: filter::Filters,
@@ -127,6 +128,19 @@ impl Recognizer {
         let (left, right) = line
             .split_once('#')
             .map_or(("", line), |(l, r)| (l.trim(), r.trim()));
+        let right_no_query = right.split('?').next().unwrap_or(right).trim();
+        if right_no_query.ends_with('/') {
+            return Err("invalid_path");
+        }
+        if !line.contains('#')
+            && !right_no_query.starts_with('/')
+            && !right_no_query.contains("://")
+            && !right_no_query
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 5)
+        {
+            return Err("invalid_path");
+        }
         let alist_path = parser::extract_clean_alist_path(right).ok_or("invalid_path")?;
         let (parent, file_name) = alist_path.rsplit_once('/').ok_or("invalid_path")?;
         let (stem, container) = parser::video_stem_container(file_name).ok_or("non_video")?;
@@ -142,6 +156,7 @@ impl Recognizer {
         let mut folder = tokens::scan("");
         let mut parent_season = None;
         let mut parent_special = None;
+        let mut parent_explicit_special = false;
         let mut parent_tmdb = None;
         let mut parent_imdb = None;
         let mut folder_offset = 0;
@@ -150,11 +165,17 @@ impl Recognizer {
         while let Some((above, segment)) = root.rsplit_once('/') {
             let repaired_seg = mojibake::repair_segment(segment);
             let (name, offset) = words::apply(&self.words, &repaired_seg, hits);
-            let token = tokens::scan(&name);
+            let mut token = tokens::scan(&name);
+            let se_subdir_season = tokens::extract_se_season_subdir(&repaired_seg);
+            if token.season.is_none() {
+                token.season = se_subdir_season;
+            }
             parent_season = parent_season.or(token.season);
             parent_tmdb = parent_tmdb.or(token.tmdb);
             parent_imdb = parent_imdb.or_else(|| token.imdb.clone());
             parent_special = parent_special.or_else(|| token.special.clone());
+            parent_explicit_special |= parser::is_special_season_dir(&repaired_seg)
+                || tokens::has_special_episode_code(&name);
             if parser::is_pure_tmdb_segment(&repaired_seg) {
                 id_root.get_or_insert(root);
             }
@@ -168,10 +189,19 @@ impl Recognizer {
                 .or_else(|| repaired_seg.trim().strip_suffix('集'))
                 .is_some_and(|head| tokens::range(head.trim()));
             let is_range = is_range_collection_subdir || tokens::range(&repaired_seg);
+            let is_season_prefixed_subdir = (token.season.is_some()
+                && tokens::has_leading_season_prefix(&repaired_seg)
+                || se_subdir_season.is_some())
+                && above.rsplit_once('/').is_some_and(|(_, up)| {
+                    !up.is_empty()
+                        && !parser::is_category_bucket_dir(up)
+                        && !parser::is_collection_or_category_folder(up)
+                });
             range_folder |= is_range || tokens::episode_bundle(&name);
             if token.title.is_empty()
                 || is_pure_year_dir
                 || is_range
+                || is_season_prefixed_subdir
                 || parser::is_auxiliary_subdir(&repaired_seg)
                 || parser::is_auxiliary_subdir(&token.title)
                 || token.special.is_some()
@@ -199,17 +229,23 @@ impl Recognizer {
             .collect();
         let repaired_parent_refs: Vec<&str> =
             repaired_parent_segs.iter().map(|segment| segment.as_ref()).collect();
-        let is_movie_category_path =
-            parser::infer_category_from_segments(&repaired_parent_refs, false) == "电影"
-                && !repaired_parent_segs.iter().any(|s| {
-                    s.contains("电视剧") || s.contains("剧集") || s.contains("美剧") || s.contains("日剧") || s.contains("韩剧") || s.contains("国产剧")
-                });
-        let movie_en_special_only = is_movie_category_path
-            && parent_special.is_none()
+        let raw_category = parser::infer_category_from_segments(&repaired_parent_refs, false);
+        let is_movie_category_path = raw_category == "电影"
+            && !repaired_parent_segs.iter().any(|s| {
+                s.contains("电视剧") || s.contains("剧集") || s.contains("美剧") || s.contains("日剧") || s.contains("韩剧") || s.contains("国产剧")
+            });
+        let movie_title_special_only = is_movie_category_path
+            && !parent_explicit_special
+            && parent_season.is_none()
             && file.season.is_none()
             && file.episode.is_none()
-            && file.special_is_en_word_only;
-        let is_special = if file.explicit_season_ep || movie_en_special_only {
+            && !folder.series_hint
+            && !file.series_hint
+            && (file.special_is_en_word_only
+                || (!tokens::has_special_episode_code(&name)
+                    && !parser::is_generic_non_title(&file.title)
+                    && !file.title.trim().is_empty()));
+        let is_special = if file.explicit_season_ep || movie_title_special_only {
             false
         } else {
             file.special.is_some()
@@ -291,8 +327,21 @@ impl Recognizer {
             && !parser::is_generic_non_title(&folder.title)
             && !is_special && file.date.is_none()
             && !parser::is_bare_or_tech_filename(&name);
+        let in_series_category_with_year = !is_tv
+            && !is_movie_category_path
+            && file_year.is_some()
+            && file.tmdb.is_none()
+            && file.imdb.is_none()
+            && matches!(
+                raw_category.as_str(),
+                "电视剧" | "动漫" | "纪录片" | "综艺"
+            );
         let title_conflict = independent_title
-            && (is_tv || folder.year.is_some() || parent_tmdb.is_some() || parent_imdb.is_some())
+            && (is_tv
+                || folder.year.is_some()
+                || parent_tmdb.is_some()
+                || parent_imdb.is_some()
+                || in_series_category_with_year)
             && !tokens::title_key(&file.title).starts_with(&tokens::title_key(&folder.title));
         let ambiguous_movie = !is_tv && file_year.is_none() && file.tmdb.is_none() && file.imdb.is_none();
         let mut review = if file.tmdb.zip(parent_tmdb).is_some_and(|(a, b)| a != b)
@@ -311,6 +360,15 @@ impl Recognizer {
             Some("合集目录下缺少明确的单集或电影信息")
         } else if independent_title && ambiguous_movie {
             Some(YEARLESS_TITLE_CONFLICT)
+        } else if !is_tv
+            && !is_movie_category_path
+            && tokens::bare_episode(&name).is_some()
+            && matches!(
+                raw_category.as_str(),
+                "电视剧" | "动漫" | "纪录片" | "综艺"
+            )
+        {
+            Some(BARE_EPISODE_NEEDS_CONTEXT)
         } else {
             None
         };
@@ -395,7 +453,15 @@ impl Recognizer {
             id_root.trim_start_matches('/').to_owned()
         } else if is_tv && !leaf.is_empty() && folder.season.is_some() {
             let above = root.rsplit_once('/').map_or("", |(above, _)| above);
-            context::movie_key(above.trim_start_matches('/'), &clean_title, folder_year)
+            let above_leaf = above.rsplit('/').next().unwrap_or("");
+            let season_key_year = if !above_leaf.is_empty()
+                && tokens::title_key(&tokens::scan(above_leaf).title) == tokens::title_key(&clean_title)
+            {
+                None
+            } else {
+                folder_year
+            };
+            context::movie_key(above.trim_start_matches('/'), &clean_title, season_key_year)
         } else if is_tv || folder_is_work {
             let root = root.trim_start_matches('/');
             if root.is_empty() || leaf.is_empty() {

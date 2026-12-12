@@ -203,15 +203,16 @@ fn non_s1_season_year_dropped_and_pure_year_subdir_skipped() {
 #[test]
 fn documentary_leading_eps_and_tv_stray_file_and_index_guardrails() {
     let recs = recognize(&[
-        // 纪录片 >= 3 前导集号收敛
+        // 纪录片连续 3 集前导集号收敛，断号不强并
         "/纪录片/军事战争/大抗战/018 夜袭阳明堡机场.mp4",
+        "/纪录片/军事战争/大抗战/019 台儿庄大捷.mp4",
         "/纪录片/军事战争/大抗战/020 淞沪会战.mp4",
         "/纪录片/军事战争/大抗战/105 上高战役.mp4",
         // TED 演讲不收敛
         "/纪录片/TED演讲合集/2016年TED演讲/01 ShondaRhimes.mp4",
         "/纪录片/TED演讲合集/2016年TED演讲/02 JodyWilliams.mp4",
         "/纪录片/TED演讲合集/2016年TED演讲/03 LeeCronin.mp4",
-        // 同目录 >=2 tv 文件收编漏网单期，但排除剧场版
+        // 孤立漏网带日期花絮不再盲目收编，需靠连续前导集号或 LLM 复核
         "/综艺/国内综艺/1 100万个约定/第01期.mp4",
         "/综艺/国内综艺/1 100万个约定/第02期.mp4",
         "/综艺/国内综艺/1 100万个约定/0821杨超越喂丁禹兮吃炸竹虫.mp4",
@@ -224,11 +225,11 @@ fn documentary_leading_eps_and_tv_stray_file_and_index_guardrails() {
     assert_eq!(recs[0].clean_title, "大抗战");
     assert_eq!(recs[0].episode_number, 18);
     assert_eq!(recs[3].inferred_media_type, "movie");
-    assert_eq!(recs[8].inferred_media_type, "tv");
-    assert_eq!(recs[8].clean_title, "100万个约定");
-    assert_eq!(recs[9].clean_title, "Offer尽调局");
-    assert_eq!(recs[10].clean_title, "A Quiet Place");
-    assert_eq!(recs[11].clean_title, "I Robot");
+    assert_eq!(recs[4].inferred_media_type, "movie");
+    assert_eq!(recs[9].inferred_media_type, "movie");
+    assert_eq!(recs[10].clean_title, "Offer尽调局");
+    assert_eq!(recs[11].clean_title, "A Quiet Place");
+    assert_eq!(recs[12].clean_title, "I Robot");
 }
 
 #[test]
@@ -279,18 +280,31 @@ fn version_tails_fullwidth_colon_and_version_score_guardrails() {
 
 #[test]
 fn empty_brackets_subgroup_prefix_and_cjk_bracket_en_title() {
+    let conflicts = test_recognize_lines(
+        &[
+            "/🏷️我的115分享/综艺/真人秀/贾斯汀的魔术恶作剧[全6集][简繁英字幕].1080p.NF.WEB-DL/THE.MAGIC.PRANK.SHOW.S01E01.mkv".into(),
+            "/电视剧/欧美/煤气灯 (2022)/Gaslit.S01E01.Will.2160p.STAN.WEB-DL.mkv".into(),
+        ],
+        &RecognizerOptions::default(),
+    );
+    assert_eq!(
+        conflicts[0].record.as_ref().unwrap().clean_title,
+        "THE MAGIC PRANK SHOW"
+    );
+    assert_eq!(conflicts[0].parse_reason, Some("目录与文件的片名冲突"));
+    assert_eq!(
+        conflicts[1].record.as_ref().unwrap().clean_title,
+        "Gaslit Will"
+    );
+    assert_eq!(conflicts[1].parse_reason, Some("目录与文件的片名冲突"));
+
     let recs = recognize(&[
-        "/🏷️我的115分享/综艺/真人秀/贾斯汀的魔术恶作剧[全6集][简繁英字幕].1080p.NF.WEB-DL/THE.MAGIC.PRANK.SHOW.S01E01.mkv",
         "/电影/日漫剧场版/[VCB-Studio] Gekijouban KanColle [Ma10p_1080p].mkv",
         "/每日更新/动漫/国漫/2011-2019/2018.四海鲸骑.1-2季/四海鲸骑Ⅰ[Beyoud the Ocean Ⅰ][2018][01-12][60FPS][AVC][AAC&DDP][GB][1080P]/[GM-Team][国漫][四海鲸骑 第1季][Beyoud the Ocean Ⅰ][2018][01][60FPS][AVC][AAC&DDP][GB][1080P].mkv",
-        "/电视剧/欧美/煤气灯 (2022)/Gaslit.S01E01.Will.2160p.STAN.WEB-DL.mkv",
     ]);
-    assert_eq!(recs[0].clean_title, "贾斯汀的魔术恶作剧");
-    assert!(!recs[0].clean_title.contains('['));
-    assert_eq!(recs[1].clean_title, "Gekijouban KanColle");
-    assert_eq!(recs[2].clean_title, "四海鲸骑Ⅰ");
-    assert_eq!(recs[2].en_title.as_deref(), Some("Beyoud the Ocean Ⅰ"));
-    assert_eq!(recs[3].clean_title, "煤气灯");
+    assert_eq!(recs[0].clean_title, "Gekijouban KanColle");
+    assert_eq!(recs[1].clean_title, "四海鲸骑Ⅰ");
+    assert_eq!(recs[1].en_title.as_deref(), Some("Beyoud the Ocean Ⅰ"));
 }
 
 #[test]
@@ -353,13 +367,22 @@ fn auxiliary_season_and_version_subdirs_skipped_and_10bit_not_split() {
 
 #[test]
 fn bracket_ep_ranges_subgroup_noise_and_lang_tails_cleaned() {
+    let conflict = test_recognize_lines(
+        &["/每日更新/电视剧/日韩剧（115）/G/搞笑一家人.全167集韩语中字/不可阻挡地HighKick.E001.rmvb".into()],
+        &RecognizerOptions::default(),
+    );
+    assert_eq!(
+        conflict[0].record.as_ref().unwrap().clean_title,
+        "不可阻挡地HighKick"
+    );
+    assert_eq!(conflict[0].parse_reason, Some("目录与文件的片名冲突"));
+
     let recs = recognize(&[
         "/电视剧/日本/合集/晨间／大河剧/晨间剧/花子与安妮[01-156][中日双语字幕][720P][MP4]/E001.mp4",
         "/电视剧/日本/合集/晨间／大河剧/晨间剧/多谢款待 [1-150][720P][MP4][诸神字幕组]/[诸神字幕组][多谢款待][Gochisousan][01][中日双语字幕][720P].mp4",
         "/电视剧/日本/合集/晨间／大河剧/晨间剧/阿政[1-150][共25周][720P][MP4][中日双语]/[001].mp4",
         "/电视剧/日本/合集/晨间／大河剧/晨间剧/小希 [mare][全156集][中日双语字幕][720P]/[诸神&三角][小希][mare][01v2][中日双语字幕][720P].mp4",
         "/每日更新/动漫/日本/2020/2020.甜梦猫.48集全.1080p/[星空字幕组][甜梦猫  Mewkledreamy][简日内嵌][1080p][MP4]/[XKSub][Mewkledreamy][01][CHS_JAP][1080p].mp4",
-        "/每日更新/电视剧/日韩剧（115）/G/搞笑一家人.全167集韩语中字/不可阻挡地HighKick.E001.rmvb",
         "/电视剧/日本/合集/晨间／大河剧/晨间剧/小梅医生.繁中字幕/E001.rmvb",
         "/🏷️我的115分享/电视剧/TVB港剧/金装四大才子mytvsuper源码/四大才子 (1).mkv",
         "/🏷️我的115分享/电视剧/TVB港剧/金装四大才子mytvsuper源码/四大才子 (2).mkv",
@@ -372,10 +395,9 @@ fn bracket_ep_ranges_subgroup_noise_and_lang_tails_cleaned() {
     assert_eq!(recs[3].en_title.as_deref(), Some("mare"));
     assert_eq!(recs[4].clean_title, "甜梦猫");
     assert_eq!(recs[4].en_title.as_deref(), Some("Mewkledreamy"));
-    assert_eq!(recs[5].clean_title, "搞笑一家人");
-    assert_eq!(recs[6].clean_title, "小梅医生");
-    assert_eq!(recs[7].inferred_media_type, "tv");
-    assert_eq!(recs[7].clean_title, "金装四大才子");
+    assert_eq!(recs[5].clean_title, "小梅医生");
+    assert_eq!(recs[6].inferred_media_type, "tv");
+    assert_eq!(recs[6].clean_title, "金装四大才子");
 }
 
 #[test]
@@ -599,3 +621,166 @@ fn titles_containing_universe_or_bdrip_not_treated_as_collection_folders() {
     assert_eq!(recs[6].year, Some(2008));
     assert_eq!(recs[6].inferred_media_type, "movie");
 }
+
+#[test]
+fn tightened_bundle_specials_season_prefix_index_bare_and_trailing_slash_guardrails() {
+    use super::RecognizerOptions;
+
+    let opts = RecognizerOptions::default();
+
+    // 1. 断行无扩展名片段与尾斜杠目录 URL 被拦截为 invalid_path
+    let bad = test_recognize_lines(
+        &[
+            "115/动漫/剧场版/数码宝贝02：前篇・数码宝贝飓风登陆!! (2000)/{tmdb-98299}/数码宝贝02：前篇・数码宝贝".into(),
+            "115/动漫/x.strm#http://xiaoya.host:5678/d/🏷️我的115分享/".into(),
+        ],
+        &opts,
+    );
+    assert_eq!(bad[0].excluded_reason, Some("invalid_path"));
+    assert_eq!(bad[1].excluded_reason, Some("invalid_path"));
+
+    // 2. +OVA / +SP 合集目录不传染 S00；电影路径中文「特别篇：X进化」保持 movie 并触发复核；带副标题季目录跳过；相邻年份 2000.1975 正确取 1975
+    let res = test_recognize_lines(
+        &[
+            "/每日更新/动漫/日本/2018/2018.妖精森林的小不点.12集全+OVA.1080p/妖精森林的小不点11.mkv".into(),
+            "/🏷️我的115分享/电影/Remux合集/更新合集9/数码宝贝 剧场版/特别篇：X进化.mkv".into(),
+            "/每日更新/动漫/国漫/2011-2019/2017.枪神记.36集全/第2季：特工世界/05.mp4".into(),
+            "/🏷️我的115分享/合集3/个人 集团合集/史泰龙电影合集/影视帝国(bbs.cnxp.com).死亡飞车2000.Death.Race.2000.1975.720p.BluRay.rmvb".into(),
+            "/🏷️我的115分享/电影/原盘/合集/12 新排重蓝光原盘/意大利 4k蓝光原盘 文件120 8.22T 2024|12|23/鳄鱼河历险记(1979).iso".into(),
+            "/🏷️我的115分享/合集1/电影合集包/沉默的天使.S01-S02.2018-2020/沉默的天使.S01.The.Alienist.2018/The.Alienist.S01E01.mkv".into(),
+            "/🏷️我的115分享/合集1/电影合集包/沉默的天使.S01-S02.2018-2020/沉默的天使.S02.The.Alienist.2020/The.Alienist.S02E06.mkv".into(),
+            "/电影/欧美/V 字仇杀队/V 字仇杀队 (2005).mkv".into(),
+        ],
+        &opts,
+    );
+    let r0 = res[0].record.as_ref().unwrap();
+    assert_eq!(r0.clean_title, "妖精森林的小不点");
+    assert!(!r0.is_special);
+    assert_eq!((r0.season_number, r0.episode_number), (1, 11));
+
+    let r1 = res[1].record.as_ref().unwrap();
+    assert_eq!(r1.inferred_media_type, "movie");
+    assert!(!r1.is_special);
+    assert_eq!(res[1].parse_reason, Some("无年份文件的片名与作品目录不一致"));
+
+    let r2 = res[2].record.as_ref().unwrap();
+    assert_eq!(r2.clean_title, "枪神记");
+    assert_eq!(r2.year, Some(2017));
+    assert_eq!((r2.season_number, r2.episode_number), (2, 5));
+
+    let r3 = res[3].record.as_ref().unwrap();
+    assert_eq!(r3.year, Some(1975));
+
+    let r4 = res[4].record.as_ref().unwrap();
+    assert_eq!(r4.clean_title, "鳄鱼河历险记");
+    assert_eq!(r4.year, Some(1979));
+    assert_eq!(res[4].parse_reason, None);
+
+    let r5 = res[5].record.as_ref().unwrap();
+    let r6 = res[6].record.as_ref().unwrap();
+    assert_eq!(r5.root_dir, r6.root_dir);
+
+    let r7 = res[7].record.as_ref().unwrap();
+    assert_eq!(r7.clean_title, "V 字仇杀队");
+
+    // 3. 批量同级 >=2 索引目录可安全剥离单字母；纯数字孤集标记缺少上下文；成对相邻纯数字则正常收敛为 tv
+    let batch_idx = test_recognize_lines(
+        &[
+            "/电视剧/国产剧/A 大侠霍元甲/S01E01.mkv".into(),
+            "/电视剧/国产剧/G 国家宝藏/S01E01.mkv".into(),
+        ],
+        &opts,
+    );
+    assert_eq!(batch_idx[0].record.as_ref().unwrap().clean_title, "大侠霍元甲");
+    assert_eq!(batch_idx[1].record.as_ref().unwrap().clean_title, "国家宝藏");
+
+    let single_bare = test_recognize_lines(
+        &["/每日更新/动漫/115合集-4/X/星球大战：幻境/01.mkv".into()],
+        &opts,
+    );
+    assert_eq!(
+        single_bare[0].parse_reason,
+        Some("纯数字文件名缺少季集目录或同级分集上下文")
+    );
+
+    let batch_bare = test_recognize_lines(
+        &[
+            "/每日更新/动漫/115合集-4/X/星球大战：幻境/01.mkv".into(),
+            "/每日更新/动漫/115合集-4/X/星球大战：幻境/02.mkv".into(),
+        ],
+        &opts,
+    );
+    assert_eq!(batch_bare[0].record.as_ref().unwrap().inferred_media_type, "tv");
+    assert_eq!(batch_bare[0].parse_reason, None);
+
+    // 4. SE05 季目录跳过、单位数整理日期 2025|2|22、1800-1959 年份区间排除、S1-3 区间与电影双端同名特别篇
+    let p1 = test_recognize_lines(
+        &[
+            "/整理中/美剧迷/《都市侠盗》1-6季/SE05（15集）1080P/S05E09.mkv".into(),
+            "/🏷️我的115分享/电影/原盘/合集/12 新排重蓝光原盘/美国 1800-1959 4k蓝光原盘文件121 8.29T 2025|2|22/铁臂煞星(1954).2160p.iso".into(),
+            "/每日更新/电影/欧美/银河护卫队：圣诞特别篇/银河护卫队：圣诞特别篇 The Guardians of the Galaxy Holiday Special.2022.HD1080P.mp4".into(),
+            "/🏷️我的115分享/电视剧/日剧2/緊急取調室 S1-3+SP Amzn 1080p/緊急取調室 SP 2015/ドラマスペシャル 緊急取調室〜.mp4".into(),
+        ],
+        &opts,
+    );
+    let p1_0 = p1[0].record.as_ref().unwrap();
+    assert_eq!(p1_0.clean_title, "《都市侠盗》1-6季");
+    assert_eq!((p1_0.season_number, p1_0.episode_number), (5, 9));
+
+    let p1_1 = p1[1].record.as_ref().unwrap();
+    assert_eq!(p1_1.clean_title, "铁臂煞星");
+    assert_eq!(p1_1.year, Some(1954));
+    assert_eq!(p1[1].parse_reason, None);
+
+    let p1_2 = p1[2].record.as_ref().unwrap();
+    assert_eq!(p1_2.inferred_media_type, "movie");
+    assert!(!p1_2.is_special);
+    assert_eq!(p1_2.clean_title, "银河护卫队：圣诞特别篇");
+
+    let p1_3 = p1[3].record.as_ref().unwrap();
+    assert!(p1_3.is_special);
+    assert!(!p1_3.clean_title.contains("-3"));
+
+    // 5. 第 4 轮核查补漏：带空格分辨率 ( 1080 X 1920 )、-V 片名后缀、S1950E49 年份季号与剧集目录下有年份冲突文件
+    let v4 = test_recognize_lines(
+        &[
+            "/🏷️我的115分享/合集2/电影合集各种类型/高清彩色修复 老电影合集/1080P高清上色修复《斩断魔爪》1954年 中国反特谍战老电影 ( 1080 X 1920 ).mp4".into(),
+            "/动漫/儿童/【合集】爷青回/游戏王(1998) [系列大合集]/06.游戏王ARC-V.2014.148集/67.mp4".into(),
+            "/动漫/儿童/猫和老鼠 (1940)/Season 1950/Tom and Jerry (1940) - S1950E49 - Smarty Cat (1080p HMAX WEB-DL x265).mkv".into(),
+            "/动漫/儿童/猫和老鼠 Tom and Jerry (1940)/Season 1950/Tom and Jerry (1940) - S1950E49 - Smarty Cat (1080p HMAX WEB-DL x265).mkv".into(),
+            "/电视剧/港台/TVB/G/G 国际刑警/國際刑警1997-09罌之訟04.1997.WEBRip.2AC3.HKFACT-NO.7.mkv".into(),
+        ],
+        &opts,
+    );
+    let v4_0 = v4[0].record.as_ref().unwrap();
+    assert_eq!(v4_0.year, Some(1954));
+
+    let v4_1 = v4[1].record.as_ref().unwrap();
+    assert!(v4_1.clean_title.contains("ARC-V"));
+
+    let v4_2 = v4[2].record.as_ref().unwrap();
+    assert_eq!(v4_2.inferred_media_type, "tv");
+    assert_eq!(v4_2.clean_title, "Tom and Jerry");
+    assert_eq!((v4_2.season_number, v4_2.episode_number), (1950, 49));
+    assert_eq!(v4[2].parse_reason, Some("目录与文件的片名冲突"));
+
+    let v4_3 = v4[3].record.as_ref().unwrap();
+    assert_eq!(v4_3.inferred_media_type, "tv");
+    assert_eq!(v4_3.clean_title, "猫和老鼠");
+    assert_eq!((v4_3.season_number, v4_3.episode_number), (1950, 49));
+    assert_eq!(v4[3].parse_reason, None);
+
+    assert_eq!(v4[4].parse_reason, Some("目录与文件的片名冲突"));
+
+    // 6. 第 5 轮补漏：含蓝光原盘 / 国英双语中字 / 双语字幕 / HR-HDTV 残留标签的文件名降级复核
+    let v5 = test_recognize_lines(
+        &[
+            "/🏷️我的115分享/合集2/原盘合集整理中/李连杰/狼犬丹尼 剧场版+未分级版 美版蓝光原盘DIY国英双语中字 Unleashed.2005.2in1.UNRATED.BluRay.1080p.VC-1.DTS-HD.MA.5.1-ABCD@TTG.iso".into(),
+            "/电影/人人影视电影合集/Back.to.the.Future.回到未来.双语字幕.HR-HDTV.AC3.1024x576x264-人人影视制作.mkv".into(),
+        ],
+        &opts,
+    );
+    assert_eq!(v5[0].parse_reason, Some("清洗后的片名仍含编码、压制组或语言标签"));
+    assert_eq!(v5[1].parse_reason, Some("清洗后的片名仍含编码、压制组或语言标签"));
+}
+

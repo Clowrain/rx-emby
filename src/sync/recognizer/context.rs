@@ -177,10 +177,11 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                     "电影" | "电视剧" | "动漫" | "综艺" | "纪录片" | "儿童" | "刮削失败" | "每日更新"
                 );
             let series_category = matches!(rec.inferred_category.as_str(), "电视剧" | "综艺" | "动漫" | "纪录片");
+            let file_has_id = tokens::scan(&rec.file_name).tmdb.is_some() || rec.imdb_id.is_some();
             let can_merge = is_non_collection_leaf && series_category
                 && !rec.file_name.contains("剧场版") && !rec.file_name.contains("大电影")
                 && !parent_leaf.contains("电影") && !parent_leaf.contains("剧场版")
-                && rec.year.is_none() && rec.tmdb_id.is_none() && rec.imdb_id.is_none();
+                && rec.year.is_none() && !file_has_id;
             let prefixed_ep = extract_prefixed(&stem).filter(|(prefix, _)| {
                 prefixed.get(&(parent.to_owned(), prefix.clone())).is_some_and(|eps| eps.len() >= 3)
                     && tokens::title_key(parent_leaf).contains(prefix)
@@ -237,9 +238,12 @@ pub(super) fn review_siblings(
 ) {
     let mut titles = HashMap::new();
     for rec in records {
-        // 连续分集已按剧名归并，分集副标题与剧名不同不再构成电影片名冲突。
+        // 连续分集已按剧名归并，分集副标题或纯数字单集不再缺少上下文 / 构成片名冲突。
         if rec.inferred_media_type == "tv"
-            && reviews.get(&rec.path_hash) == Some(&super::YEARLESS_TITLE_CONFLICT)
+            && matches!(
+                reviews.get(&rec.path_hash).copied(),
+                Some(super::YEARLESS_TITLE_CONFLICT | super::BARE_EPISODE_NEEDS_CONTEXT)
+            )
         {
             reviews.remove(&rec.path_hash);
         }

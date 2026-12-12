@@ -9,7 +9,7 @@ macro_rules! pattern {
 
 pattern!(
     TECH,
-    r"(?i)(^|[^a-z])(?:(?:uhd|fhd|hd|bd)\d{3,4}[pi]|[xh][ .]?26[45]|hevc|avc|av1|vp9|hdr10plus|hdr10\+?|hdr|sdr|dovi|dv|dolby[ ._-]?vision|(?:ddpa?|ddp?|aac|eac3|ac3|lpcm|dts(?:[ ._-]?hd)?|flac|truehd|atmos)(?:[ ._-]?\d\.\d)?|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdremux|bdrip|dvdrip|remux|linetv|stan|mytvsuper(?:源码)?)($|[^a-z0-9])|(?i)(^|[^a-z0-9])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|\d{1,2}[ .]?bit|\d{2,3}fps)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
+    r"(?i)(^|[^a-z])(?:(?:uhd|fhd|hd|bd)\d{3,4}[pi]|[xh][ .]?26[45]|hevc|avc|av1|vp9|hdr10plus|hdr10\+?|hdr|sdr|dovi|dv|dolby[ ._-]?vision|(?:ddpa?|ddp?|aac|eac3|ac3|lpcm|dts(?:[ ._-]?hd)?|flac|truehd|atmos)(?:[ ._-]?\d\.\d)?|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdremux|bdrip|dvdrip|remux|linetv|stan|mytvsuper(?:源码)?)($|[^a-z0-9])|(?i)(^|[^a-z0-9])(?:\d{3,4}\s*[xX×]\s*\d{3,4}|\d{3,4}[pi]|[248]k|\d{1,2}[ .]?bit|\d{2,3}fps)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
 );
 pattern!(
     PROMO_TAIL,
@@ -45,7 +45,7 @@ pattern!(
 );
 pattern!(
     LEADING_SUBGROUP,
-    r"^\[([A-Za-z0-9._\-& ]{2,24})\]\s+(.+)$"
+    r"^\[([A-Za-z0-9._\-& ]{2,24})\]\s*(.+)$"
 );
 pattern!(
     CJK_BRACKET_EN,
@@ -65,11 +65,15 @@ pattern!(
 );
 pattern!(
     DATE,
-    r"(?-u:\b)((?:19|20)\d{2})[-./]?(0[1-9]|1[0-2])[-./]?(0[1-9]|[12]\d|3[01])(?-u:\b)"
+    r"(?-u:\b)((?:19|20)\d{2})(?:[-./]?(0[1-9]|1[0-2])[-./]?(0[1-9]|[12]\d|3[01])|[-./|](0?[1-9]|1[0-2])[-./|](0?[1-9]|[12]\d|3[01]))(?-u:\b)"
+);
+pattern!(
+    BUNDLE_PLUS_EXTRA,
+    r"(?i)(?:(?:\+|＋|&)\s*(?:ova|oad|sp(?:x\d+)?|specials?|特别篇|特别版|番外篇?|剧场版|大电影|漫画|特典|最终章|回忆篇|总集篇|前传|外传))+"
 );
 pattern!(
     SERIES_HINT,
-    r"(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*[集话期]全|(?:^|[\s._\-\(\[（【])\d{1,4}\s*[-~～–]\s*\d{1,4}\s*[集季全](?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])[一二两三四五六七八九十]+季全(?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])\d{2,4}\s*[集话期](?:$|[\s._\-\)\]）】])"
+    r"(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*[集话期]全|(?:^|[\s._\-\(\[（【])\d{1,4}\s*[-~～–]\s*\d{1,4}\s*[集季全](?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])[一二两三四五六七八九十]+季全(?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])\d{2,4}\s*[集话期](?:$|[\s._\-\)\]）】])|(?i)(?-u:\b)s\d{1,2}\s*[-~～–]\s*s?\d{1,2}(?-u:\b)"
 );
 pattern!(
     HAN_TRAILING_EP,
@@ -77,7 +81,7 @@ pattern!(
 );
 pattern!(
     PAIR,
-    r"(?i)(?:(?-u:\b)|(\p{Han}))S(\d{1,2})E(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})*(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)SE(\d{1,2})[._-](\d{1,3})(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)S(0\d|[12]\d)(0[1-9]|[1-9]\d)(?:$|([^\dA-Za-z]))|(?i)(?:^|([^\dA-Za-z]))(\d{1,2})x(\d{1,3})(?:$|([^\dA-Za-z]))"
+    r"(?i)(?:(?-u:\b)|(\p{Han}))S(\d{1,2}|(?:19|20)\d{2})E(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})*(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)SE(\d{1,2})[._-](\d{1,3})(?:$|([^\dA-Za-z]))|(?i)(?-u:\b)S(0\d|[12]\d)(0[1-9]|[1-9]\d)(?:$|([^\dA-Za-z]))|(?i)(?:^|([^\dA-Za-z]))(\d{1,2})x(\d{1,3})(?:$|([^\dA-Za-z]))"
 );
 pattern!(
     EP,
@@ -90,9 +94,9 @@ pattern!(
 pattern!(PART, r"(?:(上|中|下)[集部篇]|[（(\[](上|中|下)[）)\]])");
 pattern!(
     SEASON,
-    r"(?i)(?:(?-u:\b)|(\p{Han}))(?:season[ ._-]*|s)(\d{1,2})(?:$|([^\dA-Za-z]))|第\s*(\d{1,2}|[零〇一二两三四五六七八九十百]+)\s*季"
+    r"(?i)(?:(?-u:\b)|(\p{Han}))(?:season[ ._-]*|s)(\d{1,2})(?:$|([^\dA-Za-z]))|第\s*(\d{1,2}|[零〇一二两三四五六七八九十百]+)\s*季|(?i)(?-u:\b)season[ ._-]*((?:19|20)\d{2})(?:$|([^\dA-Za-z]))"
 );
-pattern!(YEAR, r"(?:^|[^\d])((?:19|20)\d{2})(?:$|[^\d])");
+pattern!(YEAR, r"((?:19|20)\d{2})");
 pattern!(TMDB, r"(?i)\{tmdb-(\d+)\}|\[tmdbid[=:\-](\d+)\]");
 pattern!(IMDB, r"(?i)\btt\d{7,9}\b");
 pattern!(
@@ -131,7 +135,7 @@ pattern!(
 );
 pattern!(
     RELEASE_RESIDUE,
-    r"(?i)(?:^|[^a-z0-9])(?:xvid|divx|[xh][ ._-]?26[45]|dvdrip|bdrip|webrip|hevc|chdbits|hdsky|cmct|frds|chs|cht|dubbed|multi[ ._-]?audio)(?:$|[^a-z0-9])|[-_.](?:english|chinese|japanese|mandarin|cantonese)(?:$|[-_.])|(?:国粤双语|中英双语|简繁中字|英语中字|国语配音|字幕组)"
+    r"(?i)(?:^|[^a-z0-9])(?:xvid|divx|[xh][ ._-]?26[45]|dvdrip|bdrip|webrip|hr[ ._-]?hdtv|hdtvrip|hevc|chdbits|hdsky|cmct|frds|chs|cht|dubbed|multi[ ._-]?audio)(?:$|[^a-z0-9])|[-_.](?:english|chinese|japanese|mandarin|cantonese)(?:$|[-_.])|(?:国粤双语|国英双语|中英双语|简繁中字|英语中字|双语中字|双语字幕|蓝光原盘|国语配音|字幕组)"
 );
 
 pub(super) fn episode_bundle(name: &str) -> bool {
@@ -267,6 +271,32 @@ pub(super) fn range(s: &str) -> bool {
     RANGE.is_match(s.trim())
 }
 
+pub(super) fn has_leading_season_prefix(s: &str) -> bool {
+    pattern!(
+        LEADING_SEASON_PREFIX,
+        r"(?i)^(?:第\s*(?:\d{1,2}|[零〇一二两三四五六七八九十百]+)\s*季|season\s*\d{1,2}|se?0*\d{1,2})(?:$|[\s._\-－:：(\[（【])"
+    );
+    LEADING_SEASON_PREFIX.is_match(s.trim())
+}
+
+pub(super) fn extract_se_season_subdir(s: &str) -> Option<i32> {
+    pattern!(
+        SE_SUBDIR,
+        r"(?i)^se0*(\d{1,2})(?:$|[\s._\-－:：(\[（【])"
+    );
+    SE_SUBDIR
+        .captures(s.trim())
+        .and_then(|c| number(&c[1]))
+        .filter(|&n| (0..=50).contains(&n))
+}
+
+pub(super) fn has_special_episode_code(s: &str) -> bool {
+    SPECIAL_NUM.is_match(s)
+        || OP_ED_SPECIAL.is_match(s)
+        || s.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w.to_ascii_lowercase().as_str(), "sp" | "ova" | "oad" | "specials"))
+}
+
 pub(super) struct Tokens {
     pub title: String,
     pub english: Option<String>,
@@ -294,7 +324,9 @@ pub(super) fn scan(s: &str) -> Tokens {
     let s = TMDB.replace_all(s, " ");
     let s = IMDB.replace_all(&s, " ");
     let date = DATE.captures_iter(&s).find_map(|c| {
-        chrono::NaiveDate::from_ymd_opt(c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?)
+        let m = c.get(2).or_else(|| c.get(4))?;
+        let d = c.get(3).or_else(|| c.get(5))?;
+        chrono::NaiveDate::from_ymd_opt(c[1].parse().ok()?, m.as_str().parse().ok()?, d.as_str().parse().ok()?)
             .map(|date| date.to_string())
     });
     let s = DATE.replace_all(&s, " ");
@@ -338,6 +370,7 @@ pub(super) fn scan(s: &str) -> Tokens {
     } else {
         s.into_owned()
     };
+    let s = BUNDLE_PLUS_EXTRA.replace_all(&s, " ");
     let s = SERIES_HINT.replace_all(&s, " ");
     // 保留前后边界字符，避免吃掉紧邻的年份末位数字（如 `倚天屠龙记1994H265` 中的 `4`），同时避免切裂 `10bit`
     let s = TECH.replace_all(&s, "$1$3 $2$4");
@@ -356,7 +389,9 @@ pub(super) fn scan(s: &str) -> Tokens {
         };
         let sn = number(sv)?;
         let en = number(ev)?;
-        ((0..=max_season).contains(&sn) && (1..=5000).contains(&en)).then_some((sn, en))
+        let valid_season = (0..=max_season).contains(&sn)
+            || (max_season == 80 && sv.len() == 4 && (1900..=2099).contains(&sn));
+        (valid_season && (1..=5000).contains(&en)).then_some((sn, en))
     });
     let mut season = pair_cap.map(|(sn, _)| sn);
     let mut episode = pair_cap.map(|(_, en)| en);
@@ -430,20 +465,30 @@ pub(super) fn scan(s: &str) -> Tokens {
     season = season.or_else(|| {
         SEASON
             .captures(&s)
-            .and_then(|c| c.get(2).or_else(|| c.get(4)))
-            .and_then(|m| number(m.as_str()))
-            .filter(|&n| (0..=50).contains(&n))
+            .and_then(|c| {
+                if let Some(m) = c.get(5) {
+                    return number(m.as_str()).filter(|&n| (1900..=2099).contains(&n));
+                }
+                c.get(2)
+                    .or_else(|| c.get(4))
+                    .and_then(|m| number(m.as_str()))
+                    .filter(|&n| (0..=50).contains(&n))
+            })
     });
     let s = SEASON.replace_all(&s, |c: &regex::Captures| {
         let pre = c.get(1).map_or("", |m| m.as_str());
-        let post = c.get(3).map_or("", |m| m.as_str());
+        let post = c.get(3).or_else(|| c.get(6)).map_or("", |m| m.as_str());
         format!("{pre} {post}")
     });
     let s = EMPTY_BRACKETS.replace_all(&s, " ");
     let s = EMPTY_BRACKETS.replace_all(&s, " ");
     let s = if let Some(c) = LEADING_SUBGROUP.captures(s.trim()) {
+        let tag = c[1].trim();
         let rest = trim(&c[2]);
-        if !rest.is_empty() && rest.chars().any(char::is_alphabetic) {
+        if !tag.bytes().all(|b| b.is_ascii_digit())
+            && !rest.is_empty()
+            && rest.chars().any(char::is_alphabetic)
+        {
             c[2].to_owned()
         } else {
             s.into_owned()
@@ -489,19 +534,41 @@ pub(super) fn scan(s: &str) -> Tokens {
         .captures_iter(title)
         .filter_map(|c| {
             let m = c.get(1)?;
+            if title[..m.start()]
+                .bytes()
+                .next_back()
+                .is_some_and(|b| b.is_ascii_digit())
+                || title[m.end()..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
             let y = number(m.as_str())?;
             if !(1895..=2028).contains(&y) {
                 return None;
             }
-            // 保护中文片名内嵌「YYYY年+汉字」（如 `致1999年的自己`、`2012年维也纳新年音乐会`）
+            // 保护中文片名内嵌「YYYY年+汉字」（如 `致1999年的自己`），并排除年份区间的结束年（如 `1800-1959`、`2013-2021`）
             let rest = &title[m.end()..];
+            let before_str = title[..m.start()].trim_end();
+            let is_range_end_year = before_str
+                .strip_suffix(['-', '~', '～', '–'])
+                .map(str::trim_end)
+                .is_some_and(|head| {
+                    let tail: String = head.chars().rev().take(4).collect();
+                    let start_year: String = tail.chars().rev().collect();
+                    start_year.len() == 4
+                        && start_year.bytes().all(|b| b.is_ascii_digit())
+                        && matches!(start_year.parse::<i32>(), Ok(1800..=2028))
+                });
             let is_embedded_cn_year = rest.strip_prefix('年').is_some_and(|after_nian| {
                 after_nian
                     .chars()
                     .next()
                     .is_some_and(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
             });
-            (!is_embedded_cn_year).then_some((m, y))
+            (!is_embedded_cn_year && !is_range_end_year).then_some((m, y))
         })
         .collect();
     if let Some(&(m, y)) = valid_years.last() {
@@ -532,6 +599,7 @@ pub(super) fn scan(s: &str) -> Tokens {
         let head = normalized[..m.start()].trim();
         let tail = &normalized[m.start()..];
         let has_space_before_dash = tail.starts_with(char::is_whitespace);
+        let group_name = tail.trim().trim_start_matches('-');
         let single_letter_prefix = !has_space_before_dash
             && head
                 .rsplit_once(' ')
@@ -539,7 +607,9 @@ pub(super) fn scan(s: &str) -> Tokens {
                 .chars()
                 .count()
                 == 1;
+        let single_letter_suffix = !has_space_before_dash && group_name.chars().count() <= 1;
         if !single_letter_prefix
+            && !single_letter_suffix
             && ((has_space_before_dash && head.chars().count() >= 2)
                 || (head.contains(' ') && head.chars().count() >= 4))
         {
