@@ -224,10 +224,8 @@ pub fn pick_best_catalog_hit(
         if !passes_length_guardrail(&c.norm_title, is_exact, local_year, c.year) {
             return false;
         }
-        if let (Some(ly), Some(hy)) = (local_year, c.year) {
-            if ly.abs_diff(hy) > 1 {
-                return false;
-            }
+        if !super::year_matches(local_year, c.year) || (local_year.is_none() && !is_exact) {
+            return false;
         }
         if !is_exact {
             let Some(pos) = raw_norm.find(&c.norm_title) else {
@@ -264,35 +262,42 @@ pub fn pick_best_catalog_hit(
     });
 
     let best = candidates[0].clone();
-    // 歧义保护：若前两名指向不同外部作品且词长/年份一致、热度接近，宁可放弃下放 Tier 3
-    if let Some(second) = candidates.get(1) {
-        let distinct_work = (best.tmdb_id.is_some() && best.tmdb_id != second.tmdb_id)
-            || (best.imdb_id.is_some() && best.imdb_id != second.imdb_id)
-            || (best.norm_title != second.norm_title);
-        let same_strength = best.char_len == second.char_len
-            && (local_year.is_some() && best.year == local_year)
-                == (local_year.is_some() && second.year == local_year)
-            && seg_set.contains(best.norm_title.as_str())
-                == seg_set.contains(second.norm_title.as_str());
-        if distinct_work && same_strength && best.popularity < second.popularity * 2.0 + 1.0 {
+    // 同一 ID 的多个译名只算一部作品。热度不能消除同名歧义。
+    for other in &candidates[1..] {
+        let same_work = best.tmdb_id.zip(other.tmdb_id).is_some_and(|(a, b)| a == b)
+            || best.imdb_id.as_ref().zip(other.imdb_id.as_ref()).is_some_and(|(a, b)| a == b);
+        let same_strength = best.char_len == other.char_len
+            && (best.year == local_year) == (other.year == local_year)
+            && seg_set.contains(best.norm_title.as_str()) == seg_set.contains(other.norm_title.as_str());
+        if !same_work && (local_year.is_none() || same_strength) {
             return None;
         }
     }
     Some(best)
 }
 
+pub(super) enum CatalogMatch {
+    Hit(CatalogHit),
+    Ambiguous,
+    NoMatch,
+}
+
 /// Tier 2 主入口：纯 PostgreSQL 索引反向查询 `catalog_titles`（零应用内存常驻）。
-pub async fn match_catalog_in_db(
+pub(super) async fn match_catalog_in_db(
     db: &PgPool,
     media_type: &str,
     raw_folder_name: &str,
     clean_title: &str,
     year: Option<i32>,
     sample_file: Option<&str>,
-) -> Result<Option<CatalogHit>> {
-    let segments = extract_candidate_segments(raw_folder_name, clean_title, sample_file);
+) -> Result<CatalogMatch> {
+    let segments = if year.is_none() {
+        vec![normalize_catalog_title(clean_title)]
+    } else {
+        extract_candidate_segments(raw_folder_name, clean_title, sample_file)
+    };
     if segments.is_empty() {
-        return Ok(None);
+        return Ok(CatalogMatch::NoMatch);
     }
     let raw_norm = normalize_catalog_title(raw_folder_name);
     let raw_lower = raw_folder_name.to_ascii_lowercase();
@@ -305,9 +310,9 @@ pub async fn match_catalog_in_db(
         FROM catalog_titles
         WHERE media_type = $1
           AND norm_title = ANY($2)
-          AND ($3::smallint IS NULL OR year IS NULL OR abs(year - $3) <= 1)
+          AND ($3::smallint IS NULL OR abs(year - $3) <= 1)
         ORDER BY char_len DESC, popularity DESC
-        LIMIT 12
+        LIMIT 13
         "#,
     )
     .bind(media_type)
@@ -316,6 +321,10 @@ pub async fn match_catalog_in_db(
     .fetch_all(db)
     .await?;
 
+    if exact_rows.len() > 12 {
+        return Ok(CatalogMatch::Ambiguous);
+    }
+    let has_exact = !exact_rows.is_empty();
     if let Some(hit) = pick_best_catalog_hit(
         exact_rows.into_iter().map(CatalogHit::from).collect(),
         &raw_norm,
@@ -323,12 +332,15 @@ pub async fn match_catalog_in_db(
         &segments,
         year,
     ) {
-        return Ok(Some(hit));
+        return Ok(CatalogMatch::Hit(hit));
     }
 
+    if has_exact {
+        return Ok(CatalogMatch::Ambiguous);
+    }
     // 2. pg_trgm 子串反向匹配（仅对长度 >= 4 的脏目录名触发，< 2ms）
-    if raw_norm.chars().count() < 4 {
-        return Ok(None);
+    if year.is_none() || raw_norm.chars().count() < 4 {
+        return Ok(CatalogMatch::NoMatch);
     }
     let trgm_rows: Vec<CatalogRow> = sqlx::query_as(
         r#"
@@ -338,9 +350,9 @@ pub async fn match_catalog_in_db(
           AND char_len >= 3
           AND norm_title <% $2
           AND position(norm_title in $2) > 0
-          AND ($3::smallint IS NULL OR year IS NULL OR abs(year - $3) <= 1)
+          AND ($3::smallint IS NULL OR abs(year - $3) <= 1)
         ORDER BY char_len DESC, popularity DESC
-        LIMIT 12
+        LIMIT 13
         "#,
     )
     .bind(media_type)
@@ -349,13 +361,15 @@ pub async fn match_catalog_in_db(
     .fetch_all(db)
     .await?;
 
+    if trgm_rows.is_empty() { return Ok(CatalogMatch::NoMatch); }
+    if trgm_rows.len() > 12 { return Ok(CatalogMatch::Ambiguous); }
     Ok(pick_best_catalog_hit(
         trgm_rows.into_iter().map(CatalogHit::from).collect(),
         &raw_norm,
         &raw_lower,
         &segments,
         year,
-    ))
+    ).map_or(CatalogMatch::Ambiguous, CatalogMatch::Hit))
 }
 
 #[derive(serde::Deserialize)]
@@ -397,8 +411,8 @@ async fn flush_catalog_batch(db: &PgPool, batch: &mut Vec<ImportRow>) -> Result<
     let mut years = Vec::with_capacity(batch.len());
     let mut pops = Vec::with_capacity(batch.len());
 
-    // 批内去重（按 UNIQUE 键保留热度最高者）
-    let mut dedup: std::collections::HashMap<(String, String, String, Option<i16>), ImportRow> =
+    // 只合并同一外部作品的重复译名。
+    let mut dedup: std::collections::HashMap<_, ImportRow> =
         std::collections::HashMap::with_capacity(batch.len());
     for row in batch.drain(..) {
         let key = (
@@ -406,6 +420,8 @@ async fn flush_catalog_batch(db: &PgPool, batch: &mut Vec<ImportRow>) -> Result<
             row.media_type.clone(),
             row.norm_title.clone(),
             row.year,
+            row.tmdb_id,
+            row.imdb_id.clone(),
         );
         dedup
             .entry(key)
@@ -433,9 +449,7 @@ async fn flush_catalog_batch(db: &PgPool, batch: &mut Vec<ImportRow>) -> Result<
         r#"
         INSERT INTO catalog_titles (source, tmdb_id, imdb_id, media_type, title, norm_title, char_len, year, popularity)
         SELECT * FROM UNNEST($1::text[], $2::int4[], $3::text[], $4::text[], $5::text[], $6::text[], $7::int2[], $8::int2[], $9::float4[])
-        ON CONFLICT (source, media_type, norm_title, year) DO UPDATE SET
-            tmdb_id = COALESCE(EXCLUDED.tmdb_id, catalog_titles.tmdb_id),
-            imdb_id = COALESCE(EXCLUDED.imdb_id, catalog_titles.imdb_id),
+        ON CONFLICT ON CONSTRAINT catalog_titles_identity DO UPDATE SET
             title = CASE WHEN EXCLUDED.popularity >= catalog_titles.popularity THEN EXCLUDED.title ELSE catalog_titles.title END,
             popularity = GREATEST(catalog_titles.popularity, EXCLUDED.popularity)
         "#,

@@ -612,7 +612,7 @@ pub fn spawn_scrape_worker(
                     && !state.scraper.runtime.is_auto_suppressed()
                 {
                     match llm::run_llm_batch_once(&state, true).await {
-                        Ok(report) if report.eligible_requeued > 0 => {
+                        Ok(report) if report.eligible_requeued + report.ineligible_routed > 0 => {
                             poll_delay = Duration::from_millis(200);
                             continue;
                         }
@@ -833,43 +833,9 @@ fn normalize_for_match(s: &str) -> String {
 }
 
 fn titles_similar(local_title: &str, tmdb_title: &str, tmdb_orig: Option<&str>) -> bool {
-    let a = normalize_for_match(local_title);
-    if a.chars().count() < 2 {
-        return true;
-    }
-
-    let mut chars_a: Vec<char> = a.chars().collect();
-    chars_a.sort_unstable();
-    chars_a.dedup();
-    for cand_raw in std::iter::once(tmdb_title).chain(tmdb_orig) {
-        let b = normalize_for_match(cand_raw);
-        if b.is_empty() {
-            continue;
-        }
-        if a.contains(&b) || b.contains(&a) {
-            return true;
-        }
-        let mut chars_b: Vec<char> = b.chars().collect();
-        chars_b.sort_unstable();
-        chars_b.dedup();
-        let (mut left, mut right, mut common) = (0, 0, 0);
-        while left < chars_a.len() && right < chars_b.len() {
-            match chars_a[left].cmp(&chars_b[right]) {
-                std::cmp::Ordering::Less => left += 1,
-                std::cmp::Ordering::Greater => right += 1,
-                std::cmp::Ordering::Equal => {
-                    left += 1;
-                    right += 1;
-                    common += 1;
-                }
-            }
-        }
-        let min_len = chars_a.len().min(chars_b.len()).max(1);
-        if (common as f64 / min_len as f64) >= 0.45 {
-            return true;
-        }
-    }
-    false
+    let threshold = if eligible_yearless_title(local_title) { 90 } else { 100 };
+    std::iter::once(tmdb_title).chain(tmdb_orig)
+        .any(|name| resolver::similarity(local_title, name) >= threshold)
 }
 
 struct TmdbMatch<'a> {
@@ -1139,100 +1105,36 @@ async fn scrape_single_folder_inner(
         }
     }
 
-    // 0. 泛词/结构目录名安全拦截：禁止将 Specials / 国语版 / 第一季 / 剧场版 等非片名目录送往 TMDB 关键词搜索，
-    // 防止跨作品“黑洞归并”。若无有效 parsed_tmdb_id 则直接标记 conflict。
-    let is_generic_title = crate::sync::parser::is_generic_non_title(&folder.clean_title);
-    if is_generic_title && folder.parsed_tmdb_id.is_none() && folder.parsed_imdb_id.is_none() {
-        let conflict_reason = format!(
-            "泛词/结构目录名「{}」无法直接刮削，请检查目录归属或重新同步",
-            folder.clean_title
-        );
-        let mut tx = state.db.begin().await?;
-        let previous_work = resolver::lock_folder(&mut tx, folder.id).await?;
-        sqlx::query(
-            r#"
-            UPDATE sync_folders SET
-                scrape_state = 'conflict',
-                conflict_reason = $1,
-                conflict_kind = 2,
-                work_id = NULL,
-                updated_at = NOW()
-            WHERE id = $2
-            "#,
-        )
-        .bind(&conflict_reason)
-        .bind(folder.id)
-        .execute(&mut *tx)
-        .await?;
-        resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
-        tx.commit().await?;
-        invalidate_admin_stats(state);
-        info!(
-            "⚠️ [Scraper] 拦截泛词目录 folder_id={}: {}",
-            folder.id, conflict_reason
-        );
-        return Ok(());
-    }
-
     let effective_type = if is_tv { "tv" } else { "movie" };
-
-    // 外部请求前置缓存：命中 recognition_cache(cache_kind='no_match') 时不再请求 TMDB / Bangumi / 豆瓣。
-    // 键与写入完全一致（lookup_key + media_type），已包含片名/英文名/年份/已解析 ID/分类，故无新识别证据即复用。
-    // 显式强制重试（reuse_no_match=false）以及自带新 parsed_tmdb_id / parsed_imdb_id 的目录一律跳过缓存。
-    if reuse_no_match && folder.parsed_tmdb_id.is_none() && folder.parsed_imdb_id.is_none() {
-        let cached: Option<(Option<i32>,)> = sqlx::query_as(
-            "SELECT year FROM recognition_cache WHERE cache_kind='no_match' AND lookup_key=$1 AND media_type=$2",
-        )
-        .bind(no_match_key(&folder))
-        .bind(effective_type)
-        .fetch_optional(&state.db)
-        .await?;
-        if let Some((cached_year,)) = cached {
-            let cfg = state.config.load();
-            let llm_cached = llm::load_llm_cache(
-                &state.db,
-                &folder.root_dir,
-                &folder.raw_folder_name,
-                effective_type,
-            )
-            .await
-            .ok()
-            .flatten();
-            // 若已有 LLM 缓存且判定 eligible=true，说明待二次校验，不能被旧 no_match 缓存短路
-            if !llm_cached.as_ref().is_some_and(|p| p.eligible) {
-                let auto_local = cfg.scraper_no_match_policy != "browse_folder"
-                    && (cfg.scraper_no_match_policy == "auto_local"
-                        || cfg
-                            .scraper_auto_local_categories
-                            .split(',')
-                            .any(|cat| cat.trim() == folder.category.as_str()));
-                let browse_folder = cfg.scraper_no_match_policy == "browse_folder"
-                    && (!cfg.scraper_llm_enabled || llm_cached.is_some());
-                if browse_folder {
-                    resolver::convert_browse_folder(state, folder.id).await?;
-                } else if auto_local {
-                    resolver::convert_local(state, folder.id, false).await?;
-                } else {
-                    sqlx::query(
-                        "UPDATE sync_folders SET scrape_state='no_match', conflict_reason=NULL,conflict_kind=0,
-                         retry_count=0, next_retry_at=NULL, updated_at=NOW()
-                         WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
-                    )
-                    .bind(folder.id)
-                    .execute(&state.db)
-                    .await?;
-                    invalidate_admin_stats(state);
-                }
-                debug!(
-                    "命中 no_match 缓存，跳过外部请求 folder_id={} cached_year={cached_year:?}",
-                    folder.id
-                );
-                return Ok(());
-            }
+    // 缓存按同步推断的类型写入。多集结构可能把本次校验的类型从电影改为剧集。
+    let parsed = llm::load_llm_cache(
+        &state.db, &folder.root_dir, &folder.raw_folder_name, &folder.inferred_media_type,
+    ).await?;
+    let has_llm_result = parsed.is_some();
+    let resolution = if folder.parse_confidence <= 1 || (has_llm_result && folder.parse_confidence == 2) {
+        Ok(ResolvedFolder::NoMatch)
+    } else {
+        let generic = crate::sync::parser::is_generic_non_title(&folder.clean_title);
+        let cached = if reuse_no_match && folder.parsed_tmdb_id.is_none() && folder.parsed_imdb_id.is_none() {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM recognition_cache
+                 WHERE cache_kind='no_match' AND lookup_key=$1 AND media_type=$2)",
+            ).bind(no_match_key(&folder)).bind(effective_type).fetch_one(&state.db).await?
+        } else {
+            false
+        };
+        if cached {
+            Ok(ResolvedFolder::NoMatch)
+        } else {
+            resolve_folder(state, &folder, effective_type, generic, ep_count, max_season).await
         }
-    }
-
-    match resolve_folder(state, &folder, effective_type, is_generic_title, ep_count, max_season).await {
+    };
+    let resolution = match (resolution, parsed) {
+        (Ok(ResolvedFolder::NoMatch), Some(parsed)) =>
+            resolve_llm_result(state, &folder, parsed, ep_count, max_season).await,
+        (result, _) => result,
+    };
+    match resolution {
         Ok(ResolvedFolder::Work { id: work_id, source, category, is_tv, match_tier }) => {
             let mut tx = state.db.begin().await?;
             resolver::attach(&mut tx, folder.id, work_id,
@@ -1315,22 +1217,9 @@ async fn scrape_single_folder_inner(
                  ON CONFLICT (cache_kind,lookup_key,media_type) DO UPDATE SET updated_at=NOW()",
             ).bind(no_match_key(&folder)).bind(effective_type).bind(folder.year).execute(&mut *tx).await?;
             let cfg = state.config.load();
-            let has_llm_cache = if cfg.scraper_llm_enabled {
-                llm::load_llm_cache(
-                    &state.db,
-                    &folder.root_dir,
-                    &folder.raw_folder_name,
-                    effective_type,
-                )
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-            } else {
-                true
-            };
-            let browse_folder = cfg.scraper_no_match_policy == "browse_folder" && has_llm_cache;
-            let auto_local = cfg.scraper_no_match_policy != "browse_folder"
+            let waiting_for_llm = cfg.scraper_llm_enabled && !has_llm_result;
+            let browse_folder = cfg.scraper_no_match_policy == "browse_folder" && !waiting_for_llm;
+            let auto_local = !waiting_for_llm && cfg.scraper_no_match_policy != "browse_folder"
                 && (cfg.scraper_no_match_policy == "auto_local"
                     || cfg
                         .scraper_auto_local_categories
@@ -1387,7 +1276,7 @@ fn tmdb_configured(state: &AppState) -> bool {
 }
 
 fn no_match_key(folder: &PendingFolderRow) -> String {
-    serde_json::json!([normalize_for_match(&folder.clean_title),
+    serde_json::json!([llm::llm_cache_key(&folder.root_dir, &folder.raw_folder_name), folder.parse_confidence, normalize_for_match(&folder.clean_title),
         folder.en_title.as_deref().map(normalize_for_match), folder.year,
         folder.parsed_tmdb_id, folder.parsed_imdb_id, folder.category]).to_string()
 }
@@ -1519,19 +1408,9 @@ async fn resolve_folder(
     }
 
     let allow_title_search = !generic && folder.parse_confidence > 1;
-    if let Some(id) = folder.work_id {
-        let work = sqlx::query_as::<_, IndexedWork>(
-            "SELECT id, metadata_source, category, title, original_title, year FROM media_works
-             WHERE id = $1 AND media_type = $2",
-        ).bind(id).bind(kind).fetch_optional(&state.db).await?;
-        if let Some(work) = work {
-            return Ok(work.into_resolution(kind));
-        }
-    }
-
     if let Some(id) = folder.parsed_tmdb_id {
         if let Some(work) = reusable_by_tmdb(state, kind, id).await? {
-            if !folder.year.zip(work.year).is_some_and(|(a, b)| a.abs_diff(b) > 2)
+            if year_matches(folder.year, work.year)
                 && (generic || titles.iter().any(|t| {
                     verify_tmdb_match(TmdbMatch {
                         clean_title: t, local_year: folder.year, ep_count, max_season,
@@ -1543,13 +1422,12 @@ async fn resolve_folder(
                 return Ok(work.into_resolution(kind));
             }
         }
-    } else if allow_title_search {
+    } else if allow_title_search && folder.parsed_imdb_id.is_none() && folder.parse_confidence == 3 {
         let mut matched: Option<IndexedWork> = None;
-        'titles: for title in &titles {
+        for title in &titles {
             for work in reusable_by_title(state, kind, folder.year, title).await? {
                 if matched.as_ref().is_some_and(|previous| previous.id != work.id) {
-                    matched = None;
-                    break 'titles;
+                    return Ok(ResolvedFolder::NoMatch);
                 }
                 matched = Some(work);
             }
@@ -1560,7 +1438,6 @@ async fn resolve_folder(
     }
 
     let has_tmdb = tmdb_configured(state);
-    let mut ambiguous_title = false;
     if has_tmdb {
         if let Some(id) = folder.parsed_tmdb_id {
             for try_kind in [kind, if kind == "tv" { "movie" } else { "tv" }] {
@@ -1573,7 +1450,7 @@ async fn resolve_folder(
                             strict_title_check: true, media_type: &meta.media_type, title: &meta.title,
                             original_title: meta.original_title.as_deref(), year: meta.year,
                         }).is_ok());
-                        if matched && !folder.year.zip(meta.year).is_some_and(|(a,b)| a.abs_diff(b) > 2) {
+                        if matched && year_matches(folder.year, meta.year) {
                             return persist_tmdb(state, meta).await;
                         }
                     }
@@ -1583,171 +1460,151 @@ async fn resolve_folder(
             }
         }
         if let Some(candidate) = find_imdb(state, folder.parsed_imdb_id.as_deref(), kind).await? {
-            if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? { return Ok(work); }
-        }
-        if allow_title_search {
-            match search_tmdb_titles(state, &titles, folder.year, kind).await? {
-                TitleSearch::Matched(work) => return Ok(work),
-                TitleSearch::Ambiguous => ambiguous_title = true,
-                TitleSearch::NoMatch => {}
+            if year_matches(folder.year, candidate.year)
+                && (generic || titles.iter().any(|title| titles_similar(title, &candidate.title, candidate.original_title.as_deref())))
+            {
+                if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? { return Ok(work); }
             }
         }
-        if !generic && !ambiguous_title {
-            if let Some(work) = try_catalog_reverse_match(state, folder, kind, has_tmdb).await? {
-                return Ok(work);
-            }
+        if generic || folder.parsed_tmdb_id.is_some() || folder.parsed_imdb_id.is_some() {
+            return Ok(ResolvedFolder::NoMatch);
+        }
+        match search_tmdb_titles(state, &titles, folder.year, kind, folder.parse_confidence == 2).await? {
+            TitleSearch::Matched(work) => return Ok(work),
+            TitleSearch::Ambiguous => return Ok(ResolvedFolder::NoMatch),
+            TitleSearch::NoMatch => {}
+        }
+        match try_catalog_reverse_match(state, folder, kind).await? {
+            TitleSearch::Matched(work) => return Ok(work),
+            TitleSearch::Ambiguous => return Ok(ResolvedFolder::NoMatch),
+            TitleSearch::NoMatch => {}
         }
     }
-    if generic { return Ok(ResolvedFolder::NoMatch); }
-
-    let source = if folder.category == "动漫" { Some("bangumi") }
-        else if state.config.load().scraper_enable_douban_fallback
-            && matches!(folder.category.as_str(), "电影" | "电视剧" | "纪录片" | "综艺") { Some("douban") }
-        else { None };
-    if let Some(source) = source.filter(|_| allow_title_search && !ambiguous_title) {
-        let best = if folder.year.is_none() {
-            let mut hits = search_yearless_titles(state, source, &titles, kind).await?;
-            if hits.len() == 1 { hits.pop() } else { None }
-        } else {
-            let mut best = None;
-            for title in &titles {
-                let hits = resolver::search_external_candidates(state, source, title, folder.year, Some(kind)).await?;
-                best = hits.into_iter().next().filter(|c| resolver::score(c, title, folder.year, Some(kind)) > 0);
-                if best.is_some() { break; }
-            }
-            best
-        };
-        if let Some(best) = best {
-            let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
-            if has_tmdb {
-                if let Some(hit) = find_imdb(state, detail.imdb_id.as_deref(), kind).await? {
-                    if let Some(work) = resolve_tmdb_candidate(state, &hit).await? { return Ok(work); }
-                }
-                let aliases: Vec<&str> = detail.candidate.original_title.as_deref().into_iter()
-                    .chain(detail.aliases.iter().map(String::as_str)).filter(|s| !s.is_empty()).collect();
-                if let TitleSearch::Matched(work) = search_tmdb_titles(state, &aliases, detail.candidate.year.or(folder.year), kind).await? {
-                    return Ok(work);
-                }
-            }
-            return Ok(ResolvedFolder::External { detail, match_tier: 1 });
-        }
+    if !allow_title_search || folder.parsed_tmdb_id.is_some() || folder.parsed_imdb_id.is_some() {
+        return Ok(ResolvedFolder::NoMatch);
     }
 
-    // Tier 3：消费已缓存的 LLM 长尾语义解析结果（LLM 永不直接定 ID，必须经过 TMDB/库内严格校验）
-    if let Some(parsed) = llm::load_llm_cache(
-        &state.db,
-        &folder.root_dir,
-        &folder.raw_folder_name,
-        kind,
-    )
-    .await?
-    {
-        if !parsed.eligible {
-            return Ok(ResolvedFolder::LlmIneligible);
-        }
-        let llm_kind = if ep_count > 1 || max_season > 0 {
-            "tv"
-        } else {
-            parsed.media_type.as_str()
-        };
-        let mut llm_titles: Vec<&str> = Vec::new();
-        if let Some(zh) = parsed.title_zh.as_deref() {
-            llm_titles.push(zh);
-        }
-        if let Some(en) = parsed.title_en.as_deref() {
-            if !llm_titles.contains(&en) {
-                llm_titles.push(en);
+    let cfg = state.config.load();
+    let source = if folder.category == "动漫" && cfg.scraper_enable_bangumi_fallback {
+        "bangumi"
+    } else if cfg.scraper_enable_douban_fallback
+        && matches!(folder.category.as_str(), "电影" | "电视剧" | "纪录片" | "综艺") {
+        "douban"
+    } else {
+        return Ok(ResolvedFolder::NoMatch);
+    };
+    let hits = search_candidates(state, source, &titles, folder.year, kind, folder.parse_confidence == 2).await?;
+    let [best] = hits.as_slice() else { return Ok(ResolvedFolder::NoMatch); };
+    let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
+    if detail.candidate.media_type != kind || !year_matches(folder.year, detail.candidate.year) {
+        return Ok(ResolvedFolder::NoMatch);
+    }
+    if has_tmdb {
+        let year = folder.year.or(detail.candidate.year);
+        if let Some(hit) = find_imdb(state, detail.imdb_id.as_deref(), kind).await? {
+            if year_matches(year, hit.year) {
+                if let Some(work) = resolve_tmdb_candidate(state, &hit).await? { return Ok(work); }
             }
         }
-        let llm_year = parsed.year.or(folder.year);
-        if !llm_titles.is_empty() {
-            for t in &llm_titles {
-                let works = reusable_by_title(state, llm_kind, llm_year, t).await?;
-                if works.len() == 1 {
-                    return Ok(works[0].clone().into_resolution(llm_kind).with_tier(3));
-                }
-            }
-            if has_tmdb {
-                if let TitleSearch::Matched(work) = search_tmdb_titles(state, &llm_titles, llm_year, llm_kind).await? {
-                    return Ok(work.with_tier(3));
-                }
-            }
+        let aliases: Vec<&str> = detail.candidate.original_title.as_deref().into_iter()
+            .chain(detail.aliases.iter().map(String::as_str)).filter(|s| !s.is_empty()).collect();
+        match search_tmdb_titles(state, &aliases, year, kind, true).await? {
+            TitleSearch::Matched(work) => return Ok(work),
+            TitleSearch::Ambiguous => return Ok(ResolvedFolder::NoMatch),
+            TitleSearch::NoMatch => {}
         }
     }
+    Ok(ResolvedFolder::External { detail, match_tier: 1 })
+}
 
+fn year_matches(expected: Option<i32>, actual: Option<i32>) -> bool {
+    expected.is_none_or(|year| actual.is_some_and(|other| year.abs_diff(other) <= 1))
+}
+
+async fn resolve_llm_result(
+    state: &AppState, folder: &PendingFolderRow, parsed: llm::LlmExtractResult,
+    ep_count: i64, max_season: i32,
+) -> Result<ResolvedFolder> {
+    if !parsed.eligible {
+        return Ok(ResolvedFolder::LlmIneligible);
+    }
+    if (ep_count > 1 || max_season > 0) && parsed.media_type != "tv" {
+        return Ok(ResolvedFolder::NoMatch);
+    }
+    let kind = parsed.media_type.as_str();
+    let titles: Vec<_> = parsed.title_zh.as_deref().into_iter().chain(parsed.title_en.as_deref())
+        .filter(|title| !crate::sync::parser::is_generic_non_title(title)).collect();
+    if titles.is_empty() || folder.year.zip(parsed.year).is_some_and(|(a,b)| a.abs_diff(b) > 1)
+        && folder.parse_confidence > 1 {
+        return Ok(ResolvedFolder::NoMatch);
+    }
+    let year = parsed.year.or(folder.year);
+    let mut matched: Option<IndexedWork> = None;
+    for title in &titles {
+        for work in reusable_by_title(state, kind, year, title).await? {
+            if work.metadata_source != "tmdb" { continue; }
+            if matched.as_ref().is_some_and(|other| other.id != work.id) {
+                return Ok(ResolvedFolder::NoMatch);
+            }
+            matched = Some(work);
+        }
+    }
+    if let Some(work) = matched {
+        return Ok(work.into_resolution(kind).with_tier(3));
+    }
+    if tmdb_configured(state) {
+        if let TitleSearch::Matched(work) = search_tmdb_titles(state, &titles, year, kind, true).await? {
+            return Ok(work.with_tier(3));
+        }
+    }
     Ok(ResolvedFolder::NoMatch)
 }
 
 async fn try_catalog_reverse_match(
-    state: &AppState,
-    folder: &PendingFolderRow,
-    kind: &str,
-    has_tmdb: bool,
-) -> Result<Option<ResolvedFolder>> {
+    state: &AppState, folder: &PendingFolderRow, kind: &str,
+) -> Result<TitleSearch> {
+    use catalog_matcher::CatalogMatch;
     if !state.config.load().scraper_enable_catalog_reverse_match {
-        return Ok(None);
+        return Ok(TitleSearch::NoMatch);
     }
     let sample_file: Option<String> = sqlx::query_scalar(
         "SELECT file_name FROM sync_files WHERE folder_id = $1 ORDER BY id ASC LIMIT 1",
-    )
-    .bind(folder.id)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some(hit) = catalog_matcher::match_catalog_in_db(
-        &state.db,
-        kind,
-        &folder.raw_folder_name,
-        &folder.clean_title,
-        folder.year,
-        sample_file.as_deref(),
-    )
-    .await?
-    else {
-        return Ok(None);
+    ).bind(folder.id).fetch_optional(&state.db).await?;
+    let hit = match catalog_matcher::match_catalog_in_db(
+        &state.db, kind, &folder.raw_folder_name, &folder.clean_title, folder.year, sample_file.as_deref(),
+    ).await? {
+        CatalogMatch::Hit(hit) => hit,
+        CatalogMatch::Ambiguous => return Ok(TitleSearch::Ambiguous),
+        CatalogMatch::NoMatch => return Ok(TitleSearch::NoMatch),
     };
-
-    debug!(
-        "📚 [Tier2-Catalog] folder_id={} 命中离线词典: source={} title=「{}」 year={:?} tmdb={:?} imdb={:?}",
-        folder.id, hit.source, hit.title, hit.year, hit.tmdb_id, hit.imdb_id
-    );
-
+    let expected = folder.year.or(hit.year);
     if let Some(tid) = hit.tmdb_id {
         if let Some(work) = reusable_by_tmdb(state, kind, tid).await? {
-            if !folder.year.zip(work.year).is_some_and(|(a, b)| a.abs_diff(b) > 2) {
-                return Ok(Some(work.into_resolution(kind).with_tier(2)));
+            if year_matches(expected, work.year) && titles_similar(&hit.title, &work.title, work.original_title.as_deref()) {
+                return Ok(TitleSearch::Matched(work.into_resolution(kind).with_tier(2)));
             }
+            return Ok(TitleSearch::Ambiguous);
         }
-        if has_tmdb {
-            match state.fetch_tmdb_by_id(tid, kind).await {
-                Ok(meta)
-                    if !folder
-                        .year
-                        .zip(meta.year)
-                        .is_some_and(|(a, b)| a.abs_diff(b) > 2) =>
-                {
-                    return Ok(Some(persist_tmdb(state, meta).await?.with_tier(2)));
-                }
-                Ok(_) => {}
-                Err(e) if tmdb_not_found(&e) => {}
-                Err(e) => return Err(e),
+        match state.fetch_tmdb_by_id(tid, kind).await {
+            Ok(meta) if year_matches(expected, meta.year)
+                && titles_similar(&hit.title, &meta.title, meta.original_title.as_deref()) => {
+                return Ok(TitleSearch::Matched(persist_tmdb(state, meta).await?.with_tier(2)));
             }
+            Ok(_) => return Ok(TitleSearch::Ambiguous),
+            Err(e) if tmdb_not_found(&e) => {}
+            Err(e) => return Err(e),
         }
     }
-
-    if has_tmdb {
-        if let Some(candidate) = find_imdb(state, hit.imdb_id.as_deref(), kind).await? {
-            if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? {
-                return Ok(Some(work.with_tier(2)));
-            }
-        }
-        if let TitleSearch::Matched(work) =
-            search_tmdb_titles(state, &[hit.title.as_str()], hit.year.or(folder.year), kind).await?
-        {
-            return Ok(Some(work.with_tier(2)));
+    if let Some(candidate) = find_imdb(state, hit.imdb_id.as_deref(), kind).await? {
+        if !year_matches(expected, candidate.year) { return Ok(TitleSearch::Ambiguous); }
+        if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? {
+            return Ok(TitleSearch::Matched(work.with_tier(2)));
         }
     }
-    Ok(None)
+    Ok(match search_tmdb_titles(state, &[&hit.title], expected, kind, true).await? {
+        TitleSearch::Matched(work) => TitleSearch::Matched(work.with_tier(2)),
+        result => result,
+    })
 }
 
 fn tmdb_not_found(error: &anyhow::Error) -> bool {
@@ -1757,7 +1614,9 @@ fn tmdb_not_found(error: &anyhow::Error) -> bool {
 
 async fn find_imdb(state: &AppState, id: Option<&str>, kind: &str) -> Result<Option<resolver::ExternalSearchCandidate>> {
     let Some(id) = id else { return Ok(None); };
-    Ok(state.find_tmdb_by_imdb_id(id).await?.into_iter().find(|hit| hit.media_type == kind))
+    let mut hits = state.find_tmdb_by_imdb_id(id).await?.into_iter().filter(|hit| hit.media_type == kind);
+    let first = hits.next();
+    Ok(first.filter(|candidate| hits.all(|other| other.tmdb_id == candidate.tmdb_id)))
 }
 
 enum TitleSearch {
@@ -1767,11 +1626,8 @@ enum TitleSearch {
 }
 
 fn eligible_yearless_title(title: &str) -> bool {
-    let name = normalize_for_match(title);
-    if name.is_ascii() {
-        return name.len() >= 6;
-    }
-    !(name.chars().all(|c| ('一'..='鿿').contains(&c)) && name.chars().count() <= 2)
+    crate::sync::recognizer::distinctive_title(title)
+        && !crate::sync::parser::is_generic_non_title(title)
 }
 
 // 同一作品可能同时命中译名和原名，只有不同 ID 才构成歧义。
@@ -1802,50 +1658,71 @@ async fn search_yearless_titles(
     Ok(matches)
 }
 
-async fn search_tmdb_titles(state: &AppState, titles: &[&str], year: Option<i32>, kind: &str) -> Result<TitleSearch> {
+async fn search_candidates(
+    state: &AppState, source: &str, titles: &[&str], year: Option<i32>, kind: &str, exact: bool,
+) -> Result<Vec<resolver::ExternalSearchCandidate>> {
     let Some(y) = year else {
-        let hits = search_yearless_titles(state, "tmdb", titles, kind).await?;
-        return Ok(match hits.as_slice() {
-            [] => TitleSearch::NoMatch,
-            [hit] => resolve_tmdb_candidate(state, hit).await?.map_or(TitleSearch::NoMatch, TitleSearch::Matched),
-            _ => TitleSearch::Ambiguous,
-        });
+        return search_yearless_titles(state, source, titles, kind).await;
     };
-    for search_year in [None, year, y.checked_sub(1), y.checked_add(1)] {
-        for title in titles {
-            let mut hits = state.search_tmdb_candidates(title, search_year, Some(kind)).await?;
-            hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, title, year, Some(kind))));
-            for hit in hits.iter().take_while(|hit| resolver::score(hit, title, year, Some(kind)) > 0) {
-                if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(TitleSearch::Matched(work)); }
-            }
-        }
-    }
-    // 剧集去尾单数字季号兜底（如 `家政夫三田园4` -> `家政夫三田园`）
-    if kind == "tv" {
-        for title in titles {
-            let trimmed = title.trim();
-            if let Some(last) = trimmed.chars().last().filter(|c| ('2'..='9').contains(c)) {
-                let base = trimmed[..trimmed.len() - last.len_utf8()].trim();
-                if base.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count() >= 2 {
-                    let mut hits = state.search_tmdb_candidates(base, year, Some(kind)).await?;
-                    hits.sort_by_key(|hit| std::cmp::Reverse(resolver::score(hit, base, year, Some(kind))));
-                    for hit in hits.iter().take_while(|hit| resolver::score(hit, base, year, Some(kind)) > 0) {
-                        if let Some(work) = resolve_tmdb_candidate(state, hit).await? { return Ok(TitleSearch::Matched(work)); }
-                    }
+    let mut best_score = 0;
+    let mut best: Vec<resolver::ExternalSearchCandidate> = Vec::new();
+    // 合并中英文查询的证据，避免第一个可用译名掩盖另一个同分作品。
+    for query_year in [None, year, y.checked_sub(1), y.checked_add(1)] {
+        for &title in titles {
+            let hits = resolver::search_external_candidates(state, source, title, query_year, Some(kind)).await?;
+            for hit in hits {
+                if !year_matches(year, hit.year) { continue; }
+                let require_exact = exact || !eligible_yearless_title(title);
+                let accepted = if require_exact {
+                    resolver::similarity(title, &hit.title) == 100
+                        || hit.original_title.as_deref().is_some_and(|name| resolver::similarity(title, name) == 100)
+                } else {
+                    titles_similar(title, &hit.title, hit.original_title.as_deref())
+                };
+                if !accepted { continue; }
+                let score = resolver::score(&hit, title, year, Some(kind));
+                if score > best_score {
+                    best.clear();
+                    best_score = score;
+                }
+                if score == best_score && !best.iter().any(|other| other.external_id == hit.external_id) {
+                    best.push(hit);
                 }
             }
         }
+        if source != "tmdb" || best.iter().any(|hit| hit.year == year) { break; }
     }
-    Ok(TitleSearch::NoMatch)
+    Ok(best)
+}
+
+async fn search_tmdb_titles(
+    state: &AppState, titles: &[&str], year: Option<i32>, kind: &str, exact: bool,
+) -> Result<TitleSearch> {
+    let hits = search_candidates(state, "tmdb", titles, year, kind, exact).await?;
+    Ok(match hits.as_slice() {
+        [] => TitleSearch::NoMatch,
+        [hit] => resolve_tmdb_candidate(state, hit).await?.map_or(TitleSearch::NoMatch, TitleSearch::Matched),
+        _ => TitleSearch::Ambiguous,
+    })
 }
 
 async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::ExternalSearchCandidate) -> Result<Option<ResolvedFolder>> {
     let Some(id) = candidate.tmdb_id else { return Ok(None); };
+    let consistent = |title: &str, original: Option<&str>, year: Option<i32>| {
+        year_matches(candidate.year, year)
+            && std::iter::once(candidate.title.as_str()).chain(candidate.original_title.as_deref())
+                .any(|name| titles_similar(name, title, original))
+    };
     if let Some(work) = reusable_by_tmdb(state, &candidate.media_type, id).await? {
-        return Ok(Some(work.into_resolution(&candidate.media_type)));
+        if consistent(&work.title, work.original_title.as_deref(), work.year) {
+            return Ok(Some(work.into_resolution(&candidate.media_type)));
+        }
+        return Ok(None);
     }
     match state.fetch_tmdb_by_id(id, &candidate.media_type).await {
-        Ok(meta) => Ok(Some(persist_tmdb(state, meta).await?)),
+        Ok(meta) if consistent(&meta.title, meta.original_title.as_deref(), meta.year) =>
+            Ok(Some(persist_tmdb(state, meta).await?)),
+        Ok(_) => Ok(None),
         Err(e) if tmdb_not_found(&e) => Ok(None),
         Err(e) => Err(e),
     }

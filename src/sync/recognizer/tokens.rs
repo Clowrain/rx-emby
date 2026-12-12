@@ -577,7 +577,7 @@ pub(super) fn has_chinese(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
 
-pub(super) fn title_key(s: &str) -> String {
+pub(crate) fn title_key(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)

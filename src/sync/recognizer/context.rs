@@ -58,20 +58,18 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     static PREFIXED_EP: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"^([^\d]{2,32}?)0*(\d{1,4})(?:$|[^\d].*)").expect("固定前缀集号表达式")
     });
-    // 匹配纪录片「前导 1~3 位集号 + 分隔符 + 分集标题」（如 `018 夜袭阳明堡机场`、`06 建国大业`、`03-花梨`）
-    static DOC_LEADING_EP: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"^0*(\d{1,3})(?:[\s._\-－—]+)([^\d].*)$").expect("固定纪录片前导集号表达式")
+    // 匹配「前导 1~3 位集号 + 分隔符 + 分集标题」（如 `018 夜袭阳明堡机场`、`06 建国大业`、`03-花梨`）
+    static LEADING_EP: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"^0*(\d{1,3})(?:[\s._\-－—]+)([^\d].*)$").expect("固定前导集号表达式")
     });
     let mut numbered: HashMap<String, HashSet<i32>> = HashMap::new();
     let mut prefixed: HashMap<(String, String), HashSet<i32>> = HashMap::new();
-    let mut doc_leading: HashMap<String, HashSet<i32>> = HashMap::new();
-    let mut split_dir_counts: HashMap<String, usize> = HashMap::new();
-    let mut tv_dir_counts: HashMap<String, usize> = HashMap::new();
+    let mut leading = HashMap::<String, HashSet<i32>>::new();
     let mut indexed: HashMap<String, HashSet<String>> = HashMap::new();
 
-    let extract_doc_leading = |stem: &str| -> Option<i32> {
+    let extract_leading = |stem: &str| -> Option<i32> {
         let trimmed = tokens::trim(stem);
-        let caps = DOC_LEADING_EP.captures(trimmed)?;
+        let caps = LEADING_EP.captures(trimmed)?;
         let ep: i32 = caps.get(1)?.as_str().parse().ok()?;
         ((1..=999).contains(&ep) && !matches!(ep, 264 | 265 | 480 | 720)).then_some(ep)
     };
@@ -98,28 +96,27 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
         Some((prefix, ep))
     };
 
+    let consecutive = |eps: &HashSet<i32>, ep: i32| {
+        (eps.contains(&(ep - 2)) && eps.contains(&(ep - 1)))
+            || (eps.contains(&(ep - 1)) && eps.contains(&(ep + 1)))
+            || (eps.contains(&(ep + 1)) && eps.contains(&(ep + 2)))
+    };
     for rec in records.iter() {
         let parent = rec.alist_path.rsplit_once('/').map_or("", |(p, _)| p);
         let (stem, _) =
             parser::video_stem_container(&rec.file_name).unwrap_or((&rec.file_name, String::new()));
         let (stem, _) = words::apply(rules, stem, &mut Vec::new());
-        if rec.inferred_media_type == "tv" {
-            *tv_dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
-        }
         if let Some(ep) = tokens::bare_episode(&stem) {
             numbered.entry(parent.to_owned()).or_default().insert(ep);
         } else if rec.inferred_media_type == "movie" && rec.root_dir.contains("::") {
-            *split_dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
+            if let Some(ep) = extract_leading(&stem) {
+                leading.entry(parent.to_owned()).or_default().insert(ep);
+            }
             if let Some((prefix, ep)) = extract_prefixed(&stem) {
                 prefixed
                     .entry((parent.to_owned(), prefix))
                     .or_default()
                     .insert(ep);
-            }
-            if rec.inferred_category == "纪录片" {
-                if let Some(ep) = extract_doc_leading(&stem) {
-                    doc_leading.entry(parent.to_owned()).or_default().insert(ep);
-                }
             }
         }
         for (p, leaf) in directories(parent) {
@@ -139,10 +136,10 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                 .rsplit_once('.')
                 .map_or(rec.file_name.as_str(), |(s, _)| s);
             let (stem, offset) = words::apply(rules, stem, &mut Vec::new());
-            if rec.inferred_media_type == "tv" {
-            *tv_dir_counts.entry(parent.to_owned()).or_insert(0) += 1;
-        }
-        if let Some(ep) = tokens::bare_episode(&stem) {
+            if let Some(ep) = tokens::bare_episode(&stem).filter(|ep| {
+                let eps = &numbered[parent];
+                eps.contains(&(ep - 1)) || eps.contains(&(ep + 1))
+            }) {
                 rec.inferred_media_type = "tv".into();
                 if rec.inferred_category == "电影" {
                     rec.inferred_category = "电视剧".into();
@@ -179,62 +176,31 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                     parent_leaf,
                     "电影" | "电视剧" | "动漫" | "综艺" | "纪录片" | "儿童" | "刮削失败" | "每日更新"
                 );
-            let is_series_dir_by_category = is_non_collection_leaf
-                && !rec.file_name.contains("剧场版")
-                && !rec.file_name.contains("大电影")
-                && (split_dir_counts.get(parent).copied().unwrap_or(0) >= 3
-                    || tv_dir_counts.get(parent).copied().unwrap_or(0) >= 2)
-                && (matches!(rec.inferred_category.as_str(), "电视剧" | "综艺")
-                    || (rec.inferred_category == "动漫"
-                        && !parent_leaf.contains("电影")
-                        && !parent_leaf.contains("剧场版")));
-            let matched_prefixed = (rec.inferred_category != "电影"
-                && !rec.file_name.contains("剧场版")
-                && !rec.file_name.contains("大电影")
-                && !parent_leaf.contains("剧场版")
-                && !parent_leaf.contains("大电影"))
-            .then(|| {
-                extract_prefixed(&stem).filter(|(prefix, _)| {
-                    prefixed
-                        .get(&(parent.to_owned(), prefix.clone()))
-                        .is_some_and(|eps| eps.len() >= 3)
-                })
-            })
-            .flatten();
-            let is_doc_series_dir = rec.inferred_category == "纪录片"
-                && is_non_collection_leaf
-                && !parent_leaf.contains("TED")
-                && !parent_leaf.contains("演讲")
-                && !parent_leaf.contains("百家讲坛")
-                && !parent_leaf.contains("合集")
-                && !parent_leaf.contains("精选")
-                && doc_leading.get(parent).is_some_and(|eps| eps.len() >= 3);
-            let matched_doc_leading = is_doc_series_dir
-                .then(|| extract_doc_leading(&stem))
-                .flatten();
-            if matched_prefixed.is_some() || is_series_dir_by_category || matched_doc_leading.is_some()
-            {
-                let ep = matched_prefixed
-                    .map(|(_, ep)| ep)
-                    .or(matched_doc_leading)
-                    .or_else(|| tokens::loose(&stem))
-                    .unwrap_or(1);
+            let series_category = matches!(rec.inferred_category.as_str(), "电视剧" | "综艺" | "动漫" | "纪录片");
+            let can_merge = is_non_collection_leaf && series_category
+                && !rec.file_name.contains("剧场版") && !rec.file_name.contains("大电影")
+                && !parent_leaf.contains("电影") && !parent_leaf.contains("剧场版")
+                && rec.year.is_none() && rec.tmdb_id.is_none() && rec.imdb_id.is_none();
+            let prefixed_ep = extract_prefixed(&stem).filter(|(prefix, _)| {
+                prefixed.get(&(parent.to_owned(), prefix.clone())).is_some_and(|eps| eps.len() >= 3)
+                    && tokens::title_key(parent_leaf).contains(prefix)
+            });
+            let leading_ep = extract_leading(&stem).filter(|ep| {
+                leading.get(parent).is_some_and(|eps| consecutive(eps, *ep))
+                    && !["TED", "演讲", "百家讲坛", "精选"].iter().any(|term| parent_leaf.contains(term))
+            });
+            if let Some(ep) = prefixed_ep.map(|(_, ep)| ep).or(leading_ep).filter(|_| can_merge) {
                 rec.inferred_media_type = "tv".into();
-                if rec.inferred_category == "电影" {
-                    rec.inferred_category = "电视剧".into();
-                }
                 rec.season_number = 1;
                 rec.episode_number = ep.saturating_add(offset).max(1);
                 rec.root_dir = eff_root.trim_start_matches('/').to_owned();
-                if is_non_collection_leaf {
-                    let (cleaned_parent, _) = words::apply(rules, parent_leaf, &mut Vec::new());
-                    let parsed_parent = tokens::scan(&cleaned_parent);
-                    if !parsed_parent.title.is_empty() {
-                        rec.raw_folder_name = parent_leaf.to_owned();
-                        rec.clean_title = parsed_parent.title;
-                        rec.en_title = parsed_parent.english;
-                        rec.year = parsed_parent.year.or(rec.year);
-                    }
+                let (cleaned_parent, _) = words::apply(rules, parent_leaf, &mut Vec::new());
+                let parsed_parent = tokens::scan(&cleaned_parent);
+                if !parsed_parent.title.is_empty() {
+                    rec.raw_folder_name = parent_leaf.to_owned();
+                    rec.clean_title = parsed_parent.title;
+                    rec.en_title = parsed_parent.english;
+                    rec.year = parsed_parent.year.or(rec.year);
                 }
             }
         }
@@ -265,7 +231,7 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
 }
 
 /// 同季多文件集号差分补全：
-/// - 当同一剧集同一季出现 >= 3 个不同文件全部挤在 E01（无 air_date）时，剥离最长公共前后缀抽出真实集号，纯汉字标题则按自然顺序依次编号；
+/// - 当同一剧集同一季出现 >= 3 个不同文件全部挤在 E01（无 air_date）时，剥离最长公共前后缀抽出真实集号，缺少数字证据时保留原集号；
 /// - 当整季 >= 80% 文件塌缩到同一个非 E01 集号（如续集名 `僵尸道长2` / `壹号皇庭5` 被误判为集号）时，仅在差异段能抽出真实集号时补全，避免误伤同集多版本。
 fn resolve_stacked_episodes(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     static DIFF_NUM: Lazy<Regex> =
@@ -318,6 +284,10 @@ fn resolve_stacked_episodes(records: &mut [ParsedStrmRecord], rules: &[words::Wo
             })
             .collect();
 
+        // 显式季集号已经标明同集，多版本文件名中的音轨等数字不能作为新集号。
+        if indices.iter().any(|&i| tokens::scan(&records[i].file_name).explicit_season_ep) {
+            continue;
+        }
         let min_len = stems.iter().map(|(_, chars, _)| chars.len()).min().unwrap_or(0);
         let mut lcp = 0;
         while lcp < min_len {
@@ -372,17 +342,11 @@ fn resolve_stacked_episodes(records: &mut [ParsedStrmRecord], rules: &[words::Wo
             extracted.push((*i, ep, *offset));
         }
 
-        if distinct_eps.len() * 2 >= unique_names.len() {
+        if distinct_eps.len() == indices.len() {
             for (i, ep, offset) in extracted {
                 if let Some(n) = ep {
                     records[i].episode_number = n.saturating_add(offset).max(1);
                 }
-            }
-        } else if ep_num == 1 {
-            let mut sorted = indices;
-            sorted.sort_by(|&a, &b| records[a].file_name.cmp(&records[b].file_name));
-            for (seq, i) in sorted.into_iter().enumerate() {
-                records[i].episode_number = (seq as i32) + 1;
             }
         }
     }

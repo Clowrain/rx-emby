@@ -984,18 +984,24 @@ pub async fn run_sync_dry_run(
     let mut lines = tokio::io::BufReader::with_capacity(64 * 1024, file).lines();
     let recognizer = Recognizer::new(&options);
     let mut report = SyncDryRunReport::default();
+    let mut reviews = HashMap::new();
     let mut records = Vec::new();
     while let Some(line) = lines.next_line().await? {
         report.total_lines += 1;
-        match recognizer.parse(&line, &mut Vec::new()) {
-            Ok(rec) => records.push(rec),
+        match recognizer.parse_with_review(&line, &mut Vec::new()) {
+            Ok((rec, reason)) => {
+                if let Some(reason) = reason {
+                    reviews.insert(rec.path_hash, reason);
+                }
+                records.push(rec);
+            }
             Err("empty_or_comment" | "non_video") => {}
             Err(_) => report.excluded += 1,
         }
     }
     drop(lines);
     recognizer.refine(&mut records);
-    batch_db::dry_run_diff(&state.db, &deduplicate_paths(records), report).await
+    batch_db::dry_run_diff(&state.db, &deduplicate_paths(records), &reviews, report).await
 }
 
 async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> Result<()> {
@@ -1213,7 +1219,10 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
 
             while let Some(line) = lines.next_line().await? {
                 subtitle_index.add_line(&line);
-                if let Ok(rec) = recognizer.parse(&line, &mut scratch) {
+                if let Ok((rec, reason)) = recognizer.parse_with_review(&line, &mut scratch) {
+                    if let Some(reason) = reason {
+                        session.reviews.insert(rec.path_hash, reason);
+                    }
                     parsed_records.push(rec);
                 }
             }

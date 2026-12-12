@@ -417,22 +417,9 @@ pub(super) fn is_category_bucket_dir(seg: &str) -> bool {
 }
 
 pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
-    const COLLECTION_KEYWORDS: &[&str] = &[
-        "合集",
-        "系列",
-        "全集",
-        "电影宇宙",
-        "漫威宇宙",
-        "扩展宇宙",
-        "x战警宇宙",
-        "招魂宇宙",
-        "怪兽宇宙",
-        "电影合集",
-        "系列电影",
-        "演唱会",
-        "剧场版合集",
-        "collection",
-    ];
+    static COLLECTION: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:^(?:合集|全集|系列|演唱会|collection)$|[【\[（(](?:合集|全集|系列|演唱会|collection)[】\]）)]|(?:合集|全集|系列电影|电影宇宙|漫威宇宙|扩展宇宙|x战警宇宙|招魂宇宙|怪兽宇宙)$|(?:^|[ ._-])collection$)").unwrap()
+    });
     let trimmed = seg.trim();
     if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
         return true;
@@ -440,8 +427,7 @@ pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
     if is_category_bucket_dir(trimmed) {
         return true;
     }
-    let lower = trimmed.to_lowercase();
-    COLLECTION_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    COLLECTION.is_match(trimmed)
 }
 
 fn clean_video_stem(file_name: &str) -> Option<String> {
@@ -458,7 +444,7 @@ fn clean_video_stem(file_name: &str) -> Option<String> {
     }
 }
 
-fn is_bare_or_tech_filename(stem_clean: &str) -> bool {
+pub(super) fn is_bare_or_tech_filename(stem_clean: &str) -> bool {
     static BARE_EP_OR_TECH_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)^(?:S\d{1,3}E\d{1,4}|E\d{1,4}|EP\d{1,4}|第\s*\d+\s*[集话期]|CD\d+|DISC\s*\d+|PART\s*\d+|4K|2160P|1080P|720P|REMUX|BDMV)(?:$|[\s._\-\[\(])").unwrap()
     });

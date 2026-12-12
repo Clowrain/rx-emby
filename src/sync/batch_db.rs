@@ -152,6 +152,8 @@ struct LocalLink {
     rank: i32,
     target_tmdb_id: Option<i32>,
     target_year: Option<i32>,
+    target_title: Option<String>,
+    target_original: Option<String>,
     target_media_type: Option<String>,
     lock_folder: bool,
     season_override: Option<i32>,
@@ -250,7 +252,8 @@ async fn local_links(
                        WHEN o.id IS NOT NULL THEN 4 WHEN p.work_id IS NOT NULL THEN 5
                        WHEN t.id IS NOT NULL THEN 6 WHEN c.work_id IS NOT NULL THEN 7 ELSE 8 END AS rank,
                   target.tmdb_id AS target_tmdb_id, target.year AS target_year,
-                  target.media_type AS target_media_type,
+                  target.media_type AS target_media_type, target.title AS target_title,
+                  target.original_title AS target_original,
                   m.work_id IS NOT NULL AS lock_folder,
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.season_override ELSE d.season_override END AS season_override,
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.episode_offset ELSE d.episode_offset END AS episode_offset,
@@ -278,6 +281,7 @@ async fn local_links(
            LEFT JOIN LATERAL (
              SELECT w.id FROM media_works w
              WHERE w.id IN (i.old_work_id, f.work_id) AND w.media_type = i.media_type
+               AND w.category <> '网盘目录'
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
              ORDER BY (w.id = f.work_id) DESC NULLS LAST LIMIT 1
@@ -335,59 +339,100 @@ async fn local_links(
     Ok(rows.into_iter().map(|row| (row.path_hash, row)).collect())
 }
 
-// 同级证据在同一作品组内指向多个作品时，留给后续人工或刮削判定。
+struct FolderMatch {
+    rank: i32,
+    work_id: Option<i64>,
+    confidence: i16,
+    reason: Option<&'static str>,
+}
+
 fn group_links<'a>(
-    records: impl IntoIterator<Item = &'a ParsedStrmRecord>,
+    records: &'a [ParsedStrmRecord],
     links: &HashMap<i64, LocalLink>,
-) -> HashMap<&'a str, (i32, Option<i64>)> {
+    reviews: &HashMap<i64, &'static str>,
+) -> HashMap<&'a str, FolderMatch> {
     #[derive(Default)]
     struct Evidence<'a> {
         media_types: HashSet<&'a str>,
         tmdb_ids: HashSet<i32>,
+        imdb_ids: HashSet<&'a str>,
         years: HashSet<i32>,
+        titles: HashSet<&'a str>,
+        reason: Option<&'static str>,
     }
 
-    let records: Vec<_> = records.into_iter().collect();
     let mut evidence = HashMap::<&str, Evidence<'_>>::new();
-    for rec in &records {
-        let folder = evidence.entry(rec.root_dir.as_str()).or_default();
+    for rec in records {
+        let folder = evidence.entry(&rec.root_dir).or_default();
         folder.media_types.insert(&rec.inferred_media_type);
         folder.tmdb_ids.extend(rec.tmdb_id);
+        folder.imdb_ids.extend(rec.imdb_id.as_deref());
         folder.years.extend(rec.year);
+        folder.titles.insert(&rec.clean_title);
+        folder.reason = folder.reason.or_else(|| reviews.get(&rec.path_hash).copied());
     }
     let mut groups = HashMap::new();
     for rec in records {
-        if let Some((rank, work)) = links.get(&rec.path_hash).and_then(|link| {
-            // 同目录另一文件给出了明确的反证时，不让弱证据恢复旧自动绑定。
-            let folder = &evidence[rec.root_dir.as_str()];
-            if matches!(link.rank, 4 | 5)
-                && (folder
-                    .media_types
-                    .iter()
-                    .any(|kind| Some(*kind) != link.target_media_type.as_deref())
-                    || folder
-                        .tmdb_ids
-                        .iter()
-                        .any(|id| Some(*id) != link.target_tmdb_id)
-                    || link.target_year.is_some_and(|year| {
-                        folder
-                            .years
-                            .iter()
-                            .any(|parsed| (i64::from(*parsed) - i64::from(year)).abs() > 1)
-                    }))
+        let folder = &evidence[rec.root_dir.as_str()];
+        let group = groups.entry(rec.root_dir.as_str()).or_insert_with(|| {
+            let reason = folder.reason.or_else(|| {
+                if folder.tmdb_ids.len() > 1 || folder.imdb_ids.len() > 1 {
+                    Some("同目录存在多个外部 ID")
+                } else if folder.media_types.len() > 1 || folder.titles.len() > 1 {
+                    Some("同目录的片名或类型不一致")
+                } else if folder.years.iter().min().zip(folder.years.iter().max())
+                    .is_some_and(|(a, b)| a.abs_diff(*b) > 1) {
+                    Some("同目录的发行年份冲突")
+                } else {
+                    None
+                }
+            });
+            FolderMatch { rank: 8, work_id: None, confidence: 3, reason }
+        });
+        let has_id = rec.tmdb_id.is_some() || rec.imdb_id.is_some();
+        let lexical = super::recognizer::compute_parse_confidence(
+            &rec.clean_title, rec.year, rec.en_title.as_deref(),
+        );
+        if lexical == 1 && !has_id {
+            group.reason.get_or_insert("片名过短、含噪音或属于结构词");
+        } else if !has_id && rec.year.is_none() {
+            group.confidence = group.confidence.min(2);
+        }
+        let Some(link) = links.get(&rec.path_hash) else { continue; };
+        let Some(work) = link.work_id else { continue; };
+        if link.rank > 2 {
+            // 旧路径和标题缓存不能替代本次解析的作品证据。
+            if folder.media_types.iter().any(|kind| Some(*kind) != link.target_media_type.as_deref())
+                || folder.tmdb_ids.iter().any(|id| Some(*id) != link.target_tmdb_id)
+                || folder.years.iter().any(|year| link.target_year.is_none_or(|y| y.abs_diff(*year) > 1))
+                || (link.rank != 3 && (rec.year.is_none() || rec.year != link.target_year || rec.imdb_id.is_some()))
             {
-                return None;
+                continue;
             }
-            link.work_id.map(|id| (link.rank, id))
-        }) {
-            let group = groups
-                .entry(rec.root_dir.as_str())
-                .or_insert((rank, Some(work)));
-            if rank < group.0 {
-                *group = (rank, Some(work));
-            } else if rank == group.0 && group.1 != Some(work) {
-                group.1 = None;
+            if !super::parser::is_generic_non_title(&rec.clean_title)
+                && !std::iter::once(rec.clean_title.as_str()).chain(rec.en_title.as_deref()).any(|title| {
+                    let key = super::recognizer::title_key(title);
+                    !key.is_empty() && [link.target_title.as_deref(), link.target_original.as_deref()]
+                        .into_iter().flatten().any(|name| super::recognizer::title_key(name) == key)
+                })
+            {
+                continue;
             }
+        }
+        if link.rank < group.rank {
+            group.rank = link.rank;
+            group.work_id = Some(work);
+        } else if link.rank == group.rank && group.work_id != Some(work) {
+            group.work_id = None;
+            group.reason = Some("同目录匹配到多个作品");
+        }
+    }
+    for group in groups.values_mut() {
+        if group.reason.is_some() {
+            group.confidence = 1;
+        }
+        if group.rank > 2 && group.confidence < 3 {
+            group.work_id = None;
         }
     }
     groups
@@ -468,6 +513,8 @@ pub(crate) async fn remembered_episode_numbers(
                     rank: 2,
                     target_tmdb_id: None,
                     target_year: None,
+                    target_title: None,
+                    target_original: None,
                     target_media_type: None,
                     lock_folder: false,
                     season_override: rule.season,
@@ -759,6 +806,7 @@ pub struct SyncDryRunReport {
 pub(super) async fn dry_run_diff(
     db: &PgPool,
     records: &[ParsedStrmRecord],
+    reviews: &HashMap<i64, &'static str>,
     mut report: SyncDryRunReport,
 ) -> Result<SyncDryRunReport> {
     let mut tx = db.begin().await?;
@@ -778,7 +826,7 @@ pub(super) async fn dry_run_diff(
             .get(&r.path_hash)
             .is_some_and(|old| old.is_locked || old.manual_override)
     };
-    let groups = group_links(records.iter(), &links);
+    let groups = group_links(records, &links, reviews);
     let representatives = folder_representatives(records.iter().filter(|r| !protected(r)));
     let roots: Vec<_> = records
         .iter()
@@ -802,7 +850,7 @@ pub(super) async fn dry_run_diff(
                 locked_roots
                     .get(*root)
                     .copied()
-                    .unwrap_or_else(|| groups.get(root).and_then(|group| group.1)),
+                    .unwrap_or_else(|| groups.get(root).and_then(|group| group.work_id)),
             )
         })
         .collect();
@@ -823,7 +871,7 @@ pub(super) async fn dry_run_diff(
         }
         let work_id = match locked_roots.get(&rec.root_dir) {
             Some(work_id) => *work_id,
-            None => groups.get(rec.root_dir.as_str()).and_then(|g| g.1),
+            None => groups.get(rec.root_dir.as_str()).and_then(|g| g.work_id),
         };
         let (season_number, episode_number) = dated
             .get(&rec.path_hash)
@@ -977,6 +1025,7 @@ pub(super) struct SyncStreamSession<'a> {
     dirty_folder_ids: HashSet<i64>,
     affected_work_ids: HashSet<i64>,
     root_level_records: Vec<ParsedStrmRecord>,
+    pub(super) reviews: HashMap<i64, &'static str>,
     total_valid_records: usize,
     added_episodes: i32,
     new_folders_count: i32,
@@ -1037,6 +1086,7 @@ impl<'a> SyncStreamSession<'a> {
             dirty_folder_ids: HashSet::new(),
             affected_work_ids: HashSet::new(),
             root_level_records: Vec::new(),
+            reviews: HashMap::new(),
             total_valid_records: 0,
             added_episodes: 0,
             new_folders_count: 0,
@@ -1075,6 +1125,9 @@ impl<'a> SyncStreamSession<'a> {
             directory.update(b"v2");
             for record in files {
                 directory.update(&record_digest(record).to_le_bytes());
+                if let Some(reason) = self.reviews.get(&record.path_hash) {
+                    directory.update(reason.as_bytes());
+                }
             }
             // 0 表示目录尚无可用于完整对账的指纹。
             let content_hash = directory.digest() as i64;
@@ -1121,13 +1174,13 @@ impl<'a> SyncStreamSession<'a> {
                     .is_some_and(|old| old.is_locked || old.manual_override)
             };
             self.added_episodes += (to_insert.len() - previous.len()) as i32;
-            let groups = group_links(to_insert.iter(), &links);
+            let groups = group_links(&to_insert, &links, &self.reviews);
             let manual_roots: HashSet<_> = to_insert
                 .iter()
                 .filter_map(|r| {
                     let link = links.get(&r.path_hash)?;
                     (link.lock_folder
-                        && groups.get(r.root_dir.as_str()).and_then(|g| g.1) == link.work_id)
+                        && groups.get(r.root_dir.as_str()).and_then(|g| g.work_id) == link.work_id)
                         .then_some(r.root_dir.as_str())
                 })
                 .collect();
@@ -1141,13 +1194,14 @@ impl<'a> SyncStreamSession<'a> {
                 let folders: Vec<_> = chunk.iter().map(|r| {
                     let dir_key = compute_dir_key(&r.root_dir);
                     let (content_hash, file_count) = fingerprints[&dir_key];
+                    let group = &groups[r.root_dir.as_str()];
                     serde_json::json!({
                     "dir_key": dir_key, "content_hash": content_hash, "file_count": file_count,
                     "root_dir": r.root_dir, "raw_folder_name": r.raw_folder_name, "clean_title": r.clean_title,
                     "year": r.year, "media_type": r.inferred_media_type, "category": r.inferred_category,
                     "tmdb_id": r.tmdb_id, "en_title": r.en_title, "imdb_id": r.imdb_id,
-                    "parse_confidence": super::recognizer::compute_parse_confidence(&r.clean_title, r.year, r.en_title.as_deref()),
-                    "work_id": groups.get(r.root_dir.as_str()).and_then(|g| g.1),
+                    "parse_confidence": group.confidence, "parse_reason": group.reason,
+                    "work_id": group.work_id,
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })
                 }).collect();
@@ -1166,15 +1220,16 @@ impl<'a> SyncStreamSession<'a> {
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
                     r#"INSERT INTO sync_folders (dir_key, content_hash, file_count, root_dir, raw_folder_name, clean_title, year,
                            inferred_media_type, category, parsed_tmdb_id, en_title, parsed_imdb_id,
-                           parse_version, parse_confidence, work_id, scrape_state, is_locked, conflict_kind)
+                           parse_version, parse_confidence, parse_reason, work_id, match_tier, scrape_state, is_locked, conflict_kind)
                        SELECT x.dir_key, x.content_hash, x.file_count, x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
-                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 1, x.parse_confidence, x.work_id,
+                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 2, x.parse_confidence, x.parse_reason, x.work_id,
+                           CASE WHEN x.work_id IS NULL OR x.manual_lock THEN 0 ELSE 1 END,
                            CASE WHEN x.work_id IS NULL THEN 'pending'
                                 WHEN w.metadata_source = 'local' THEN 'local_verified'
                                 ELSE 'verified' END, x.manual_lock, 0::smallint
                        FROM jsonb_to_recordset($1::jsonb) AS x(dir_key bigint, content_hash bigint, file_count int, root_dir text, raw_folder_name text,
                            clean_title text, year smallint, media_type text, category text, tmdb_id int,
-                           en_title text, imdb_id text, parse_confidence smallint, work_id bigint, manual_lock boolean)
+                           en_title text, imdb_id text, parse_confidence smallint, parse_reason text, work_id bigint, manual_lock boolean)
                        LEFT JOIN media_works w ON w.id = x.work_id
                        ON CONFLICT (dir_key) DO UPDATE SET
                            content_hash = EXCLUDED.content_hash,
@@ -1188,15 +1243,20 @@ impl<'a> SyncStreamSession<'a> {
                                ELSE COALESCE(EXCLUDED.parsed_tmdb_id, sync_folders.parsed_tmdb_id) END,
                            en_title = CASE WHEN sync_folders.is_locked THEN sync_folders.en_title ELSE EXCLUDED.en_title END,
                            parsed_imdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_imdb_id ELSE EXCLUDED.parsed_imdb_id END,
-                           parse_version = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_version ELSE 1 END,
+                           parse_version = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_version ELSE EXCLUDED.parse_version END,
+                           parse_reason = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_reason ELSE EXCLUDED.parse_reason END,
                            parse_confidence = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_confidence ELSE EXCLUDED.parse_confidence END,
+                           match_tier = CASE WHEN sync_folders.is_locked THEN sync_folders.match_tier
+                               WHEN EXCLUDED.work_id IS NULL THEN 0
+                               WHEN EXCLUDED.work_id IS DISTINCT FROM sync_folders.work_id THEN EXCLUDED.match_tier
+                               ELSE sync_folders.match_tier END,
                            work_id = CASE WHEN sync_folders.is_locked THEN sync_folders.work_id
                                ELSE EXCLUDED.work_id END,
                            is_locked = sync_folders.is_locked OR EXCLUDED.is_locked,
                            scrape_state = CASE
                                WHEN sync_folders.is_locked THEN sync_folders.scrape_state
                                WHEN EXCLUDED.work_id IS NOT NULL THEN EXCLUDED.scrape_state
-                               WHEN $2 OR sync_folders.work_id IS NOT NULL THEN 'pending'
+                               WHEN $2 OR sync_folders.work_id IS NOT NULL OR sync_folders.parse_version < 2 THEN 'pending'
                                WHEN sync_folders.scrape_state IN ('conflict', 'failed')
                                  AND (sync_folders.clean_title, sync_folders.year) IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year) THEN 'pending'
                                ELSE sync_folders.scrape_state END,

@@ -16,7 +16,7 @@
 | 1. 过滤与乱码还原 | `src/sync/recognizer/filter.rs`, `mojibake.rs` | 排除路径前缀（`sync.path_exclude_prefixes`）、非视频后缀与样本词；还原 7 国编码乱码 |
 | 2. 自定义识别词 | `src/sync/recognizer/words.rs` | 应用用户配置的替换、屏蔽与集数偏移规则 |
 | 3. 单项 Token 扫描 | `src/sync/recognizer/tokens.rs` | 提取 `tmdb`、`imdb`、`date`、`season`、`episode`、`special`、`year`、`title`、`english` |
-| 4. 目录回溯与归属 | `src/sync/recognizer/mod.rs` | 向上跳过辅助、纯年份、年份区间、单字母与国别分类桶目录，输出 `is_special`、`is_tv`、`root_dir`、`year`、`parse_confidence` |
+| 4. 目录回溯与归属 | `src/sync/recognizer/mod.rs` | 向上跳过辅助、纯年份、年份区间、单字母与国别分类桶目录，输出 `is_special`、`is_tv`、`root_dir`、`year` 与路径冲突原因 |
 | 5. 批处理上下文收敛 | `src/sync/recognizer/context.rs` | 纯数字目录升级，剧集/综艺/动漫/纪录片碎片收敛，索引前缀剥离，叠集安全拆分 |
 | 6. 打分、入库与 4 级漏斗刮削 | `src/sync/parser.rs`, `batch_db.rs`, `src/scraper/` | 画质版本打分、`dated_episode_numbers` 对齐、策略 A `updated_at` 推进、Tier 1~4 漏斗解析与校验 |
 
@@ -57,7 +57,7 @@
 ### 2. 目录回溯与归属（`src/sync/recognizer/mod.rs`, `src/sync/parser.rs`）
 
 1. **分类与辅助目录跳过**
-   - `is_collection_or_category_folder` 跳过单个英文字母索引目录（`A~Z`）与精确匹配的国别/分类桶（`日本`、`欧美`、`国漫`、`日漫`、`港台`、`外语`、`纪录片`、`动画片`、`宇宙`、`宇宙太空` 等，仅整段相等触发，保护《日本沉没》《数码宝贝07宇宙：应用怪兽》《关口知宏中国铁道大纪行》等真实片名）；子串合集词仅保留明确合集/电影宇宙词（`合集`/`系列`/`全集`/`电影宇宙`/`漫威宇宙` 等），不包含 `宇宙`/`bdrip`/`纪录片`/`动画片`。
+   - 单字母索引与国别、分类目录按整段匹配。合集标记须为独立目录、括号标签或明确后缀（如「【合集】爷青回」「1-12合集」「系列电影」）。保留片名内部的「宇宙」「系列」等字样，例如《数码宝贝07宇宙：应用怪兽》。
    - `mod.rs` 回溯时跳过纯 4 位年份子目录、年份区间、数字区间合集子目录（如 `1-12合集`、`01-20全集`）、特别篇目录，以及原始名或剥季号后命中 `is_auxiliary_subdir` 的子目录（含中英文纯语种/音轨标签 `English`/`Chinese`/`国语`/`粤语`、`S04(繁体字幕)`、`TV动画版 1080 h265 10bit`）；当文件名本身为纯语种/结构词且落于合集目录时继续向上回溯至真实作品目录（如 `大块头玛泽 Big Muzzy/1-12合集/English.avi` 归属 `大块头玛泽`，保护《The English Patient》等真实片名）。
    - 文件无独立年份且文件名片名为纯 4 位年份（`1900..=2028`，如 `吞噬星空剧场版 决战原始星/2026.2160p.WEB-DL.mp4`），且父目录为不同名的真实片名时，转作 `year` 并回溯取父目录片名（保护 `1917 (2019)`、`2012 (2009)` 及 `韩国原盘/1987.iso`）。
 2. **电影分段单文件保持 `movie`**
@@ -68,13 +68,13 @@
 ### 3. 批处理上下文收敛（`src/sync/recognizer/context.rs`）
 
 1. **碎片收敛与护栏**
-   - `电视剧 / 综艺 / 动漫` 非合集父目录下，满足 `split_dir_counts >= 3` 或 `tv_dir_counts >= 2` 且文件名不含 `剧场版`/`大电影` 时，将漏网 `::` 碎片收编回原剧集。
-   - `matched_prefixed` 排除 `电影` 分类、`bd/cd/dvd/disc/uhd/hd/pt/part` 介质前缀及含 `剧场版`/`大电影` 的条目（防止将 `BD02000..BD02800` 原盘或剧场版系列误合并为剧集）。
-   - `纪录片` 非合集父目录（排除 `TED / 演讲 / 百家讲坛 / 合集 / 精选`）出现 `>= 3` 个不同前导集号时收敛为剧集。
+   - 纯数字文件须在同目录找到相邻集号才按剧集归并。文件数量或同目录已有剧集数不能单独证明其他文件属于该剧。
+   - 电视剧、综艺、动漫、纪录片目录下的独立文件须符合以下条件才可归并。父目录有明确片名且非合集，文件没有独立年份或外部 ID，并排除剧场版、大电影和介质编号。
+   - 带片名前缀的文件须与父目录片名相符且同前缀至少有 3 个不同集号。前导数字加分集标题须包含当前集在内的连续 3 集，并排除 TED、演讲、百家讲坛和精选目录。
 2. **`INDEX` 索引前缀剥离护栏**
    - 同级存在 `>= 2` 个索引目录时触发；汉字片名支持 `A-Z` 索引（`Z 中国好声音`），非汉字片名要求索引字符与片名首字符一致（`O Offer尽调局`、`1 100万个约定`），保护 `A Quiet Place`、`I Robot`。
 3. **`resolve_stacked_episodes` 双护栏**
-   - `episode_number == 1` 走常规展开；`episode_number != 1`（如续集名数字误当集号）须同时满足：占整季文件数 `>= 80%`，且能从文件名差异段提取出有效且不重复的真实集号，不走顺序编号。
+   - 同季至少 3 个不同文件名挤在同一集时，只有文件名差异段能为每个文件提供互不重复的集号才拆分。显式季集号保持原样，缺少数字证据时不按文件名排序编号。非 E01 还要求该组占整季文件数至少 80%。
 
 ### 4. 版本打分与入库契约（`src/sync/parser.rs`, `src/sync/batch_db.rs`）
 
@@ -84,7 +84,7 @@
 2. **带日期集号保护与策略 A**
    - `dated_episode_numbers` 的 `EXPLICIT` 覆盖 `(?i)(?:(?-u:\b)EP?\d+|第\s*\d+\s*[集期话話回])`，保护带重播日期的剧集集号不被整体顺延。
    - 策略 A：仅当同步或刮削归并带来此前不存在的 `(season_number, episode_number)` 时推进 `media_works.updated_at`，洗版与多源归并不置顶首页。
-   - 重解析防粘连：`local_links` 检测到未锁定文件的 `root_dir` 或 `clean_title` 因规则升级发生变化（`identity_changed`）时，跳过旧 `old_work_id` 与 `path_snapshot` 继承，避免历史错绑粘回新目录；同时 `mt`/`t`/`c` 复用查询过滤 `category <> '网盘目录'`。
+   - 人工锁定和人工映射优先。未锁定文件的归属或片名变化时，跳过旧绑定与路径快照。自动复用排除网盘目录，核对类型、ID、年份和片名。仅凭路径快照或历史绑定不能复用无年份作品。
 
 ---
 
@@ -92,32 +92,39 @@
 
 | 层级 | 模块 | 触发条件 | 落库状态与 `match_tier` |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 · 极简规则** | `sync/recognizer/`, `scraper/mod.rs` | 全量目录先走规则清洗与 `compute_parse_confidence` 评分 | 高置信直查库内复用与 TMDB；命中记 `match_tier = 1` |
-| **Tier 2 · 离线词典** | `scraper/catalog_matcher.rs` | 低置信目录（`parse_confidence <= 1`）前置反查；高置信主搜未命中后置兜底 | PostgreSQL 查 `catalog_titles` 后再经 TMDB 校验；命中记 `match_tier = 2` |
-| **Tier 3 · LLM 批量** | `scraper/llm.rs` | `scraper.llm_enabled = true` 且 Tier 1/2 仍未命中 | 结果永久写入 `recognition_cache('llm_parse')`；`eligible=true` 经 TMDB 校验记 `match_tier = 3` |
+| **Tier 1 · 极简规则** | `sync/recognizer/`, `scraper/mod.rs` | 高置信度可复用或搜索，中置信度仅精确搜索 | 命中记 `match_tier = 1` |
+| **Tier 2 · 离线词典** | `scraper/catalog_matcher.rs` | 中、高置信度的 TMDB 片名搜索无结果且没有歧义 | PostgreSQL 查 `catalog_titles` 后再经 TMDB 校验；命中记 `match_tier = 2` |
+| **Tier 3 · LLM 批量** | `scraper/llm.rs` | `scraper.llm_enabled = true` 且目录置信度低、存在歧义或常规搜索未命中 | 结果永久写入 `recognition_cache('llm_parse')`；`eligible=true` 经 TMDB 校验记 `match_tier = 3` |
 | **Tier 4 · 网盘目录树** | `scraper/browse_tree.rs`, `resolver.rs` | `scraper.no_match_policy = 'browse_folder'` 且前 3 级未命中或 LLM 判定 `eligible=false` | 挂入 `category = '网盘目录'` 的 `local` 作品并写入 `browse_nodes`，记 `match_tier = 4` |
 
 ### 逐层关键护栏
 
 1. **Tier 1 刮削校验（`src/scraper/mod.rs`, `douban.rs`）**
-   - `parsed_tmdb_id` 复用本地 `media_works` 时校验标题相关性与年份差（`<= 2`）；单文件目录（`ep_count <= 1 && max_season <= 1`）直查 `tv` 失败时回退 `movie`。
-   - 没有明确 ID 时，置信度 `<= 1` 的目录跳过 Tier 1 按片名复用和外部搜索，交给 Tier 2 词典。同步入库仅对高置信且带年份的目录复用片名匹配结果。
-   - 无年份时，归一化后不足 6 个字符的 ASCII 片名、至多 2 个汉字的中文片名跳过关键词查询。其余片名须与候选的译名或原名完全相同。合并中英文查询返回的同类型候选，仅有一个作品 ID 时才绑定；TMDB 出现多个同名 ID 时转入 LLM 或按未命中策略处理。
-   - 带年份的 TMDB 搜索要求片名或原名的归一化相似度至少 75%。年份与类型吻合仍须通过片名校验。带年份剧集可对末尾单数字 `2..=9` 去尾重试（如 `家政夫三田园4`）。
+   - 高置信度（3）要求目录证据一致，并具备外部 ID 或可用片名和年份。ID 直查仍校验年份及可用片名。仅单集且最多第 1 季的目录允许尝试电影类型。
+   - 中置信度（2）包括无年份、无 ID 但能提取明确片名的目录。仅接受译名或原名归一化后完全一致且唯一的候选。无年份时不按库内同名作品直接绑定。
+   - 低置信度（1）包括缺少 ID 的泛词、噪音片名、无年份且无有效别名的短片名，以及片名、年份、季号、类型或外部 ID 冲突。独立剧名与目录不一致时按文件片名分组。冲突原因写入 `parse_reason`，跳过自动复用和词典，交给 LLM 或按未命中策略处理。
+   - 自动搜索时，本地有年份则候选也须有年份且相差至多 1 年。高置信度长片名相似度至少 90%，短片名须完全相同。无年份时跳过纯数字、少于 6 个字符的 ASCII 片名及不足 3 个字符的非 ASCII 片名。保留片名末尾数字，合并中英文查询后同分的不同作品留待复核。豆瓣与 Bangumi 搜索沿用同样的条件。
    - 豆瓣 `/j/subject_suggest` 过滤 `celebrity` 影人条目，JSON-LD 解析前清理未转义 ASCII 控制字符。
 2. **Tier 2 离线词典（`src/scraper/catalog_matcher.rs`, `.github/workflows/build-catalog.yml`）**
    - 词典仅来自外部数据源：GitHub Actions 每月由 `docs/sql/build_imdb_catalog.py` 合并 IMDb（`basics + akas + ratings`）与 TMDB 每日导出生成 `catalog_titles.tsv.gz` 发布到 `catalog-latest` Release；服务端启动 15 秒后及每 24 小时检查一次，空库或满 30 天时流式下载（支持 ETag `304`、`tmdb.proxy_url`、`.tsv.gz`/`.zip`/`.tsv` 魔数识别，批大小 3000 行）。亦可通过 `rx-emby import-catalog` 命令行导入。
    - 查询在 PostgreSQL 内使用 `idx_catalog_titles_exact` 与 `idx_catalog_titles_norm_trgm` 执行，不常驻应用内存。
-   - 5 道匹配护栏：纯数字与 `<= 1` 字禁止匹配、英文词条校验单词边界、年份差 `<= 1`、最长匹配优先、同强度歧义直接返回 `None` 交由下层处理。
+   - 无年份仅用完整清洗片名精确匹配。有年份才允许片段或子串反查，候选年份须在前后 1 年内。不同作品同等匹配或单次查询超过 12 条候选时停止自动绑定。热度不能消除歧义。词典生成和导入均按外部 ID 区分同名作品。
 3. **Tier 3 LLM 兜底（`src/scraper/llm.rs`）**
    - 以紧凑 TSV（默认每批 60 目录）调用 OpenAI 兼容接口（兼容 CPAMC、`gpt-6-luna` / `gpt-5-mini`、SSE 与非流式响应、`reasoning_effort` 留空时不传字段）。
+   - 按文件数和目录 ID 分页，跳过已有缓存、已绑定、已锁定和已忽略的目录。模型可见最多四级物理目录、原始目录名、清洗片名、年份、推断类型、复核原因及首、中、尾文件样本。
    - 配额保护：支持每日目录上限（`llm_daily_limit`）、批间冷却（`llm_min_interval_sec`）、HTTP 429/503/529 自动熔断 15 分钟，并提供只读 10 条 Dry-Run 接口（`POST /api/admin/llm/dry-run`）。
-   - 验证门禁：LLM 仅输出清洗后的 `(eligible, media_type, title_zh, title_en, year)`，由系统回查本地复用与 TMDB 校验后再绑定，不接受 LLM 直接指定 `tmdb_id`。
+   - LLM 仅提供可识别性、类型、中英文片名和年份。回写前核对目录指纹与绑定状态，缓存与重新排队在同一事务内完成。泛词目录也可读取结果。候选须唯一匹配库内 TMDB 作品或通过 TMDB 精确搜索校验，模型不能直接指定作品 ID。
 4. **Tier 4 网盘目录树（`src/scraper/browse_tree.rs`, `src/web/emby_api/{views,items/list,items/detail}.rs`）**
    - `browse_nodes` 预计算物理目录祖先链与叶子节点，目录节点与叶节点使用分离前缀哈希（`d:` / `f:`）防路径碰撞。
    - 严格隔离海报墙：后台「海报墙 → 全部媒体」、总览统计 `refresh_stats_snapshot()`、Emby 首页最近添加/全局列表与智能视图均过滤 `category <> '网盘目录'`；当 `scraper.no_match_policy = 'browse_folder'` 时不再回退 `auto_local`。
    - Emby 侧暴露独立视图 `lib_folders`（「网盘目录」）与 `bdir_<node_id>`，按 `idx_browse_nodes_parent` 分页查询并配 512 容量 Moka `browse_node_cache`。
    - 叶节点支持两种方式转正入海报墙：`POST /api/admin/browse-nodes/:id/promote`（绑定 TMDB/豆瓣/Bangumi 并记 `manual_override`）或 `POST /api/admin/browse-nodes/:id/promote-local`（无 TMDB 条目直接转为指定分类的锁定本地作品），均自动从 `browse_nodes` 移除并裁剪空祖先。
+
+### 升级与旧库处理
+
+- 启动时应用迁移 `004_recognition_review.sql`（PostgreSQL 15 及以上）。同一来源、类型、规范片名和外部 ID 的无年份重复词条只保留热度最高的一条。未绑定、未锁定且未忽略的旧片名冲突目录重新排队。
+- 重新生成并同步词典包，补回旧包合并掉的同名候选。对已有库执行全量重新解析，使未锁定目录按新规则重新判断。普通增量同步会跳过指纹未变的目录。
+- 新配置默认使用 `scraper.no_match_policy=browse_folder`，已有配置保持原值。配置模型并同时开启 `scraper.llm_enabled` 和 `scraper.auto_background` 后，后台自动复核待处理目录。
 
 ---
 

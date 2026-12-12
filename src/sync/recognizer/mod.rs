@@ -5,6 +5,7 @@ pub(crate) mod mojibake;
 #[cfg(test)]
 mod tests;
 mod tokens;
+pub(crate) use tokens::title_key;
 mod words;
 
 use super::parser::{self, ParsedStrmRecord};
@@ -102,6 +103,14 @@ impl Recognizer {
         line: &str,
         hits: &mut Vec<String>,
     ) -> Result<ParsedStrmRecord, &'static str> {
+        self.parse_with_review(line, hits).map(|(record, _)| record)
+    }
+
+    pub(super) fn parse_with_review(
+        &self,
+        line: &str,
+        hits: &mut Vec<String>,
+    ) -> Result<(ParsedStrmRecord, Option<&'static str>), &'static str> {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             return Err("empty_or_comment");
@@ -266,6 +275,26 @@ impl Recognizer {
         } else {
             file.year
         };
+        // 集号后的分集标题不是另一部作品，只有独立片名才参与冲突判断。
+        let title_conflict = !names_match && !file_title_generic
+            && !parser::is_generic_non_title(&folder.title)
+            && !is_special && file.date.is_none()
+            && !parser::is_bare_or_tech_filename(&name)
+            && (is_tv || folder.year.is_some() || parent_tmdb.is_some() || parent_imdb.is_some())
+            && !tokens::title_key(&file.title).starts_with(&tokens::title_key(&folder.title));
+        let mut review = if file.tmdb.zip(parent_tmdb).is_some_and(|(a, b)| a != b)
+            || file.imdb.as_ref().zip(parent_imdb.as_ref()).is_some_and(|(a, b)| a != b)
+        {
+            Some("目录与文件的外部 ID 冲突")
+        } else if file_year.zip(folder_year).is_some_and(|(a, b)| a.abs_diff(b) > 1) {
+            Some("目录与文件的发行年份冲突")
+        } else if title_conflict {
+            Some("目录与文件的片名冲突")
+        } else if file.season.zip(parent_season).is_some_and(|(a, b)| a != b) && !is_special {
+            Some("目录与文件的季号冲突")
+        } else {
+            None
+        };
         let year = file_year.or(folder_year);
         let right_tmdb_id = file.tmdb.or(parent_tmdb);
         let mut left_tmdb_id = None;
@@ -330,12 +359,20 @@ impl Recognizer {
                 }
             }
         }
+        if year_conflict || right_tmdb_id.zip(left_tmdb_id).is_some_and(|(a, b)| a != b) {
+            review = Some("索引路径与物理路径的年份或 ID 冲突");
+        }
         if clean_title.is_empty() {
+            review = Some("仅索引路径提供了片名");
             clean_title = left_title.ok_or("unrecognized_title")?;
             en_title = None;
         }
 
-        let root_dir = if let Some(id_root) = id_root.filter(|_| !is_tv) {
+        let root_dir = if is_tv && title_conflict {
+            clean_title = file.title.clone();
+            en_title = file.english.clone();
+            context::movie_key(parent.trim_start_matches('/'), &clean_title, file_year)
+        } else if let Some(id_root) = id_root.filter(|_| !is_tv) {
             id_root.trim_start_matches('/').to_owned()
         } else if is_tv && !leaf.is_empty() && folder.season.is_some() {
             let above = root.rsplit_once('/').map_or("", |(above, _)| above);
@@ -388,7 +425,7 @@ impl Recognizer {
         };
         let (version_tag, priority_score) =
             parser::extract_version_tag_and_score(&alist_path, file_name, &clean_title, &container);
-        Ok(ParsedStrmRecord {
+        let record = ParsedStrmRecord {
             subtitles: Vec::new(),
             root_dir,
             raw_folder_name: raw_folder_name.to_owned(),
@@ -411,7 +448,8 @@ impl Recognizer {
             version_tag,
             priority_score,
             has_noise_prefix: left.trim_start_matches('/').starts_with("刮削失败/"),
-        })
+        };
+        Ok((record, review))
     }
 
     pub(super) fn refine(&self, records: &mut [ParsedStrmRecord]) {
@@ -431,9 +469,15 @@ pub(super) fn parse_default(line: &str) -> Option<ParsedStrmRecord> {
     DEFAULT.parse(line, &mut Vec::new()).ok()
 }
 
-/// 评估 Tier 1 极简规则解析置信度：
-/// - `2` (high)：片名干净无复杂括号/水印/前缀残留，直接进入常规刮削主路径；
-/// - `1` (low)：含未洗净括号、星标/竖线、蓝光编号前缀、明显清晰度/合集残留词或无年份超短片名，优先路由至 Tier 2 本地离线词典与 Tier 3 LLM 兜底。
+pub(crate) fn distinctive_title(title: &str) -> bool {
+    let name = tokens::title_key(title);
+    if name.is_ascii() {
+        return name.len() >= 6 && !name.bytes().all(|b| b.is_ascii_digit());
+    }
+    name.chars().count() >= 3
+}
+
+/// 先判断片名本身能否用于搜索，再由同目录的年份、类型和 ID 证据决定能否直接复用。
 pub fn compute_parse_confidence(clean_title: &str, year: Option<i32>, en_title: Option<&str>) -> i16 {
     static LOW_NOISE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
         regex::Regex::new(
@@ -446,7 +490,9 @@ pub fn compute_parse_confidence(clean_title: &str, year: Option<i32>, en_title: 
     if chars == 0 || chars > 36 {
         return 1;
     }
-    if chars == 1 && year.is_none() && en_title.is_none_or(|e| e.trim().len() < 3) {
+    if parser::is_generic_non_title(trimmed)
+        || (year.is_none() && !distinctive_title(trimmed) && !en_title.is_some_and(distinctive_title))
+    {
         return 1;
     }
     if LOW_NOISE.is_match(trimmed) {

@@ -117,7 +117,7 @@ def load_tmdb_export(path: str, media_type: str, min_pop: float, seen: set, emit
             if not isinstance(tid, int) or tid <= 0:
                 continue
             norm = normalize_key(title)
-            dedup_key = (f"tmdb_{media_type}", media_type, norm, "")
+            dedup_key = (f"tmdb_{media_type}", media_type, norm, "", str(tid))
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
@@ -178,7 +178,7 @@ def main():
 
     out_fh = sys.stdout if args.output == "-" else open_maybe_gz(args.output, "wt")
     emitted = 0
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str]] = set()
     cjk_tconsts: set[str] = set()
 
     def emit(row: str):
@@ -210,7 +210,7 @@ def main():
                 elif args.ratings and votes < args.min_votes:
                     continue
                 norm = normalize_key(title)
-                dedup_key = ("imdb_akas", mtype, norm, yr)
+                dedup_key = ("imdb_akas", mtype, norm, yr, tconst)
                 if dedup_key in seen:
                     continue
                 seen.add(dedup_key)
@@ -229,7 +229,7 @@ def main():
                 if not valid_title(candidate):
                     continue
                 norm = normalize_key(candidate)
-                dedup_key = ("imdb_basics", mtype, norm, yr)
+                dedup_key = ("imdb_basics", mtype, norm, yr, tconst)
                 if dedup_key in seen:
                     continue
                 seen.add(dedup_key)

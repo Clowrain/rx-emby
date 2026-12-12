@@ -105,7 +105,7 @@ impl Default for ScraperSection {
             enable_douban_fallback: false,
             douban_cookie: String::new(),
             douban_min_interval_ms: 2000,
-            no_match_policy: "archive".to_string(),
+            no_match_policy: "browse_folder".to_string(),
             auto_local_categories: "纪录片,综艺".to_string(),
             enable_catalog_reverse_match: true,
             catalog_auto_sync: true,
