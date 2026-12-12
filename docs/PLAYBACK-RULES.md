@@ -73,7 +73,7 @@ flowchart TD
 
 ### 6. 数据面契约、路径规范化与截断保护
 - **正确做法**：
-  - 可播源筛选条件统一为 `f.work_id IS NOT NULL AND f.is_ignored = FALSE`。
+  - 可播源筛选条件统一为 `f.work_id IS NOT NULL AND f.is_ignored = FALSE`。Tier 4「网盘目录」视图（`lib_folders` / `bdir_<node_id>`）叶子节点直接复用 `category = '网盘目录'` 的 `local` `media_works` 与 `work_<id>`，不改动 `playback.rs`、`subtitles.rs`、`alist/mod.rs` 任何播放与换链逻辑。
   - 同步入库侧 `src/sync/parser.rs::extract_clean_alist_path` 执行 `percent_decode -> 剥离 /d/ /p/ -> 逐段 mojibake::repair_segment -> 拒绝 ./..`，生成以 `/` 开头的规范路径并以 `xxh3_64` 计算 `path_hash`。
   - 播放侧 `/d/*alist_path` 的 `playback::canonicalize_alist_path` 接收 Axum 已单次解码的 `Path` 捕获值，直接去除多余 `/`、拒绝 `.`/`..` 并补齐前导 `/`，再用同一 `xxh3_64` 匹配库内 `path_hash`（不二次 percent-decode，防止 `%2e%2e` 绕过路径穿越校验）。
   - `SYNC_MAX_LINES_LIMIT` 触发截断时，`SyncDiffSession::finish`（由 `apply_sync_diff_mode` 调用）跳过失效片源删除对账（`to_delete` 为空）；自动同步待删占比超过 15% 且大于 100 条时触发安全熔断中止删除。

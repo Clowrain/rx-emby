@@ -9,7 +9,7 @@ macro_rules! pattern {
 
 pattern!(
     TECH,
-    r"(?i)(^|[^a-z])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|[xh][ .]?26[45]|hevc|avc|av1|vp9|\d{1,2}[ .]?bit|hdr10plus|hdr10\+?|hdr|sdr|dovi|dv|dolby[ ._-]?vision|(?:ddpa?|ddp?|aac|eac3|ac3|lpcm|dts(?:[ ._-]?hd)?|flac|truehd|atmos)(?:[ ._-]?\d\.\d)?|\d{2,3}fps|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdremux|bdrip|dvdrip|remux|linetv|stan)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
+    r"(?i)(^|[^a-z])(?:(?:uhd|fhd|hd|bd)\d{3,4}[pi]|[xh][ .]?26[45]|hevc|avc|av1|vp9|hdr10plus|hdr10\+?|hdr|sdr|dovi|dv|dolby[ ._-]?vision|(?:ddpa?|ddp?|aac|eac3|ac3|lpcm|dts(?:[ ._-]?hd)?|flac|truehd|atmos)(?:[ ._-]?\d\.\d)?|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdremux|bdrip|dvdrip|remux|linetv|stan|mytvsuper(?:源码)?)($|[^a-z0-9])|(?i)(^|[^a-z0-9])(?:\d{3,4}[xX×]\d{3,4}|\d{3,4}[pi]|[248]k|\d{1,2}[ .]?bit|\d{2,3}fps)($|[^a-z0-9])|(?i:\[[\da-f]{8}\])"
 );
 pattern!(
     PROMO_TAIL,
@@ -25,7 +25,19 @@ pattern!(
 );
 pattern!(
     BRACKET_NOISE,
-    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|双语|字幕|中字|简繁|繁简|音轨|菜单|花絮|官译|国配|dts|truehd|atmos|lpcm|ac3|aac|hevc|avc|uhd|bluray|bdremux|bdrip|remux|1080p|2160p|720p|480p|60fps|4k|mp4|mkv|gb|jp|chs|cht|big5|\d+(?:\.\d+)?\s*[gt]b|chdbits|hdsky|frds|tgnb|ttg|cmct|ourbits|hdhome|audies|ubits|pter|wiki|hdchina|beitai|mteam)[^\]】]*[\]】]"
+    r"(?i)[\[【][^\]】]*(?:原盘|修复|diy|国语|粤语|韩语|日语|双语|字幕组?|中字|简繁|繁简|简日|中日|繁中|简中|内嵌|外挂|超清|高清|音轨|菜单|花絮|官译|国配|dts|truehd|atmos|lpcm|ac3|aac|hevc|avc|uhd|bluray|bdremux|bdrip|dvdrip|webrip|remux|1080p|2160p|720p|480p|60fps|4k|mp4|mkv|gb|jp|chs|cht|big5|\d+(?:\.\d+)?\s*[mgt]b|共\d+[集期话周季]|全\d+[集期话季]|\d+[集期话季]全|chdbits|hdsky|frds|tgnb|ttg|cmct|ourbits|hdhome|audies|ubits|pter|wiki|hdchina|beitai|mteam)[^\]】]*[\]】]"
+);
+pattern!(
+    PAREN_NOISE,
+    r"(?i)[(（][^()（）]*(?:原盘|蓝光|字幕|中字|国语|粤语|双语|国配|音轨|完结?|全\d+[集期话季]|\d+完结|\d+(?:\.\d+)?\s*[mgt]b)[^()（）]*[)）]"
+);
+pattern!(
+    LEADING_INDEX_BRACKET,
+    r"^【\s*\d{1,3}\s*】\s*(.+)$"
+);
+pattern!(
+    BRACKET_EP_RANGE,
+    r"[\[【]\s*\d{1,4}\s*[-~～–]\s*\d{1,4}\s*[\]】]"
 );
 pattern!(
     EMPTY_BRACKETS,
@@ -49,7 +61,7 @@ pattern!(
 );
 pattern!(
     LANG_VERSION_TAIL,
-    r"(?:[\s._\-\(\[（【]+(?:国粤双语|国粤|国语版?|粤语版?|台配|中字|简繁中字|中日双语|中英双语|双语|原声|无字幕|未删减版?|导演剪辑版?|加长版?|修复版?|珍藏版|典藏版|收藏版|电视剧|已?完结|台版|港版|日版|高清版?|蓝光版?)[\)\]）】]*)+$"
+    r"(?:[\s._\-\(\[（【]+(?:国粤双语|国粤|国语版?|粤语版?|台配|韩语中字|日语中字|英语中字|繁中字幕|简中字幕|繁体字幕|简体字幕|中字|简繁中字|中日双语|中英双语|双语|原声|无字幕|未删减版?|导演剪辑版?|加长版?|修复版?|珍藏版|典藏版|收藏版|电视剧|已?完结|台版|港版|日版|高清版?|蓝光版?)[\)\]）】]*)+$"
 );
 pattern!(
     DATE,
@@ -69,7 +81,7 @@ pattern!(
 );
 pattern!(
     EP,
-    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})?(?:$|([^\dA-Za-z]))|\[(\d{1,4})(?:v\d+)?\]|(?:^|([\s.]))-\s*(\d{1,3})(?:v\d+)?(?:$|([^\dA-Za-z]))|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期]"
+    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})?(?:$|([^\dA-Za-z]))|\[(\d{1,4})(?:v\d+)?\]|(?:^|([\s.]))-\s*(\d{1,3})(?:v\d+)?(?:$|([^\dA-Za-z]))|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期]|(?i)(?:^|([^\dA-Za-z]))Ch(\d{1,4})(?:$|([^\dA-Za-z]))"
 );
 pattern!(
     DISC_PART_EP,
@@ -81,11 +93,15 @@ pattern!(
     r"(?i)(?:(?-u:\b)|(\p{Han}))(?:season[ ._-]*|s)(\d{1,2})(?:$|([^\dA-Za-z]))|第\s*(\d{1,2}|[零〇一二两三四五六七八九十百]+)\s*季"
 );
 pattern!(YEAR, r"(?:^|[^\d])((?:19|20)\d{2})(?:$|[^\d])");
-pattern!(TMDB, r"(?i)\{tmdb-(\d+)\}");
+pattern!(TMDB, r"(?i)\{tmdb-(\d+)\}|\[tmdbid[=:\-](\d+)\]");
 pattern!(IMDB, r"(?i)\btt\d{7,9}\b");
 pattern!(
     SPECIAL,
     r"直拍|纯享|加更|花絮|幕后|未播|先导|彩蛋|番外|特别篇|(?i:(?-u:\b)(?:sp|ova|oad)(?:[ ._-]*\d{1,3})?(?-u:\b)|\bspecials?\b)"
+);
+pattern!(
+    SPECIAL_NUM,
+    r"(?i)(?-u:\b)(?:sp|ova|oad)[ ._-]*(\d{1,3})(?-u:\b)"
 );
 pattern!(
     OP_ED_SPECIAL,
@@ -105,13 +121,57 @@ pattern!(
 );
 pattern!(
     LEADING_NUMBER,
-    r"^(\d{1,3})(?:v\d+)?(?:\s+|[._-]+)([^\d].*)$"
+    r"^(\d{1,3})(?:v\d+)?(?:\s+|[._\-．]+)([^\d].*)$"
 );
 pattern!(BARE, r"^\d{1,3}$");
 pattern!(RANGE, r"^\d+\s*[-~～–]\s*\d+$");
 
 pub(super) fn trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || "._-[]()【】（）{}|".contains(c))
+    let mut cur = s.trim_matches(|c: char| c.is_whitespace() || "._-|".contains(c));
+    const PAIRS: [(char, char); 5] = [('(', ')'), ('[', ']'), ('{', '}'), ('（', '）'), ('【', '】')];
+    loop {
+        let prev = cur;
+        cur = cur.trim_matches(|c: char| c.is_whitespace() || "._-|".contains(c));
+        for (open, close) in PAIRS {
+            if cur.starts_with(open) && cur.ends_with(close) {
+                let inner = &cur[open.len_utf8()..cur.len() - close.len_utf8()];
+                let mut depth = 0i32;
+                let mut wraps_whole = true;
+                for ch in inner.chars() {
+                    if ch == open {
+                        depth += 1;
+                    } else if ch == close {
+                        depth -= 1;
+                        if depth < 0 {
+                            wraps_whole = false;
+                            break;
+                        }
+                    }
+                }
+                if wraps_whole && depth == 0 {
+                    cur = inner;
+                    continue;
+                }
+            }
+            if cur.starts_with(close) {
+                cur = &cur[close.len_utf8()..];
+                continue;
+            }
+            if cur.ends_with(open) {
+                cur = &cur[..cur.len() - open.len_utf8()];
+                continue;
+            }
+            if cur.starts_with(open) && !cur.contains(close) {
+                cur = &cur[open.len_utf8()..];
+            } else if cur.ends_with(close) && !cur.contains(open) {
+                cur = &cur[..cur.len() - close.len_utf8()];
+            }
+        }
+        if cur == prev {
+            break;
+        }
+    }
+    cur
 }
 
 fn number(value: &str) -> Option<i32> {
@@ -155,8 +215,8 @@ pub(super) fn bare_episode(s: &str) -> Option<i32> {
     );
     let normalized = s.replace('_', " ");
     let cleaned = BRACKET_NOISE.replace_all(&normalized, " ");
-    let cleaned = TECH.replace_all(&cleaned, "$1 $2");
-    let cleaned = TECH.replace_all(&cleaned, "$1 $2");
+    let cleaned = TECH.replace_all(&cleaned, "$1$3 $2$4");
+    let cleaned = TECH.replace_all(&cleaned, "$1$3 $2$4");
     let cleaned = BARE_QUALITY_TAG.replace_all(&cleaned, "$1 $2");
     let cleaned = BARE_QUALITY_TAG.replace_all(&cleaned, "$1 $2");
     let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -167,8 +227,8 @@ pub(super) fn bare_episode(s: &str) -> Option<i32> {
 pub(super) fn loose(s: &str) -> Option<i32> {
     let cleaned = DATE.replace_all(s, " ");
     let cleaned = SERIES_HINT.replace_all(&cleaned, " ");
-    let cleaned = TECH.replace_all(&cleaned, "$1 $2");
-    let cleaned = TECH.replace_all(&cleaned, "$1 $2");
+    let cleaned = TECH.replace_all(&cleaned, "$1$3 $2$4");
+    let cleaned = TECH.replace_all(&cleaned, "$1$3 $2$4");
     let cleaned = YEAR.replace_all(&cleaned, " ");
     let trimmed = trim(&cleaned);
     let trimmed = if let Some(m) = LEADING_MMDD.find(trimmed) {
@@ -201,6 +261,7 @@ pub(super) struct Tokens {
     pub explicit_season_ep: bool,
     pub date: Option<String>,
     pub special: Option<String>,
+    pub special_is_en_word_only: bool,
     pub tmdb: Option<i32>,
     pub imdb: Option<String>,
     pub series_hint: bool,
@@ -209,7 +270,10 @@ pub(super) struct Tokens {
 pub(super) fn scan(s: &str) -> Tokens {
     let normalized = s.replace('_', " ");
     let s = normalized.as_str();
-    let tmdb = TMDB.captures(s).and_then(|c| c[1].parse().ok());
+    let tmdb = TMDB
+        .captures(s)
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .and_then(|m| m.as_str().parse().ok());
     let imdb = IMDB.find(s).map(|m| m.as_str().to_ascii_lowercase());
     let s = TMDB.replace_all(s, " ");
     let s = IMDB.replace_all(&s, " ");
@@ -238,27 +302,45 @@ pub(super) fn scan(s: &str) -> Tokens {
     } else {
         s
     };
-    let s = BRACKET_NOISE.replace_all(&s, " ");
     let series_hint = SERIES_HINT.is_match(&s);
+    let s = BRACKET_NOISE.replace_all(&s, |c: &regex::Captures| {
+        if PAIR.is_match(&c[0]) {
+            c[0].to_owned()
+        } else {
+            " ".to_owned()
+        }
+    });
+    let s = PAREN_NOISE.replace_all(&s, " ");
+    let s = BRACKET_EP_RANGE.replace_all(&s, " ");
+    let s = if let Some(c) = LEADING_INDEX_BRACKET.captures(s.trim()) {
+        let rest = trim(&c[1]);
+        if !rest.is_empty() && rest.chars().any(char::is_alphabetic) {
+            c[1].to_owned()
+        } else {
+            s.into_owned()
+        }
+    } else {
+        s.into_owned()
+    };
     let s = SERIES_HINT.replace_all(&s, " ");
-    // 保留前后边界字符（$1 / $2），避免吃掉紧邻的年份末位数字（如 `倚天屠龙记1994H265` 中的 `4`）
-    let s = TECH.replace_all(&s, "$1 $2");
-    let s = TECH.replace_all(&s, "$1 $2");
+    // 保留前后边界字符，避免吃掉紧邻的年份末位数字（如 `倚天屠龙记1994H265` 中的 `4`），同时避免切裂 `10bit`
+    let s = TECH.replace_all(&s, "$1$3 $2$4");
+    let s = TECH.replace_all(&s, "$1$3 $2$4");
     let pair_cap = PAIR.captures(&s).and_then(|c| {
-        let (sv, ev) = if let (Some(a), Some(b)) = (c.get(2), c.get(3)) {
-            (a.as_str(), b.as_str())
+        let (sv, ev, max_season) = if let (Some(a), Some(b)) = (c.get(2), c.get(3)) {
+            (a.as_str(), b.as_str(), 80)
         } else if let (Some(a), Some(b)) = (c.get(5), c.get(6)) {
-            (a.as_str(), b.as_str())
+            (a.as_str(), b.as_str(), 50)
         } else if let (Some(a), Some(b)) = (c.get(8), c.get(9)) {
-            (a.as_str(), b.as_str())
+            (a.as_str(), b.as_str(), 50)
         } else if let (Some(a), Some(b)) = (c.get(12), c.get(13)) {
-            (a.as_str(), b.as_str())
+            (a.as_str(), b.as_str(), 50)
         } else {
             return None;
         };
         let sn = number(sv)?;
         let en = number(ev)?;
-        ((0..=50).contains(&sn) && (1..=2000).contains(&en)).then_some((sn, en))
+        ((0..=max_season).contains(&sn) && (1..=5000).contains(&en)).then_some((sn, en))
     });
     let mut season = pair_cap.map(|(sn, _)| sn);
     let mut episode = pair_cap.map(|(_, en)| en);
@@ -278,13 +360,13 @@ pub(super) fn scan(s: &str) -> Tokens {
         EP.captures_iter(&s).find_map(|c| {
             if let Some(m) = c.get(3) {
                 let n = number(m.as_str())?;
-                return ((1..=2000).contains(&n) && !(1900..=2099).contains(&n)).then_some(n);
+                return ((1..=5000).contains(&n) && !(1900..=2099).contains(&n)).then_some(n);
             }
-            [1, 5, 7]
+            [1, 5, 7, 9]
                 .into_iter()
                 .filter_map(|idx| c.get(idx))
                 .find_map(|m| number(m.as_str()))
-                .filter(|&n| (1..=2000).contains(&n))
+                .filter(|&n| (1..=5000).contains(&n))
         })
     });
     let has_explicit_ep = had_explicit_ep || episode.is_some();
@@ -294,8 +376,12 @@ pub(super) fn scan(s: &str) -> Tokens {
                 return c[0].to_owned();
             }
         }
-        let pre = c.get(4).map_or("", |m| m.as_str());
-        let post = c.get(2).or_else(|| c.get(6)).map_or("", |m| m.as_str());
+        let pre = c.get(4).or_else(|| c.get(8)).map_or("", |m| m.as_str());
+        let post = c
+            .get(2)
+            .or_else(|| c.get(6))
+            .or_else(|| c.get(10))
+            .map_or("", |m| m.as_str());
         format!("{pre} {post}")
     });
     let mut part_only_episode = false;
@@ -352,24 +438,35 @@ pub(super) fn scan(s: &str) -> Tokens {
     let s_for_special = DISC_EXTRA_DESC.replace_all(&s, " ");
     let special_hit = SPECIAL.is_match(&s_for_special)
         || (!has_explicit_ep && OP_ED_SPECIAL.is_match(&s_for_special));
+    let has_cn_or_code_special = s_for_special.contains("加更")
+        || s_for_special.contains("纯享")
+        || s_for_special.contains("直拍")
+        || s_for_special.contains("未播")
+        || s_for_special.contains("先导")
+        || s_for_special.contains("彩蛋")
+        || s_for_special.contains("番外")
+        || s_for_special.contains("特别篇")
+        || s_for_special.contains("花絮")
+        || s_for_special.contains("幕后")
+        || SPECIAL_NUM.is_match(&s_for_special)
+        || OP_ED_SPECIAL.is_match(&s_for_special)
+        || s_for_special
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w.to_ascii_lowercase().as_str(), "sp" | "ova" | "oad" | "specials"));
+    let special_is_en_word_only = special_hit && !has_cn_or_code_special;
     // 已明确标注正片季集号（如 S01E01 / S08E01）或含连续集号但仅触发英文 Special/特别，绝不强行打入 S00
     let special = if special_hit && !explicit_season_ep {
-        let only_title_special = has_explicit_ep
-            && !s_for_special.contains("加更")
-            && !s_for_special.contains("纯享")
-            && !s_for_special.contains("直拍")
-            && !s_for_special.contains("未播")
-            && !s_for_special.contains("先导")
-            && !s_for_special.contains("彩蛋")
-            && !s_for_special.contains("番外")
-            && !s_for_special.contains("特别篇")
-            && !s_for_special.contains("花絮")
-            && !s_for_special.contains("幕后")
-            && !OP_ED_SPECIAL.is_match(&s_for_special);
+        let only_title_special = has_explicit_ep && !has_cn_or_code_special;
         (!only_title_special).then(|| trim(&s).replace(['.', '_'], " "))
     } else {
         None
     };
+    if special.is_some() && episode.is_none() {
+        episode = SPECIAL_NUM
+            .captures(&s_for_special)
+            .and_then(|c| number(&c[1]))
+            .filter(|&n| (1..=999).contains(&n));
+    }
     let mut title = s.trim();
     let mut year = None;
     let valid_years: Vec<_> = YEAR
@@ -377,7 +474,18 @@ pub(super) fn scan(s: &str) -> Tokens {
         .filter_map(|c| {
             let m = c.get(1)?;
             let y = number(m.as_str())?;
-            (1895..=2028).contains(&y).then_some((m, y))
+            if !(1895..=2028).contains(&y) {
+                return None;
+            }
+            // 保护中文片名内嵌「YYYY年+汉字」（如 `致1999年的自己`、`2012年维也纳新年音乐会`）
+            let rest = &title[m.end()..];
+            let is_embedded_cn_year = rest.strip_prefix('年').is_some_and(|after_nian| {
+                after_nian
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+            });
+            (!is_embedded_cn_year).then_some((m, y))
         })
         .collect();
     if let Some(&(m, y)) = valid_years.last() {
@@ -408,8 +516,16 @@ pub(super) fn scan(s: &str) -> Tokens {
         let head = normalized[..m.start()].trim();
         let tail = &normalized[m.start()..];
         let has_space_before_dash = tail.starts_with(char::is_whitespace);
-        if (has_space_before_dash && head.chars().count() >= 2)
-            || (head.contains(' ') && head.chars().count() >= 4)
+        let single_letter_prefix = !has_space_before_dash
+            && head
+                .rsplit_once(' ')
+                .map_or(head, |(_, last)| last)
+                .chars()
+                .count()
+                == 1;
+        if !single_letter_prefix
+            && ((has_space_before_dash && head.chars().count() >= 2)
+                || (head.contains(' ') && head.chars().count() >= 4))
         {
             head.to_owned()
         } else {
@@ -450,6 +566,7 @@ pub(super) fn scan(s: &str) -> Tokens {
         explicit_season_ep,
         date,
         special,
+        special_is_en_word_only,
         tmdb,
         imdb,
         series_hint,

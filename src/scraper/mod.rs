@@ -1,5 +1,8 @@
 pub mod bangumi;
+pub mod browse_tree;
+pub mod catalog_matcher;
 pub mod douban;
+pub mod llm;
 pub mod resolver;
 pub mod tmdb;
 
@@ -119,6 +122,7 @@ async fn invalidate_work_image_meta(
 struct PendingFolderRow {
     id: i64,
     root_dir: String,
+    raw_folder_name: String,
     inferred_media_type: String,
     category: String,
     parsed_tmdb_id: Option<i32>,
@@ -126,6 +130,7 @@ struct PendingFolderRow {
     en_title: Option<String>,
     clean_title: String,
     year: Option<i32>,
+    parse_confidence: i16,
     retry_count: i16,
     scrape_state: String,
     work_id: Option<i64>,
@@ -177,6 +182,7 @@ pub struct ScrapeRuntime {
     current_item: std::sync::Mutex<Option<String>>,
     history: std::sync::Mutex<VecDeque<ScrapeTaskRecord>>,
     wake: Notify,
+    pub llm_throttle: llm::LlmThrottle,
 }
 
 pub struct ScrapeSnapshot {
@@ -598,6 +604,23 @@ pub fn spawn_scrape_worker(
                 },
             };
             let Some((task, priority)) = next_task else {
+                // Tier 3 自动批量 LLM 兜底：当主队列排空且开启自动刮削与 LLM 开关时，按节流策略处理一批未命中长尾目录
+                let cfg_now = state.config.load();
+                if cfg_now.scraper_llm_enabled
+                    && cfg_now.scraper_auto_background
+                    && !state.scraper.runtime.is_auto_suppressed()
+                {
+                    match llm::run_llm_batch_once(&state, true).await {
+                        Ok(report) if report.eligible_requeued > 0 => {
+                            poll_delay = Duration::from_millis(200);
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            debug!("后台 LLM 批量兜底跳过或失败: {e:#}");
+                        }
+                    }
+                }
                 state.scraper.runtime.set_current_item(None);
                 state.scraper.runtime.clear_idle_counters_if_done();
                 // 队列为空时进入 10 分钟低功耗休眠，新同步/手动触发/P0 请求会通过 wake 或 priority_rx 立即唤醒
@@ -1035,7 +1058,7 @@ async fn scrape_single_folder_inner(
 ) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
     let row: Option<PendingFolderRow> = sqlx::query_as(
-        "SELECT id, root_dir, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, en_title, clean_title, year::int AS year, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
+        "SELECT id, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
     )
     .bind(folder_id)
     .fetch_optional(&state.db)
@@ -1165,37 +1188,58 @@ async fn scrape_single_folder_inner(
         .await?;
         if let Some((cached_year,)) = cached {
             let cfg = state.config.load();
-            let auto_local = cfg.scraper_no_match_policy == "auto_local"
-                || cfg
-                    .scraper_auto_local_categories
-                    .split(',')
-                    .any(|cat| cat.trim() == folder.category.as_str());
-            if auto_local {
-                resolver::convert_local(state, folder.id, false).await?;
-            } else {
-                sqlx::query(
-                    "UPDATE sync_folders SET scrape_state='no_match', conflict_reason=NULL,conflict_kind=0,
-                     retry_count=0, next_retry_at=NULL, updated_at=NOW()
-                     WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
-                )
-                .bind(folder.id)
-                .execute(&state.db)
-                .await?;
-                invalidate_admin_stats(state);
+            let llm_cached = llm::load_llm_cache(
+                &state.db,
+                &folder.root_dir,
+                &folder.raw_folder_name,
+                effective_type,
+            )
+            .await
+            .ok()
+            .flatten();
+            // 若已有 LLM 缓存且判定 eligible=true，说明待二次校验，不能被旧 no_match 缓存短路
+            if !llm_cached.as_ref().is_some_and(|p| p.eligible) {
+                let auto_local = cfg.scraper_no_match_policy == "auto_local"
+                    || cfg
+                        .scraper_auto_local_categories
+                        .split(',')
+                        .any(|cat| cat.trim() == folder.category.as_str());
+                let browse_folder = cfg.scraper_no_match_policy == "browse_folder"
+                    && (!cfg.scraper_llm_enabled || llm_cached.is_some());
+                if browse_folder {
+                    resolver::convert_browse_folder(state, folder.id).await?;
+                } else if auto_local {
+                    resolver::convert_local(state, folder.id, false).await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE sync_folders SET scrape_state='no_match', conflict_reason=NULL,conflict_kind=0,
+                         retry_count=0, next_retry_at=NULL, updated_at=NOW()
+                         WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
+                    )
+                    .bind(folder.id)
+                    .execute(&state.db)
+                    .await?;
+                    invalidate_admin_stats(state);
+                }
+                debug!(
+                    "命中 no_match 缓存，跳过外部请求 folder_id={} cached_year={cached_year:?}",
+                    folder.id
+                );
+                return Ok(());
             }
-            debug!(
-                "命中 no_match 缓存，跳过外部请求 folder_id={} cached_year={cached_year:?}",
-                folder.id
-            );
-            return Ok(());
         }
     }
 
     match resolve_folder(state, &folder, effective_type, is_generic_title, ep_count, max_season).await {
-        Ok(ResolvedFolder::Work { id: work_id, source, category, is_tv }) => {
+        Ok(ResolvedFolder::Work { id: work_id, source, category, is_tv, match_tier }) => {
             let mut tx = state.db.begin().await?;
             resolver::attach(&mut tx, folder.id, work_id,
                 if source == "local" { "local_verified" } else { "verified" }, false, None).await?;
+            sqlx::query("UPDATE sync_folders SET match_tier = $1 WHERE id = $2")
+                .bind(match_tier)
+                .bind(folder.id)
+                .execute(&mut *tx)
+                .await?;
             if source != "tmdb" && is_tv {
                 resolver::seed_local_episodes(&mut tx, work_id, folder.id).await?;
             }
@@ -1234,10 +1278,32 @@ async fn scrape_single_folder_inner(
                 }
             }
         }
-        Ok(ResolvedFolder::External(detail)) => {
+        Ok(ResolvedFolder::External { detail, match_tier }) => {
             let id = resolver::store_detail(state, folder.id, &folder.category, detail, false, false).await?;
+            let _ = sqlx::query("UPDATE sync_folders SET match_tier = $1 WHERE id = $2")
+                .bind(match_tier)
+                .bind(folder.id)
+                .execute(&state.db)
+                .await;
             invalidate_admin_stats(state);
             broadcast_verified_work(state, id, &folder.category);
+        }
+        Ok(ResolvedFolder::LlmIneligible) => {
+            let cfg = state.config.load();
+            if cfg.scraper_no_match_policy == "browse_folder" {
+                resolver::convert_browse_folder(state, folder.id).await?;
+            } else {
+                let mut tx = state.db.begin().await?;
+                let previous_work = resolver::lock_folder(&mut tx, folder.id).await?;
+                sqlx::query(
+                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',match_tier=4,conflict_reason=NULL,conflict_kind=0,
+                     retry_count=0,next_retry_at=NULL,updated_at=NOW()
+                     WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
+                ).bind(folder.id).execute(&mut *tx).await?;
+                resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
+                tx.commit().await?;
+                invalidate_admin_stats(state);
+            }
         }
         Ok(ResolvedFolder::NoMatch) => {
             let mut tx = state.db.begin().await?;
@@ -1247,9 +1313,27 @@ async fn scrape_single_folder_inner(
                  ON CONFLICT (cache_kind,lookup_key,media_type) DO UPDATE SET updated_at=NOW()",
             ).bind(no_match_key(&folder)).bind(effective_type).bind(folder.year).execute(&mut *tx).await?;
             let cfg = state.config.load();
+            let has_llm_cache = if cfg.scraper_llm_enabled {
+                llm::load_llm_cache(
+                    &state.db,
+                    &folder.root_dir,
+                    &folder.raw_folder_name,
+                    effective_type,
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            } else {
+                true
+            };
+            let browse_folder = cfg.scraper_no_match_policy == "browse_folder" && has_llm_cache;
             let auto_local = cfg.scraper_no_match_policy == "auto_local"
                 || cfg.scraper_auto_local_categories.split(',').any(|cat| cat.trim() == folder.category.as_str());
-            if auto_local {
+            if browse_folder {
+                tx.commit().await?;
+                resolver::convert_browse_folder(state, folder.id).await?;
+            } else if auto_local {
                 tx.commit().await?;
                 resolver::convert_local(state, folder.id, false).await?;
             } else {
@@ -1303,9 +1387,23 @@ fn no_match_key(folder: &PendingFolderRow) -> String {
 }
 
 enum ResolvedFolder {
-    Work { id: i64, source: String, category: String, is_tv: bool },
-    External(resolver::ExternalDetail),
+    Work { id: i64, source: String, category: String, is_tv: bool, match_tier: i16 },
+    External { detail: resolver::ExternalDetail, match_tier: i16 },
+    LlmIneligible,
     NoMatch,
+}
+
+impl ResolvedFolder {
+    fn with_tier(self, tier: i16) -> Self {
+        match self {
+            Self::Work { id, source, category, is_tv, .. } => {
+                Self::Work { id, source, category, is_tv, match_tier: tier }
+            }
+            Self::External { detail, .. } => Self::External { detail, match_tier: tier },
+            Self::LlmIneligible => Self::LlmIneligible,
+            Self::NoMatch => Self::NoMatch,
+        }
+    }
 }
 
 #[derive(Clone, sqlx::FromRow)]
@@ -1321,7 +1419,11 @@ struct IndexedWork {
 impl IndexedWork {
     fn into_resolution(self, media_type: &str) -> ResolvedFolder {
         ResolvedFolder::Work {
-            id: self.id, source: self.metadata_source, category: self.category, is_tv: media_type == "tv",
+            id: self.id,
+            source: self.metadata_source,
+            category: self.category,
+            is_tv: media_type == "tv",
+            match_tier: 1,
         }
     }
 }
@@ -1479,8 +1581,20 @@ async fn resolve_folder(
         if let Some(candidate) = find_imdb(state, folder.parsed_imdb_id.as_deref(), kind).await? {
             if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? { return Ok(work); }
         }
+        // Tier 2 前置路由：低置信度脏目录先查离线权威片名词典，避免拿脏串浪费 TMDB API 配额
+        if !generic && folder.parse_confidence <= 1 {
+            if let Some(work) = try_catalog_reverse_match(state, folder, kind, has_tmdb).await? {
+                return Ok(work);
+            }
+        }
         if !generic {
             if let Some(work) = search_tmdb_titles(state, &titles, folder.year, kind).await? { return Ok(work); }
+        }
+        // Tier 2 后置兜底：高置信度直查未命中时，再用离线权威词典反扫原始目录名
+        if !generic && folder.parse_confidence > 1 {
+            if let Some(work) = try_catalog_reverse_match(state, folder, kind, has_tmdb).await? {
+                return Ok(work);
+            }
         }
     }
     if generic { return Ok(ResolvedFolder::NoMatch); }
@@ -1504,11 +1618,126 @@ async fn resolve_folder(
                         return Ok(work);
                     }
                 }
-                return Ok(ResolvedFolder::External(detail));
+                return Ok(ResolvedFolder::External { detail, match_tier: 1 });
             }
         }
     }
+
+    // Tier 3：消费已缓存的 LLM 长尾语义解析结果（LLM 永不直接定 ID，必须经过 TMDB/库内严格校验）
+    if let Some(parsed) = llm::load_llm_cache(
+        &state.db,
+        &folder.root_dir,
+        &folder.raw_folder_name,
+        kind,
+    )
+    .await?
+    {
+        if !parsed.eligible {
+            return Ok(ResolvedFolder::LlmIneligible);
+        }
+        let llm_kind = if ep_count > 1 || max_season > 0 {
+            "tv"
+        } else {
+            parsed.media_type.as_str()
+        };
+        let mut llm_titles: Vec<&str> = Vec::new();
+        if let Some(zh) = parsed.title_zh.as_deref() {
+            llm_titles.push(zh);
+        }
+        if let Some(en) = parsed.title_en.as_deref() {
+            if !llm_titles.contains(&en) {
+                llm_titles.push(en);
+            }
+        }
+        let llm_year = parsed.year.or(folder.year);
+        if !llm_titles.is_empty() {
+            for t in &llm_titles {
+                let works = reusable_by_title(state, llm_kind, llm_year, t).await?;
+                if works.len() == 1 {
+                    return Ok(works[0].clone().into_resolution(llm_kind).with_tier(3));
+                }
+            }
+            if has_tmdb {
+                if let Some(work) = search_tmdb_titles(state, &llm_titles, llm_year, llm_kind).await? {
+                    return Ok(work.with_tier(3));
+                }
+            }
+        }
+    }
+
     Ok(ResolvedFolder::NoMatch)
+}
+
+async fn try_catalog_reverse_match(
+    state: &AppState,
+    folder: &PendingFolderRow,
+    kind: &str,
+    has_tmdb: bool,
+) -> Result<Option<ResolvedFolder>> {
+    if !state.config.load().scraper_enable_catalog_reverse_match {
+        return Ok(None);
+    }
+    let sample_file: Option<String> = sqlx::query_scalar(
+        "SELECT file_name FROM sync_files WHERE folder_id = $1 ORDER BY id ASC LIMIT 1",
+    )
+    .bind(folder.id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(hit) = catalog_matcher::match_catalog_in_db(
+        &state.db,
+        kind,
+        &folder.raw_folder_name,
+        &folder.clean_title,
+        folder.year,
+        sample_file.as_deref(),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    debug!(
+        "📚 [Tier2-Catalog] folder_id={} 命中离线词典: source={} title=「{}」 year={:?} tmdb={:?} imdb={:?}",
+        folder.id, hit.source, hit.title, hit.year, hit.tmdb_id, hit.imdb_id
+    );
+
+    if let Some(tid) = hit.tmdb_id {
+        if let Some(work) = reusable_by_tmdb(state, kind, tid).await? {
+            if !folder.year.zip(work.year).is_some_and(|(a, b)| a.abs_diff(b) > 2) {
+                return Ok(Some(work.into_resolution(kind).with_tier(2)));
+            }
+        }
+        if has_tmdb {
+            match state.fetch_tmdb_by_id(tid, kind).await {
+                Ok(meta)
+                    if !folder
+                        .year
+                        .zip(meta.year)
+                        .is_some_and(|(a, b)| a.abs_diff(b) > 2) =>
+                {
+                    return Ok(Some(persist_tmdb(state, meta).await?.with_tier(2)));
+                }
+                Ok(_) => {}
+                Err(e) if tmdb_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    if has_tmdb {
+        if let Some(candidate) = find_imdb(state, hit.imdb_id.as_deref(), kind).await? {
+            if let Some(work) = resolve_tmdb_candidate(state, &candidate).await? {
+                return Ok(Some(work.with_tier(2)));
+            }
+        }
+        if let Some(work) =
+            search_tmdb_titles(state, &[hit.title.as_str()], hit.year.or(folder.year), kind).await?
+        {
+            return Ok(Some(work.with_tier(2)));
+        }
+    }
+    Ok(None)
 }
 
 fn tmdb_not_found(error: &anyhow::Error) -> bool {
@@ -1585,7 +1814,13 @@ async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::External
 
 async fn persist_tmdb(state: &AppState, meta: ScrapedMetadata) -> Result<ResolvedFolder> {
     let id = upsert_media_work(state, &meta, WorkUpsertMode::MetadataRefreshOnly).await?;
-    Ok(ResolvedFolder::Work { id, source: "tmdb".into(), category: meta.category, is_tv: meta.media_type == "tv" })
+    Ok(ResolvedFolder::Work {
+        id,
+        source: "tmdb".into(),
+        category: meta.category,
+        is_tv: meta.media_type == "tv",
+        match_tier: 1,
+    })
 }
 
 /// 刷新正式作品（扩展元数据 + 剧集季/分集）
@@ -2090,6 +2325,7 @@ pub async fn promote_folder_manually(
         let mut tx = state.db.begin().await?;
         resolver::attach(&mut tx, folder_id, work_id, "verified", true, Some(tid)).await?;
         tx.commit().await?;
+        state.caches.browse_node_cache.invalidate_all();
         broadcast_verified_work(state, work_id, &meta.category);
 
         invalidate_admin_stats(state);

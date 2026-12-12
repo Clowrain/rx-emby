@@ -77,20 +77,31 @@ async fn validate_config_update(key: &str, value: &str) -> Result<(), String> {
         "sync.special_mode" if !matches!(value, "season0" | "filter") => {
             return Err("sync.special_mode 必须为 season0 或 filter".into());
         }
-        "scraper.no_match_policy" if !matches!(value, "archive" | "auto_local") => {
-            return Err("scraper.no_match_policy 必须为 archive 或 auto_local".into());
+        "scraper.no_match_policy"
+            if !matches!(value, "archive" | "auto_local" | "browse_folder") =>
+        {
+            return Err(
+                "scraper.no_match_policy 必须为 archive、auto_local 或 browse_folder".into(),
+            );
+        }
+        "scraper.llm_reasoning_effort"
+            if !matches!(value.trim().to_ascii_lowercase().as_str(), "" | "none" | "low" | "medium") =>
+        {
+            return Err("scraper.llm_reasoning_effort 必须为空或 none / low / medium".into());
         }
         _ => {}
     }
     let url_scheme = match key {
-        "tmdb.api_base_url" | "tmdb.image_base_url" | "alist.base_url" => {
+        "tmdb.api_base_url" | "tmdb.image_base_url" | "alist.base_url" | "scraper.llm_api_base_url" => {
             Some(&["http", "https"][..])
         }
         "tmdb.proxy_url" => Some(&["http", "https", "socks5", "socks5h"][..]),
         _ => None,
     };
     if let Some(schemes) = url_scheme {
-        if value.trim().is_empty() && key == "alist.base_url" {
+        if value.trim().is_empty()
+            && matches!(key, "alist.base_url" | "scraper.llm_api_base_url")
+        {
             return Ok(());
         }
         let url = reqwest::Url::parse(value).map_err(|_| format!("配置 {} 必须是有效 URL", key))?;

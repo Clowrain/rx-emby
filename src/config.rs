@@ -84,6 +84,15 @@ pub struct ScraperSection {
     pub douban_min_interval_ms: u64,
     pub no_match_policy: String,
     pub auto_local_categories: String,
+    pub enable_catalog_reverse_match: bool,
+    pub llm_enabled: bool,
+    pub llm_api_base_url: String,
+    pub llm_api_key: String,
+    pub llm_model: String,
+    pub llm_reasoning_effort: String,
+    pub llm_batch_size: usize,
+    pub llm_min_interval_sec: u64,
+    pub llm_daily_limit: u32,
 }
 
 impl Default for ScraperSection {
@@ -96,6 +105,15 @@ impl Default for ScraperSection {
             douban_min_interval_ms: 2000,
             no_match_policy: "archive".to_string(),
             auto_local_categories: "纪录片,综艺".to_string(),
+            enable_catalog_reverse_match: true,
+            llm_enabled: false,
+            llm_api_base_url: String::new(),
+            llm_api_key: String::new(),
+            llm_model: String::new(),
+            llm_reasoning_effort: String::new(),
+            llm_batch_size: 60,
+            llm_min_interval_sec: 30,
+            llm_daily_limit: 800,
         }
     }
 }
@@ -194,6 +212,15 @@ pub struct DynamicConfig {
     pub scraper_douban_min_interval_ms: u64,
     pub scraper_no_match_policy: String,
     pub scraper_auto_local_categories: String,
+    pub scraper_enable_catalog_reverse_match: bool,
+    pub scraper_llm_enabled: bool,
+    pub scraper_llm_api_base_url: String,
+    pub scraper_llm_api_key: String,
+    pub scraper_llm_model: String,
+    pub scraper_llm_reasoning_effort: String,
+    pub scraper_llm_batch_size: usize,
+    pub scraper_llm_min_interval_sec: u64,
+    pub scraper_llm_daily_limit: u32,
 
     // AList 配置
     pub alist_base_url: String,
@@ -266,6 +293,15 @@ impl BootstrapFileConfig {
         env_parse("SCRAPER_DOUBAN_MIN_INTERVAL_MS", &mut self.scraper.douban_min_interval_ms);
         env_str("SCRAPER_NO_MATCH_POLICY", &mut self.scraper.no_match_policy);
         env_str("SCRAPER_AUTO_LOCAL_CATEGORIES", &mut self.scraper.auto_local_categories);
+        env_parse("SCRAPER_ENABLE_CATALOG_REVERSE_MATCH", &mut self.scraper.enable_catalog_reverse_match);
+        env_parse("SCRAPER_LLM_ENABLED", &mut self.scraper.llm_enabled);
+        env_str("SCRAPER_LLM_API_BASE_URL", &mut self.scraper.llm_api_base_url);
+        env_str("SCRAPER_LLM_API_KEY", &mut self.scraper.llm_api_key);
+        env_str("SCRAPER_LLM_MODEL", &mut self.scraper.llm_model);
+        env_str("SCRAPER_LLM_REASONING_EFFORT", &mut self.scraper.llm_reasoning_effort);
+        env_parse("SCRAPER_LLM_BATCH_SIZE", &mut self.scraper.llm_batch_size);
+        env_parse("SCRAPER_LLM_MIN_INTERVAL_SEC", &mut self.scraper.llm_min_interval_sec);
+        env_parse("SCRAPER_LLM_DAILY_LIMIT", &mut self.scraper.llm_daily_limit);
 
         // [alist]
         env_str("ALIST_BASE_URL", &mut self.alist.base_url);
@@ -325,6 +361,15 @@ impl BootstrapFileConfig {
             scraper_douban_min_interval_ms: self.scraper.douban_min_interval_ms,
             scraper_no_match_policy: self.scraper.no_match_policy,
             scraper_auto_local_categories: self.scraper.auto_local_categories,
+            scraper_enable_catalog_reverse_match: self.scraper.enable_catalog_reverse_match,
+            scraper_llm_enabled: self.scraper.llm_enabled,
+            scraper_llm_api_base_url: self.scraper.llm_api_base_url.trim_end_matches('/').to_string(),
+            scraper_llm_api_key: self.scraper.llm_api_key,
+            scraper_llm_model: self.scraper.llm_model,
+            scraper_llm_reasoning_effort: self.scraper.llm_reasoning_effort,
+            scraper_llm_batch_size: self.scraper.llm_batch_size.clamp(10, 100),
+            scraper_llm_min_interval_sec: self.scraper.llm_min_interval_sec,
+            scraper_llm_daily_limit: self.scraper.llm_daily_limit,
             alist_base_url: self.alist.base_url.trim_end_matches('/').to_string(),
             alist_username: self.alist.username,
             alist_password: self.alist.password,
@@ -530,7 +575,7 @@ impl DynamicConfig {
             "scraper.no_match_policy",
             self.scraper_no_match_policy,
             "string",
-            "无匹配策略：archive 或 auto_local",
+            "无匹配策略：archive、auto_local 或 browse_folder",
             |s: &str| Ok::<_, ()>(s.to_string())
         );
         merge_field!(
@@ -539,6 +584,69 @@ impl DynamicConfig {
             "string",
             "允许自动创建本地作品的分类",
             |s: &str| Ok::<_, ()>(s.to_string())
+        );
+        merge_field!(
+            "scraper.enable_catalog_reverse_match",
+            self.scraper_enable_catalog_reverse_match,
+            "bool",
+            "启用外部离线词典反向匹配（Tier 2）",
+            |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "scraper.llm_enabled",
+            self.scraper_llm_enabled,
+            "bool",
+            "启用 LLM 批量长尾语义解析（Tier 3）",
+            |s: &str| s.parse::<bool>()
+        );
+        merge_field!(
+            "scraper.llm_api_base_url",
+            self.scraper_llm_api_base_url,
+            "string",
+            "LLM OpenAI 兼容 API 基础地址（如 CPAMC /v1）",
+            |s: &str| Ok::<_, ()>(s.trim().trim_end_matches('/').to_string())
+        );
+        merge_field!(
+            "scraper.llm_api_key",
+            self.scraper_llm_api_key,
+            "secret",
+            "LLM API Key",
+            |s: &str| Ok::<_, ()>(s.trim().to_string())
+        );
+        merge_field!(
+            "scraper.llm_model",
+            self.scraper_llm_model,
+            "string",
+            "LLM 模型名称（如 gpt-6-luna / gpt-5-mini）",
+            |s: &str| Ok::<_, ()>(s.trim().to_string())
+        );
+        merge_field!(
+            "scraper.llm_reasoning_effort",
+            self.scraper_llm_reasoning_effort,
+            "string",
+            "LLM 思考强度（留空不传，可选 none / low / medium）",
+            |s: &str| Ok::<_, ()>(s.trim().to_ascii_lowercase())
+        );
+        merge_field!(
+            "scraper.llm_batch_size",
+            self.scraper_llm_batch_size,
+            "int",
+            "LLM 单批提交目录数（10-100，推荐 60）",
+            |s: &str| s.parse::<usize>().map(|v| v.clamp(10, 100))
+        );
+        merge_field!(
+            "scraper.llm_min_interval_sec",
+            self.scraper_llm_min_interval_sec,
+            "int",
+            "LLM 两次批量调用最小冷却秒数（防挤占日常额度）",
+            |s: &str| s.parse::<u64>()
+        );
+        merge_field!(
+            "scraper.llm_daily_limit",
+            self.scraper_llm_daily_limit,
+            "int",
+            "LLM 每日最大处理目录数（0 为不限）",
+            |s: &str| s.parse::<u32>()
         );
 
         merge_field!(

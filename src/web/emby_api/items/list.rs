@@ -104,6 +104,37 @@ pub(super) async fn get_user_items_with_default_sort(
         .await;
     }
 
+    // Tier 4（方案 4B）：按预计算 browse_nodes 分层懒加载网盘物理目录树（O(1) 索引 + Moka 缓存）
+    if let Some(parent) = q
+        .parent_id
+        .as_deref()
+        .filter(|p| *p == "lib_folders" || p.starts_with("bdir_"))
+    {
+        let parent_node_id = if parent == "lib_folders" {
+            0i64
+        } else {
+            parent
+                .strip_prefix("bdir_")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "无效的目录节点 ID".to_string()))?
+        };
+        let search = q
+            .search_term
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return list_browse_nodes_emby(
+            state,
+            &cfg.server_id,
+            parent_node_id,
+            offset,
+            limit,
+            search.as_deref(),
+        )
+        .await;
+    }
+
     let merge_discovery = discovery_merge_allowed(q);
 
     // 1. 解析 Filters 参数（如 IsFavorite, IsResumable, IsPlayed, IsUnplayed）
@@ -913,6 +944,149 @@ fn build_emby_order_clause(
     }
     clauses.push(format!("id {}", tie_dir));
     (clauses.join(", "), user_uses)
+}
+
+async fn list_browse_nodes_emby(
+    state: &AppState,
+    server_id: &str,
+    parent_node_id: i64,
+    offset: i64,
+    limit: i64,
+    search_term: Option<&str>,
+) -> Result<Value, (StatusCode, String)> {
+    let cache_key = format!(
+        "emby:{parent_node_id}:{offset}:{limit}:{}",
+        search_term.unwrap_or("")
+    );
+    let server_id_owned = server_id.to_string();
+    let search_owned = search_term.map(str::to_string);
+    let db = state.db.clone();
+
+    state
+        .caches
+        .browse_node_cache
+        .try_get_with(cache_key, async move {
+            let (total, rows): (i64, Vec<crate::scraper::browse_tree::BrowseNodeRow>) =
+                if let Some(ref q) = search_owned {
+                    let pattern = format!("%{q}%");
+                    let total: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM browse_nodes WHERE parent_id = $1 AND name ILIKE $2",
+                    )
+                    .bind(parent_node_id)
+                    .bind(&pattern)
+                    .fetch_one(&db)
+                    .await?;
+                    let rows: Vec<crate::scraper::browse_tree::BrowseNodeRow> = sqlx::query_as(
+                        "SELECT node_id, parent_id, node_kind, name, full_path, folder_id, work_id, child_dir_count, file_count
+                         FROM browse_nodes
+                         WHERE parent_id = $1 AND name ILIKE $2
+                         ORDER BY node_kind ASC, name ASC
+                         LIMIT $3 OFFSET $4",
+                    )
+                    .bind(parent_node_id)
+                    .bind(&pattern)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&db)
+                    .await?;
+                    (total, rows)
+                } else {
+                    let total: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM browse_nodes WHERE parent_id = $1")
+                            .bind(parent_node_id)
+                            .fetch_one(&db)
+                            .await?;
+                    let rows: Vec<crate::scraper::browse_tree::BrowseNodeRow> = sqlx::query_as(
+                        "SELECT node_id, parent_id, node_kind, name, full_path, folder_id, work_id, child_dir_count, file_count
+                         FROM browse_nodes
+                         WHERE parent_id = $1
+                         ORDER BY node_kind ASC, name ASC
+                         LIMIT $2 OFFSET $3",
+                    )
+                    .bind(parent_node_id)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&db)
+                    .await?;
+                    (total, rows)
+                };
+
+            let work_ids: Vec<i64> = rows
+                .iter()
+                .filter(|r| r.node_kind == 1)
+                .filter_map(|r| r.work_id)
+                .collect();
+            let work_map: HashMap<i64, (String, String, Option<i32>)> = if work_ids.is_empty() {
+                HashMap::new()
+            } else {
+                let wrows: Vec<(i64, String, String, Option<i32>)> = sqlx::query_as(
+                    "SELECT id, media_type, title, year FROM media_works WHERE id = ANY($1)",
+                )
+                .bind(&work_ids)
+                .fetch_all(&db)
+                .await?;
+                wrows
+                    .into_iter()
+                    .map(|(id, mt, title, year)| (id, (mt, title, year)))
+                    .collect()
+            };
+
+            let mut items = Vec::with_capacity(rows.len());
+            for node in rows {
+                if node.node_kind == 0 {
+                    items.push(json!({
+                        "Id": format!("bdir_{}", node.node_id),
+                        "Name": node.name,
+                        "ServerId": server_id_owned,
+                        "Type": "Folder",
+                        "IsFolder": true,
+                        "ChildCount": node.child_dir_count,
+                        "Overview": format!("{} 个视频文件", node.file_count),
+                        "UserData": {
+                            "PlaybackPositionTicks": 0,
+                            "PlayCount": 0,
+                            "IsFavorite": false,
+                            "Played": false
+                        }
+                    }));
+                } else if let Some(wid) = node.work_id {
+                    let (media_type, title, year) = work_map
+                        .get(&wid)
+                        .cloned()
+                        .unwrap_or_else(|| ("movie".to_string(), node.name.clone(), None));
+                    let is_tv = media_type == "tv";
+                    let mut obj = json!({
+                        "Id": format!("work_{wid}"),
+                        "Name": title,
+                        "ServerId": server_id_owned,
+                        "Type": if is_tv { "Series" } else { "Movie" },
+                        "IsFolder": is_tv,
+                        "Overview": format!("物理目录：{}（{} 个文件）", node.full_path, node.file_count),
+                        "UserData": {
+                            "PlaybackPositionTicks": 0,
+                            "PlayCount": 0,
+                            "IsFavorite": false,
+                            "Played": false
+                        }
+                    });
+                    if !is_tv {
+                        obj["MediaType"] = json!("Video");
+                    }
+                    if let Some(y) = year {
+                        obj["ProductionYear"] = json!(y);
+                    }
+                    items.push(obj);
+                }
+            }
+
+            Ok::<_, sqlx::Error>(json!({
+                "Items": items,
+                "TotalRecordCount": total,
+                "StartIndex": offset
+            }))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[cfg(test)]

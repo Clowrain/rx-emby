@@ -10,6 +10,7 @@ use tower_http::cors::CorsLayer;
 
 mod assets;
 mod auth;
+mod funnel;
 mod media;
 mod recognizer;
 pub(crate) mod smart_view_bundle;
@@ -188,6 +189,23 @@ pub fn router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             post(recognizer::update_exclude_prefix),
         )
         .route("/api/admin/sync/reparse", post(recognizer::reparse_sync))
+        .route("/api/admin/funnel/status", get(funnel::get_funnel_status))
+        .route("/api/admin/llm/models", get(funnel::list_llm_models))
+        .route("/api/admin/llm/dry-run", post(funnel::dry_run_llm))
+        .route("/api/admin/llm/run-batch", post(funnel::run_llm_batch))
+        .route("/api/admin/browse-nodes", get(funnel::list_browse_nodes))
+        .route(
+            "/api/admin/browse-nodes/:id/promote",
+            post(funnel::promote_browse_folder),
+        )
+        .route(
+            "/api/admin/browse-nodes/:id/ignore",
+            post(funnel::ignore_browse_folder),
+        )
+        .route(
+            "/api/admin/browse-nodes/archive-no-match",
+            post(funnel::archive_no_match_to_browse),
+        )
         .route("/api/admin/assets/export", get(assets::export_assets))
         .route(
             "/api/admin/assets/import/preview",

@@ -222,6 +222,51 @@ export const adminApi = {
   cleanupOrphanCache() {
     return requestJson('/api/admin/media/cleanup_orphan_cache', { method: 'POST' })
   },
+  // 1d. 4 级识别漏斗 / 离线词典 / CPAMC LLM / Tier 4 网盘目录树
+  getFunnelStatus() {
+    return requestJson('/api/admin/funnel/status')
+  },
+  listLlmModels() {
+    return requestJson('/api/admin/llm/models')
+  },
+  dryRunLlm(limit = 10) {
+    return requestJson('/api/admin/llm/dry-run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit })
+    })
+  },
+  runLlmBatch() {
+    return requestJson('/api/admin/llm/run-batch', { method: 'POST' })
+  },
+  listBrowseNodes({ parent_id = 0, q = '', offset = 0, limit = 100 } = {}) {
+    const params = new URLSearchParams({
+      parent_id: String(parent_id),
+      offset: String(offset),
+      limit: String(limit)
+    })
+    if (q) params.set('q', q)
+    return requestJson(`/api/admin/browse-nodes?${params.toString()}`)
+  },
+  promoteBrowseFolder(folderId, payload) {
+    return requestJson(`/api/admin/browse-nodes/${folderId}/promote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
+  },
+  ignoreBrowseFolder(folderId) {
+    return requestJson(`/api/admin/browse-nodes/${folderId}/ignore`, {
+      method: 'POST'
+    })
+  },
+  archiveNoMatchToBrowse(limit = 300) {
+    return requestJson('/api/admin/browse-nodes/archive-no-match', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit })
+    })
+  },
   searchExternalScraper({ source, query, year, media_type }) {
     const params = new URLSearchParams({ source: source || '', query: query || '' })
     if (year) params.set('year', String(year))

@@ -1,8 +1,9 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { FolderTree, SlidersHorizontal, Sparkles, FlaskConical } from 'lucide-vue-next'
+import { FolderTree, SlidersHorizontal, Sparkles, FlaskConical, Layers } from 'lucide-vue-next'
 import ConfigGroupPanel from './ConfigGroupPanel.vue'
 import DirectoryPerspectivePanel from './recognizer/DirectoryPerspectivePanel.vue'
+import FunnelAndBrowsePanel from './recognizer/FunnelAndBrowsePanel.vue'
 import RecognizerSandboxPanel from './recognizer/RecognizerSandboxPanel.vue'
 
 defineEmits(['saved'])
@@ -28,11 +29,21 @@ const SOURCE_AND_FALLBACK_KEYS = [
   'scraper.douban_cookie',
   'scraper.douban_min_interval_ms',
   'scraper.no_match_policy',
-  'scraper.auto_local_categories'
+  'scraper.auto_local_categories',
+  'scraper.enable_catalog_reverse_match',
+  'scraper.llm_enabled',
+  'scraper.llm_api_base_url',
+  'scraper.llm_api_key',
+  'scraper.llm_model',
+  'scraper.llm_reasoning_effort',
+  'scraper.llm_batch_size',
+  'scraper.llm_min_interval_sec',
+  'scraper.llm_daily_limit'
 ]
 
 const sections = [
-  { key: 'directories', label: '网盘目录', icon: FolderTree },
+  { key: 'directories', label: '资源透视', icon: FolderTree },
+  { key: 'funnel', label: '漏斗与网盘目录', icon: Layers },
   { key: 'rules', label: '识别词与过滤', icon: SlidersHorizontal },
   { key: 'fallback', label: '同步源与兜底', icon: Sparkles },
   { key: 'sandbox', label: '沙盒与预演', icon: FlaskConical }
@@ -74,6 +85,8 @@ const currentMeta = computed(
     </div>
 
     <DirectoryPerspectivePanel v-if="activeSection === 'directories'" />
+
+    <FunnelAndBrowsePanel v-else-if="activeSection === 'funnel'" />
 
     <ConfigGroupPanel
       v-else-if="activeSection === 'rules'"

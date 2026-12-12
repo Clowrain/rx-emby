@@ -3,7 +3,8 @@ use percent_encoding::percent_decode;
 use regex::Regex;
 use std::collections::HashSet;
 
-static TMDB_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\{tmdb-(\d+)\}").unwrap());
+static TMDB_ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\{tmdb-(\d+)\}|\[tmdbid[=:\-](\d+)\]").unwrap());
 static YEAR_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[\(\[（](19\d{2}|20\d{2})[\)\]）]|\b(19\d{2}|20\d{2})\b").unwrap());
 static SEASON_DIR_RE: Lazy<Regex> = Lazy::new(|| {
@@ -226,8 +227,14 @@ pub(super) fn is_special_season_dir(dir_name: &str) -> bool {
 }
 
 pub(super) fn is_auxiliary_subdir(dir_name: &str) -> bool {
+    let lower = dir_name.trim().to_ascii_lowercase();
+    let compact = lower
+        .split_whitespace()
+        .filter(|tok| !matches!(*tok, "2160" | "1080" | "720" | "480"))
+        .collect::<Vec<_>>()
+        .join(" ");
     matches!(
-        dir_name.trim().to_ascii_lowercase().as_str(),
+        compact.as_str(),
         "国语"
             | "国语版"
             | "粤语"
@@ -239,6 +246,14 @@ pub(super) fn is_auxiliary_subdir(dir_name: &str) -> bool {
             | "原声"
             | "剧场版"
             | "电影版"
+            | "繁体字幕"
+            | "简体字幕"
+            | "中文字幕"
+            | "双语字幕"
+            | "tv动画版"
+            | "tv版"
+            | "动画版"
+            | "正片"
     )
 }
 
@@ -309,6 +324,48 @@ pub fn refine_multi_tmdb_collection_titles(records: &mut [ParsedStrmRecord]) {
     super::recognizer::refine_collection_titles(records);
 }
 
+/// 精确匹配顶级或地区分类桶目录，防止向上回溯时停在「日本」「国漫」「外语」等泛名目录形成跨作品黑洞。
+/// 仅做完整目录名精确匹配，严禁子串匹配，避免误伤《日本沉没》《大日本帝国》等真实片名。
+pub(super) fn is_category_bucket_dir(seg: &str) -> bool {
+    matches!(
+        seg.trim(),
+        "电影"
+            | "电视剧"
+            | "动漫"
+            | "动画"
+            | "综艺"
+            | "音乐"
+            | "纪录片"
+            | "刮削失败"
+            | "每日更新"
+            | "日本"
+            | "国漫"
+            | "日漫"
+            | "欧美"
+            | "美剧"
+            | "日剧"
+            | "韩剧"
+            | "泰剧"
+            | "英剧"
+            | "港剧"
+            | "台剧"
+            | "国产剧"
+            | "外语"
+            | "华语"
+            | "港台"
+            | "大陆"
+            | "内地"
+            | "中国"
+            | "台湾"
+            | "香港"
+            | "韩国"
+            | "美国"
+            | "英国"
+            | "法国"
+            | "德国"
+    )
+}
+
 pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
     const COLLECTION_KEYWORDS: &[&str] = &[
         "合集",
@@ -330,10 +387,10 @@ pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
     if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
         return true;
     }
-    let lower = trimmed.to_lowercase();
-    if matches!(trimmed, "电影" | "音乐" | "动画") {
+    if is_category_bucket_dir(trimmed) {
         return true;
     }
+    let lower = trimmed.to_lowercase();
     COLLECTION_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
@@ -621,13 +678,14 @@ pub fn extract_version_tag_and_score(
 
     // 8. 兜底阶梯一：向上回溯 1~2 级父目录剥离剧名后的差集文本
     let dirs: Vec<&str> = alist_path.split('/').filter(|s| !s.is_empty()).collect();
-    if dirs.len() >= 2 {
+    if dirs.len() >= 2 && !clean_title.is_empty() {
         for parent in dirs.iter().rev().skip(1).take(2) {
             if extract_season_from_dir(parent).is_some() {
                 continue;
             }
-            let diff = parent.replace(clean_title, "").trim().to_string();
-            if !diff.is_empty() && diff != *parent && diff.chars().count() <= 24 {
+            let parent_no_id = TMDB_ID_RE.replace_all(parent, "");
+            let diff = parent_no_id.replace(clean_title, "").trim().to_string();
+            if !diff.is_empty() && diff != parent_no_id.as_ref() && diff.chars().count() <= 24 {
                 let cleaned_diff = diff
                     .trim_matches(|c: char| {
                         matches!(
@@ -636,9 +694,15 @@ pub fn extract_version_tag_and_score(
                         ) || c.is_whitespace()
                     })
                     .to_string();
+                let is_single_ascii = cleaned_diff.len() == 1 && cleaned_diff.is_ascii();
+                let has_unbalanced_punct =
+                    cleaned_diff.contains(['(', ')', '{', '}', '[', ']', '【', '】', '（', '）']);
                 if !cleaned_diff.is_empty()
+                    && !is_single_ascii
+                    && !has_unbalanced_punct
                     && cleaned_diff.chars().any(char::is_alphanumeric)
                     && cleaned_diff.parse::<i32>().is_err()
+                    && extract_season_from_dir(&cleaned_diff).is_none()
                 {
                     return (cleaned_diff, 10);
                 }

@@ -1,3 +1,4 @@
+pub mod audit;
 mod context;
 mod filter;
 pub(crate) mod mojibake;
@@ -145,18 +146,14 @@ impl Recognizer {
                 || is_pure_year_dir
                 || tokens::range(&repaired_seg)
                 || parser::is_auxiliary_subdir(&repaired_seg)
+                || parser::is_auxiliary_subdir(&token.title)
                 || token.special.is_some()
                 || parser::is_special_season_dir(&repaired_seg)
             {
                 root = above;
                 continue;
             }
-            if !parser::is_collection_or_category_folder(&repaired_seg)
-                && !matches!(
-                    repaired_seg.as_ref(),
-                    "电视剧" | "动漫" | "综艺" | "刮削失败" | "每日更新"
-                )
-            {
+            if !parser::is_collection_or_category_folder(&repaired_seg) {
                 leaf = repaired_seg;
                 folder = token;
                 folder_offset = offset;
@@ -176,7 +173,12 @@ impl Recognizer {
                 && !repaired_parent_segs.iter().any(|s| {
                     s.contains("电视剧") || s.contains("剧集") || s.contains("美剧") || s.contains("日剧") || s.contains("韩剧") || s.contains("国产剧")
                 });
-        let is_special = if file.explicit_season_ep {
+        let movie_en_special_only = is_movie_category_path
+            && parent_special.is_none()
+            && file.season.is_none()
+            && file.episode.is_none()
+            && file.special_is_en_word_only;
+        let is_special = if file.explicit_season_ep || movie_en_special_only {
             false
         } else {
             file.special.is_some()
@@ -210,7 +212,14 @@ impl Recognizer {
                     !left.is_empty() && tokens::title_key(left) == tokens::title_key(right)
                 })
         });
-        let file_title_generic = parser::is_generic_non_title(&file.title);
+        let file_title_is_pure_year = file.year.is_none()
+            && repaired_stem.trim() != file.title
+            && file.title.len() == 4
+            && file.title.bytes().all(|b| b.is_ascii_digit())
+            && matches!(file.title.parse::<i32>(), Ok(1900..=2028))
+            && !folder.title.is_empty()
+            && folder.title != file.title;
+        let file_title_generic = parser::is_generic_non_title(&file.title) || file_title_is_pure_year;
         let folder_is_work = !folder.title.is_empty()
             && (names_match || file_title_generic || id_root.is_some() && !leaf.is_empty());
         let (preferred, alternate) = if is_tv
@@ -241,6 +250,8 @@ impl Recognizer {
         };
         let file_year = if is_tv && file.season.is_some_and(|s| s > 1) {
             None
+        } else if file_title_is_pure_year {
+            file.title.parse::<i32>().ok()
         } else {
             file.year
         };
@@ -407,6 +418,30 @@ pub(super) fn parse_default(line: &str) -> Option<ParsedStrmRecord> {
     static DEFAULT: once_cell::sync::Lazy<Recognizer> =
         once_cell::sync::Lazy::new(|| Recognizer::new(&RecognizerOptions::default()));
     DEFAULT.parse(line, &mut Vec::new()).ok()
+}
+
+/// 评估 Tier 1 极简规则解析置信度：
+/// - `2` (high)：片名干净无复杂括号/水印/前缀残留，直接进入常规刮削主路径；
+/// - `1` (low)：含未洗净括号、星标/竖线、蓝光编号前缀、明显清晰度/合集残留词或无年份超短片名，优先路由至 Tier 2 本地离线词典与 Tier 3 LLM 兜底。
+pub fn compute_parse_confidence(clean_title: &str, year: Option<i32>, en_title: Option<&str>) -> i16 {
+    static LOW_NOISE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:^BD\d{3,6}\b|[\[\]【】★｜|]|1080p|2160p|720p|\b4k\b|remux|bluray|web-dl|合集|全集|国语中字|粤语|韩语中字|字幕组|www\.|\.com|\.cc)",
+        )
+        .expect("固定置信度检测表达式")
+    });
+    let trimmed = clean_title.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 || chars > 36 {
+        return 1;
+    }
+    if chars == 1 && year.is_none() && en_title.is_none_or(|e| e.trim().len() < 3) {
+        return 1;
+    }
+    if LOW_NOISE.is_match(trimmed) {
+        return 1;
+    }
+    2
 }
 
 pub(super) fn preview_episode(

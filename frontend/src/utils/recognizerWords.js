@@ -12,5 +12,13 @@ export const SPECIAL_MODE_OPTIONS = [
 
 export const NO_MATCH_POLICY_OPTIONS = [
   { value: 'archive', label: '归档：保留在待处理中间表' },
-  { value: 'auto_local', label: '自动转本地作品：无需 TMDB 直接入库' }
+  { value: 'auto_local', label: '自动转本地作品：直接混入对应分类海报墙' },
+  { value: 'browse_folder', label: '网盘目录直播（Tier 4 方案 4B，不污染海报墙）' }
+]
+
+export const LLM_REASONING_EFFORT_OPTIONS = [
+  { value: '', label: '默认（不传参数，兼容全部模型）' },
+  { value: 'none', label: 'none（关闭思考，最快最省）' },
+  { value: 'low', label: 'low（低强度思考，推荐）' },
+  { value: 'medium', label: 'medium（中等强度思考）' }
 ]

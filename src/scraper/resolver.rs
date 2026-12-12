@@ -1,4 +1,4 @@
-use super::{bangumi, douban, normalize_for_match, upsert_media_work, WorkUpsertMode};
+use super::{bangumi, browse_tree, douban, normalize_for_match, upsert_media_work, WorkUpsertMode};
 use crate::{state::AppState, sync::{FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE}};
 use anyhow::{ensure, Result};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -178,6 +178,7 @@ pub async fn bind_folder_to_external(
         }
         store_detail(state, folder_id, &category, detail, true, remember_rule).await?
     };
+    state.caches.browse_node_cache.invalidate_all();
     super::invalidate_admin_stats(state);
     super::broadcast_verified_work(state, id, &category);
     Ok(id)
@@ -226,8 +227,83 @@ pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool
     }
     tx.commit().await?;
     state.caches.metadata_tag_map_cache.invalidate_all();
+    state.caches.browse_node_cache.invalidate_all();
     super::invalidate_admin_stats(state);
     super::broadcast_verified_work(state, id, &category);
+    Ok(id)
+}
+
+/// Tier 4（方案 4B）：将未匹配/非标准影视目录挂入独立「网盘目录」树，零污染海报墙且 100% 复用既有播放链。
+pub async fn convert_browse_folder(state: &AppState, folder_id: i64) -> Result<i64> {
+    let mut tx = state.db.begin().await?;
+    let (kind, raw_name, clean_title, year, root_dir, file_count): (
+        String,
+        String,
+        String,
+        Option<i32>,
+        String,
+        i32,
+    ) = sqlx::query_as(
+        "SELECT inferred_media_type, raw_folder_name, clean_title, year::int, root_dir, file_count FROM sync_folders WHERE id = $1 FOR UPDATE",
+    )
+    .bind(folder_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let display_title = if !raw_name.trim().is_empty() {
+        raw_name.chars().take(250).collect::<String>()
+    } else {
+        clean_title.chars().take(250).collect::<String>()
+    };
+
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO media_works (media_type,title,year,category,metadata_source,external_id,metadata_version,metadata_fetched_at)
+         VALUES ($1,$2,$3,$4,'local',$5,2,NOW())
+         ON CONFLICT (metadata_source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET
+             title = EXCLUDED.title,
+             category = EXCLUDED.category,
+             updated_at = NOW()
+         RETURNING id",
+    )
+    .bind(&kind)
+    .bind(&display_title)
+    .bind(year)
+    .bind(browse_tree::BROWSE_CATEGORY)
+    .bind(local_external_id(&root_dir))
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO media_work_details (work_id, overview, tmdb_metadata)
+         VALUES ($1, NULL, '{}') ON CONFLICT (work_id) DO NOTHING",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    attach_with_states(
+        &mut tx,
+        folder_id,
+        id,
+        "local_verified",
+        false,
+        None,
+        &["pending", "failed", "no_match", "conflict"],
+    )
+    .await?;
+    sqlx::query("UPDATE sync_folders SET match_tier = 4 WHERE id = $1")
+        .bind(folder_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if kind == "tv" {
+        seed_local_episodes(&mut tx, id, folder_id).await?;
+    }
+    browse_tree::upsert_browse_leaf(&mut tx, folder_id, id, &root_dir, file_count).await?;
+    tx.commit().await?;
+    state.caches.metadata_tag_map_cache.invalidate_all();
+    state.caches.browse_node_cache.invalidate_all();
+    super::invalidate_admin_stats(state);
     Ok(id)
 }
 
@@ -277,14 +353,44 @@ pub(super) async fn attach(
     manual: bool,
     tmdb_id: Option<i32>,
 ) -> Result<()> {
+    attach_with_states(
+        tx,
+        folder_id,
+        work_id,
+        status,
+        manual,
+        tmdb_id,
+        &["pending", "failed"],
+    )
+    .await
+}
+
+async fn attach_with_states(
+    tx: &mut Transaction<'_, Postgres>,
+    folder_id: i64,
+    work_id: i64,
+    status: &str,
+    manual: bool,
+    tmdb_id: Option<i32>,
+    allowed_states: &[&str],
+) -> Result<()> {
     let previous_work = lock_folder(tx, folder_id).await?;
     let result = sqlx::query(
         "UPDATE sync_folders SET work_id=$1,scrape_state=$2,is_locked=is_locked OR $3,
            parsed_tmdb_id=CASE WHEN $3 THEN $4 ELSE parsed_tmdb_id END,
            conflict_reason=NULL,conflict_kind=0,retry_count=0,next_retry_at=NULL,updated_at=NOW()
-         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')))",
-    ).bind(work_id).bind(status).bind(manual).bind(tmdb_id).bind(folder_id).execute(&mut **tx).await?;
+         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state = ANY($6)))",
+    )
+    .bind(work_id)
+    .bind(status)
+    .bind(manual)
+    .bind(tmdb_id)
+    .bind(folder_id)
+    .bind(allowed_states)
+    .execute(&mut **tx)
+    .await?;
     ensure!(result.rows_affected() == 1, "目录不存在或已由其他操作处理");
+    browse_tree::remove_browse_leaf(tx, folder_id).await?;
     refresh_work_counts(tx, &[Some(work_id), previous_work]).await
 }
 

@@ -292,3 +292,251 @@ fn empty_brackets_subgroup_prefix_and_cjk_bracket_en_title() {
     assert_eq!(recs[2].en_title.as_deref(), Some("Beyoud the Ocean Ⅰ"));
     assert_eq!(recs[3].clean_title, "煤气灯");
 }
+
+#[test]
+fn pure_numeric_movie_titles_vs_pure_year_filename_fallback() {
+    let recs = recognize(&[
+        "/电影/4K REMUX/1917 4K REMUX（2019）/1917 (2019) 2160p Atmos.mkv",
+        "/🏷️我的115分享/电影/原盘/合集/15 115客户端可播电影 37.76T 1736/2012 (2009) - 2160p.mkv",
+        "/每日更新/动漫/动漫剧场版/吞噬星空剧场版 决战原始星/2026.2160p.WEB-DL.H265.AAC.mp4",
+        "/🏷️我的115分享/电影/韩国原盘/1987.iso",
+    ]);
+    assert_eq!(recs[0].inferred_media_type, "movie");
+    assert_eq!(recs[0].clean_title, "1917");
+    assert_eq!(recs[0].year, Some(2019));
+    assert_eq!(recs[1].inferred_media_type, "movie");
+    assert_eq!(recs[1].clean_title, "2012");
+    assert_eq!(recs[1].year, Some(2009));
+    assert_eq!(recs[2].inferred_media_type, "movie");
+    assert_eq!(recs[2].clean_title, "吞噬星空剧场版 决战原始星");
+    assert_eq!(recs[2].year, Some(2026));
+    assert_eq!(recs[3].inferred_media_type, "movie");
+    assert_eq!(recs[3].clean_title, "1987");
+    assert_eq!(recs[3].year, None);
+}
+
+#[test]
+fn ultra_long_tv_episodes_compact_hd_suffix_and_tvb_ch_prefix() {
+    let recs = recognize(&[
+        "/每日更新/电视剧/TVB Viu/爱·回家之开心速递/2801-2900/S01E2808.mp4",
+        "/纪录片/谍战/终极谍报内幕/终极谍报内幕.S01E01HD1080P.官方中字.霸王龙压制组T-Rex.mp4",
+        "/电视剧/港台/TVB/A/A 爱·回家/爱·回家/愛·回家.Ch002.执到宝.rmvb",
+        // 声道 5.1Ch 不得误判为 Ch 集号
+        "/电影/欧美/盗梦空间 (2010)/Inception.2010.1080p.5.1Ch.BluRay.mkv",
+    ]);
+    assert_eq!(recs[0].inferred_media_type, "tv");
+    assert_eq!((recs[0].season_number, recs[0].episode_number), (1, 2808));
+    assert_eq!(recs[1].inferred_media_type, "tv");
+    assert_eq!((recs[1].season_number, recs[1].episode_number), (1, 1));
+    assert_eq!(recs[2].inferred_media_type, "tv");
+    assert_eq!((recs[2].season_number, recs[2].episode_number), (1, 2));
+    assert_eq!(recs[3].inferred_media_type, "movie");
+}
+
+#[test]
+fn auxiliary_season_and_version_subdirs_skipped_and_10bit_not_split() {
+    let recs = recognize(&[
+        "/纪录片/工程/流言终结者/S04(繁体字幕)/流言终结者S04E27.avi",
+        "/动漫/儿童/【合集】爷青回/银魂(2006) [全367集+剧场版]/TV动画版 1080 h265 10bit/001.mkv",
+        "/动漫/儿童/【合集】爷青回/银魂(2006) [全367集+剧场版]/TV动画版 1080 h265 10bit/003.mkv",
+        // 紧邻年份的字母技术词仍保留年份末位数字
+        "/电视剧/港台/倚天屠龙记1994H265/S01E01.mp4",
+    ]);
+    assert_eq!(recs[0].clean_title, "流言终结者");
+    assert_eq!((recs[0].season_number, recs[0].episode_number), (4, 27));
+    assert_eq!(recs[1].clean_title, "银魂");
+    assert_eq!(recs[1].year, Some(2006));
+    assert_eq!(recs[2].clean_title, "银魂");
+    assert_eq!(recs[3].clean_title, "倚天屠龙记");
+    assert_eq!(recs[3].year, Some(1994));
+}
+
+#[test]
+fn bracket_ep_ranges_subgroup_noise_and_lang_tails_cleaned() {
+    let recs = recognize(&[
+        "/电视剧/日本/合集/晨间／大河剧/晨间剧/花子与安妮[01-156][中日双语字幕][720P][MP4]/E001.mp4",
+        "/电视剧/日本/合集/晨间／大河剧/晨间剧/多谢款待 [1-150][720P][MP4][诸神字幕组]/[诸神字幕组][多谢款待][Gochisousan][01][中日双语字幕][720P].mp4",
+        "/电视剧/日本/合集/晨间／大河剧/晨间剧/阿政[1-150][共25周][720P][MP4][中日双语]/[001].mp4",
+        "/电视剧/日本/合集/晨间／大河剧/晨间剧/小希 [mare][全156集][中日双语字幕][720P]/[诸神&三角][小希][mare][01v2][中日双语字幕][720P].mp4",
+        "/每日更新/动漫/日本/2020/2020.甜梦猫.48集全.1080p/[星空字幕组][甜梦猫  Mewkledreamy][简日内嵌][1080p][MP4]/[XKSub][Mewkledreamy][01][CHS_JAP][1080p].mp4",
+        "/每日更新/电视剧/日韩剧（115）/G/搞笑一家人.全167集韩语中字/不可阻挡地HighKick.E001.rmvb",
+        "/电视剧/日本/合集/晨间／大河剧/晨间剧/小梅医生.繁中字幕/E001.rmvb",
+        "/🏷️我的115分享/电视剧/TVB港剧/金装四大才子mytvsuper源码/四大才子 (1).mkv",
+        "/🏷️我的115分享/电视剧/TVB港剧/金装四大才子mytvsuper源码/四大才子 (2).mkv",
+        "/🏷️我的115分享/电视剧/TVB港剧/金装四大才子mytvsuper源码/四大才子 (3).mkv",
+    ]);
+    assert_eq!(recs[0].clean_title, "花子与安妮");
+    assert_eq!(recs[1].clean_title, "多谢款待");
+    assert_eq!(recs[2].clean_title, "阿政");
+    assert_eq!(recs[3].clean_title, "小希");
+    assert_eq!(recs[3].en_title.as_deref(), Some("mare"));
+    assert_eq!(recs[4].clean_title, "甜梦猫");
+    assert_eq!(recs[4].en_title.as_deref(), Some("Mewkledreamy"));
+    assert_eq!(recs[5].clean_title, "搞笑一家人");
+    assert_eq!(recs[6].clean_title, "小梅医生");
+    assert_eq!(recs[7].inferred_media_type, "tv");
+    assert_eq!(recs[7].clean_title, "金装四大才子");
+}
+
+#[test]
+fn x_files_hyphen_en_title_tmdb_bracket_id_and_fallback_version_tag() {
+    let recs = recognize(&[
+        "/电视剧/欧美/美剧（已刮削）/X档案 (1993)/X档案.S02.The.X-Files.1994.1080p.Blu-ray.x265.AC3￡cXcY@FRDS/The.X-Files.S02E25.1994.1080p.Blu-ray.x265.10bit.AC3￡cXcY@FRDS.mkv",
+        "/🏷️我的115分享/电影/Remux合集/更新合集13/龙珠Z剧场版8：燃烧吧!!热战·烈战·超激战 (1993) [tmdbid=34433][德版日语][简繁字幕]/龙珠Z剧场版8：燃烧吧!!热战·烈战·超激战 (1993).BluRay.GER.1080p.REMUX.AVC.DD.2.0-UBits.mkv",
+        "/动漫/合集（115）/W/无能力者娜娜 (2020) {tmdb-101571}/Season 0/无能力者娜娜 - S00E01 - 第1集.mkv",
+        "/综艺/国内综艺/L 令人心动的offer/令人心动的offer S07/20251022_第7期上纯享.mp4",
+    ]);
+    assert_eq!(recs[0].clean_title, "X档案");
+    assert_eq!(recs[0].en_title.as_deref(), Some("The X-Files"));
+    assert_eq!((recs[0].season_number, recs[0].episode_number), (2, 25));
+    assert_eq!(recs[1].inferred_media_type, "movie");
+    assert_eq!(recs[1].tmdb_id, Some(34433));
+    assert_eq!(recs[1].year, Some(1993));
+    assert_eq!(recs[2].tmdb_id, Some(101571));
+    assert!(!recs[2].version_tag.contains("tmdb-"));
+    assert!(!recs[2].version_tag.contains("2020)"));
+    assert_ne!(recs[3].version_tag, "L");
+}
+
+#[test]
+fn theatrical_movie_series_not_merged_as_tv_and_stray_movie_protected() {
+    let recs = recognize(&[
+        "/🏷️我的115分享/电影/原盘合集/名侦探柯南（剧场版）/名侦探柯南剧场版24：绯色的子弹.iso",
+        "/🏷️我的115分享/电影/原盘合集/名侦探柯南（剧场版）/名侦探柯南剧场版25：万圣节的新娘.iso",
+        "/🏷️我的115分享/电影/原盘合集/名侦探柯南（剧场版）/名侦探柯南剧场版26：黑铁的鱼影（台版蓝光原盘）.iso",
+        // 同目录正片 >= 2 集时，混放的剧场版不被收编进剧集
+        "/动漫/鬼灭之刃/鬼灭之刃 S01E01.mkv",
+        "/动漫/鬼灭之刃/鬼灭之刃 S01E02.mkv",
+        "/动漫/鬼灭之刃/鬼灭之刃 剧场版 无限列车篇 (2020).mkv",
+    ]);
+    assert_eq!(recs[0].inferred_media_type, "movie");
+    assert_eq!(recs[1].inferred_media_type, "movie");
+    assert_eq!(recs[2].inferred_media_type, "movie");
+    assert_eq!(recs[3].inferred_media_type, "tv");
+    assert_eq!(recs[5].inferred_media_type, "movie");
+}
+
+#[test]
+fn golden_chinese_numerals_dated_episodes_specials_and_multi_season() {
+    let recs = recognize(&[
+        "/🏷️我的115分享/电视剧/美剧/美眉校探/第一季/【美眉校探.Veronica.Mars】【第一季】.EP18_S-Files.rmvb",
+        "/综艺/国内综艺/Z 最强大脑 1-10季/最强大脑 S02/江苏卫视《最强大脑·第二季》（全十二集）.2015.第07集.HD720P.国语中字.mkv",
+        "/综艺/国内综艺/X 喜人奇妙夜/S02/20251207_第11期不好笑惩罚室.mp4",
+        "/综艺/国内综艺/Y 亚洲新声/20250523_先导片.mp4",
+        "/电视剧/欧美/欧美剧（115）/法律与秩序：特殊受害者 (1999)/Season 12/法律与秩序：特殊受害者 - S12E23 - 第23集.mkv",
+        "/每日更新/动漫/日本/2022/2022.莎木 Shenmue the Animation.13集全.1080p/[DMG][Shenmue_the_Animation][12][1080P][GB].mp4",
+        "/纪录片/人物传记/中国古代人物/千古风流人物/千古风流人物 第3季/第08集 李清照：寻寻觅觅.mp4",
+        "/电影/系列电影（115）/外语/小屁孩日记（系列）/小屁孩日记3 (2012) {tmdb-82650}/小屁孩日记3.Diary of a Wimpy Kid Dog Days (2012) - 2160p.ts",
+    ]);
+    assert_eq!((recs[0].season_number, recs[0].episode_number), (1, 18));
+    assert_eq!((recs[1].season_number, recs[1].episode_number), (2, 7));
+    assert_eq!((recs[2].season_number, recs[2].episode_number), (2, 11));
+    assert_eq!(recs[2].air_date.as_deref(), Some("2025-12-07"));
+    assert!(recs[3].is_special);
+    assert_eq!(recs[3].season_number, 0);
+    assert_eq!((recs[4].season_number, recs[4].episode_number), (12, 23));
+    assert_eq!(recs[5].clean_title, "莎木");
+    assert_eq!((recs[5].season_number, recs[5].episode_number), (1, 12));
+    assert_eq!(recs[6].clean_title, "千古风流人物");
+    assert_eq!((recs[6].season_number, recs[6].episode_number), (3, 8));
+    assert_eq!(recs[7].inferred_media_type, "movie");
+    assert_eq!(recs[7].tmdb_id, Some(82650));
+}
+
+#[test]
+fn stacked_episodes_split_and_multi_version_and_filter_guardrails() {
+    // 1. 续集名数字全叠 E02 且差异段可抽出真实集号 -> 安全拆集
+    let stacked = recognize(&[
+        "/电视剧/港台/僵尸道长2 (全40集)/僵尸道长2_A01.mkv",
+        "/电视剧/港台/僵尸道长2 (全40集)/僵尸道长2_A02.mkv",
+        "/电视剧/港台/僵尸道长2 (全40集)/僵尸道长2_A03.mkv",
+        "/电视剧/港台/僵尸道长2 (全40集)/僵尸道长2_A04.mkv",
+    ]);
+    let eps: Vec<i32> = stacked.iter().map(|r| r.episode_number).collect();
+    assert_eq!(eps, vec![1, 2, 3, 4]);
+
+    // 2. 同集多版本（差异段仅画质标签，无不同集号）不得误拆
+    let multi_ver = recognize(&[
+        "/电视剧/美剧/绝命毒师/Breaking.Bad.S01E05.720p.mkv",
+        "/电视剧/美剧/绝命毒师/Breaking.Bad.S01E05.1080p.mkv",
+        "/电视剧/美剧/绝命毒师/Breaking.Bad.S01E05.2160p.REMUX.mkv",
+    ]);
+    assert!(multi_ver.iter().all(|r| r.episode_number == 5));
+
+    // 3. 过滤护栏：样本视频与非视频文件必须被排除
+    let filtered = test_recognize_lines(
+        &[
+            "/电影/测试片 (2024)/test-sample.mkv".into(),
+            "/电影/测试片 (2024)/poster.jpg".into(),
+            "/电影/测试片 (2024)/test.2024.1080p.mkv".into(),
+        ],
+        &RecognizerOptions::default(),
+    );
+    assert!(filtered[0].record.is_none());
+    assert!(filtered[1].record.is_none());
+    assert!(filtered[2].record.is_some());
+}
+
+#[test]
+fn paired_trim_bd_iso_guardrail_bracket_pair_and_special_ep_number() {
+    let recs = recognize(&[
+        // 1. BD02800 蓝光原盘合集不得被 matched_prefixed 合并成假剧集
+        "/🏷️我的115分享/电影/原盘/蓝光原盘/BD02800/BD02801.[电影甲 2010][原盘中字].iso",
+        "/🏷️我的115分享/电影/原盘/蓝光原盘/BD02800/BD02802.[电影乙 2011][原盘中字].iso",
+        "/🏷️我的115分享/电影/原盘/蓝光原盘/BD02800/BD02803.[电影丙 2012][原盘中字].iso",
+        // 2. 括号内含 SxxExx + AVC 不得被 BRACKET_NOISE 整块吞掉
+        "/电视剧/国产剧/过把瘾/[过把瘾][A.Sentimental.Story.1994.S01E03.1080i.HDTV.AVC.DD5.1-QHstudIo].ts",
+        // 3. 成对括号 trim 护栏 + 圆括号原盘噪音 + 前导【07】编号 + [全10季]
+        "/🏷️我的115分享/电影/原盘合集/名侦探柯南（剧场版）/名侦探柯南剧场版26：黑铁的鱼影（台版蓝光原盘）.iso",
+        "/动漫/分级阅读/【07】Red Magic.Rocket Girl/01.mp4",
+        "/动漫/分级阅读/【07】Red Magic.Rocket Girl/02.mp4",
+        "/电视剧/美剧/[老友记][全10季][4K UHD原盘REMUX 官方简繁 双语字幕].Friends.S01-S10.1994/S01E01.mkv",
+        // 4. SP31 特别篇提取集号 31，不再全部塌缩到 S00E01
+        "/动漫/蜡笔小新/蜡笔小新 SP31（2002.04.20） 特别版_高清.mp4",
+    ]);
+    assert_eq!(recs[0].inferred_media_type, "movie");
+    assert_eq!(recs[1].inferred_media_type, "movie");
+    assert_eq!(recs[2].inferred_media_type, "movie");
+    assert_eq!(recs[3].inferred_media_type, "tv");
+    assert_eq!((recs[3].season_number, recs[3].episode_number), (1, 3));
+    assert_eq!(recs[4].clean_title, "名侦探柯南剧场版26：黑铁的鱼影");
+    assert_eq!(recs[5].clean_title, "Red Magic Rocket Girl");
+    assert_eq!(recs[7].clean_title, "老友记");
+    assert!(recs[8].is_special);
+    assert_eq!((recs[8].season_number, recs[8].episode_number), (0, 31));
+}
+
+#[test]
+fn category_bucket_blackhole_cn_embedded_year_movie_special_and_confidence() {
+    use super::compute_parse_confidence;
+
+    let recs = recognize(&[
+        // 1. 国家/地区分类桶不吞并不同作品，同时保护《日本沉没》不被误跳过
+        "/每日更新/动漫/日本/OVA/[Snow-Raws] 翠星のガルガンティア 第12話.mkv",
+        "/电视剧/日本/日本沉没 (2021)/S01E01.mkv",
+        // 2. 片名内嵌 YYYY年+汉字 不被截断
+        "/每日更新/电视剧/国产剧（115）/致1999年的自己/致1999年的自己 - S01E09 - 第 9 集.mp4",
+        // 3. 电影路径下英文单数 Special 不误判为 S00 剧集，但剧集 Specials 仍保留
+        "/🏷️我的115分享/电影/原盘/蓝光原盘/BD13200/BD13287.[特殊身份_Special_ID_2013][美版_DIY中字].iso",
+        "/电视剧/欧美/神秘博士/Specials/Doctor.Who.Christmas.Special.mkv",
+        // 4. 全角点前导集号 + 超长季号 S62E16
+        "/每日更新/动漫/国漫/某国漫/23．“我”成为了流量的粉头.mp4",
+        "/动漫/合集（115）/P/霹雳布袋戏 (1988) {tmdb-19530}/霹雳布袋戏 - S62E16 - 第16集.mp4",
+    ]);
+    assert_ne!(recs[0].clean_title, "日本");
+    assert_eq!(recs[1].clean_title, "日本沉没");
+    assert_eq!(recs[2].clean_title, "致1999年的自己");
+    assert_eq!((recs[2].season_number, recs[2].episode_number), (1, 9));
+    assert_eq!(recs[3].inferred_media_type, "movie");
+    assert!(!recs[3].is_special);
+    assert!(recs[4].is_special);
+    assert_eq!(recs[4].season_number, 0);
+    assert_eq!((recs[6].season_number, recs[6].episode_number), (62, 16));
+
+    // Tier 1 置信度分层
+    assert_eq!(compute_parse_confidence("战金岭", Some(2016), None), 2);
+    assert_eq!(compute_parse_confidence("心", Some(2003), None), 2);
+    assert_eq!(compute_parse_confidence("人鱼小姐 [张瑞希 金成珉]", None, None), 1);
+    assert_eq!(compute_parse_confidence("BD18502 [星河战队3]", Some(2008), None), 1);
+    assert_eq!(compute_parse_confidence("致", None, None), 1);
+}

@@ -64,6 +64,50 @@ async fn get_item_detail_inner(
         )
         .await;
     }
+    if item_id == "lib_folders" {
+        let cfg = state.config.load();
+        return Ok(json!({
+            "Id": "lib_folders",
+            "Name": crate::scraper::browse_tree::BROWSE_CATEGORY,
+            "ServerId": cfg.server_id,
+            "Type": "CollectionFolder",
+            "CollectionType": "folders",
+            "IsFolder": true,
+            "UserData": { "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false }
+        }));
+    }
+    if let Some(node_id) = item_id
+        .strip_prefix("bdir_")
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        let row: Option<(String, i64, i32, i32)> = sqlx::query_as(
+            "SELECT name, parent_id, child_dir_count, file_count FROM browse_nodes WHERE node_id = $1",
+        )
+        .bind(node_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let Some((name, parent_id, child_dir_count, file_count)) = row else {
+            return Err((StatusCode::NOT_FOUND, "网盘目录节点不存在".into()));
+        };
+        let cfg = state.config.load();
+        let parent_str = if parent_id == 0 {
+            "lib_folders".to_string()
+        } else {
+            format!("bdir_{parent_id}")
+        };
+        return Ok(json!({
+            "Id": item_id,
+            "ParentId": parent_str,
+            "Name": name,
+            "ServerId": cfg.server_id,
+            "Type": "Folder",
+            "IsFolder": true,
+            "ChildCount": child_dir_count,
+            "Overview": format!("{} 个视频文件", file_count),
+            "UserData": { "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false }
+        }));
+    }
     if let Some(source_id) = item_id
         .strip_prefix("src_")
         .and_then(|id| id.parse::<i64>().ok())

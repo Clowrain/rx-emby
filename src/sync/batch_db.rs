@@ -1123,6 +1123,7 @@ impl<'a> SyncStreamSession<'a> {
                     "root_dir": r.root_dir, "raw_folder_name": r.raw_folder_name, "clean_title": r.clean_title,
                     "year": r.year, "media_type": r.inferred_media_type, "category": r.inferred_category,
                     "tmdb_id": r.tmdb_id, "en_title": r.en_title, "imdb_id": r.imdb_id,
+                    "parse_confidence": super::recognizer::compute_parse_confidence(&r.clean_title, r.year, r.en_title.as_deref()),
                     "work_id": groups.get(r.root_dir.as_str()).and_then(|g| g.1),
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })
@@ -1142,15 +1143,15 @@ impl<'a> SyncStreamSession<'a> {
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
                     r#"INSERT INTO sync_folders (dir_key, content_hash, file_count, root_dir, raw_folder_name, clean_title, year,
                            inferred_media_type, category, parsed_tmdb_id, en_title, parsed_imdb_id,
-                           parse_version, work_id, scrape_state, is_locked, conflict_kind)
+                           parse_version, parse_confidence, work_id, scrape_state, is_locked, conflict_kind)
                        SELECT x.dir_key, x.content_hash, x.file_count, x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
-                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 1, x.work_id,
+                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 1, x.parse_confidence, x.work_id,
                            CASE WHEN x.work_id IS NULL THEN 'pending'
                                 WHEN w.metadata_source = 'local' THEN 'local_verified'
                                 ELSE 'verified' END, x.manual_lock, 0::smallint
                        FROM jsonb_to_recordset($1::jsonb) AS x(dir_key bigint, content_hash bigint, file_count int, root_dir text, raw_folder_name text,
                            clean_title text, year smallint, media_type text, category text, tmdb_id int,
-                           en_title text, imdb_id text, work_id bigint, manual_lock boolean)
+                           en_title text, imdb_id text, parse_confidence smallint, work_id bigint, manual_lock boolean)
                        LEFT JOIN media_works w ON w.id = x.work_id
                        ON CONFLICT (dir_key) DO UPDATE SET
                            content_hash = EXCLUDED.content_hash,
@@ -1165,6 +1166,7 @@ impl<'a> SyncStreamSession<'a> {
                            en_title = CASE WHEN sync_folders.is_locked THEN sync_folders.en_title ELSE EXCLUDED.en_title END,
                            parsed_imdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_imdb_id ELSE EXCLUDED.parsed_imdb_id END,
                            parse_version = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_version ELSE 1 END,
+                           parse_confidence = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_confidence ELSE EXCLUDED.parse_confidence END,
                            work_id = CASE WHEN sync_folders.is_locked THEN sync_folders.work_id
                                ELSE EXCLUDED.work_id END,
                            is_locked = sync_folders.is_locked OR EXCLUDED.is_locked,

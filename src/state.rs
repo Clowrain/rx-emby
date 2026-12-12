@@ -28,6 +28,7 @@ pub struct AppState {
     pub db: PgPool,
     pub tmdb_client: ArcSwap<Client>,
     pub alist_client: ArcSwap<Client>,
+    pub llm_client: Client,
     pub alist_auth: AlistAuthManager,
 
     pub sync_ctrl: SyncControl,
@@ -311,6 +312,8 @@ pub struct CacheLayer {
     pub season_scrape_debounce: Cache<i64, ()>,
     /// 元数据标签反查映射缓存（prefix:col_expr -> (tag_id -> 原始名称)）。
     pub metadata_tag_map_cache: Cache<String, Arc<std::collections::HashMap<String, String>>>,
+    /// Tier 4 物理目录树（browse_nodes）轻量分页缓存（上限 512 项，5 分钟 TTL，变更主动失效）。
+    pub browse_node_cache: Cache<String, serde_json::Value>,
 }
 
 impl CacheLayer {
@@ -339,6 +342,7 @@ impl CacheLayer {
         self.vlib_list_cache.run_pending_tasks().await;
         self.season_scrape_debounce.run_pending_tasks().await;
         self.metadata_tag_map_cache.run_pending_tasks().await;
+        self.browse_node_cache.run_pending_tasks().await;
     }
 }
 
@@ -398,6 +402,7 @@ impl AppState {
     ) -> Result<Arc<Self>> {
         let tmdb_http = build_tmdb_client(initial_cfg.tmdb_proxy_url.as_deref())?;
         let alist_http = build_alist_client()?;
+        let llm_http = build_llm_client()?;
         let limiter = build_rate_limiter(initial_cfg.tmdb_rate_limit_per_sec);
 
         let direct_urls = Cache::builder()
@@ -513,6 +518,11 @@ impl AppState {
             .time_to_live(Duration::from_secs(60))
             .build();
 
+        let browse_node_cache = Cache::builder()
+            .max_capacity(512)
+            .time_to_live(Duration::from_secs(300))
+            .build();
+
         let cfg_arc = Arc::new(initial_cfg);
         let (config_tx, _) = watch::channel(cfg_arc.clone());
 
@@ -522,6 +532,7 @@ impl AppState {
             db,
             tmdb_client: ArcSwap::from_pointee(tmdb_http),
             alist_client: ArcSwap::from_pointee(alist_http),
+            llm_client: llm_http,
             alist_auth: AlistAuthManager::default(),
             sync_ctrl: SyncControl::default(),
             scraper: ScrapeScheduler {
@@ -554,6 +565,7 @@ impl AppState {
                 vlib_list_cache,
                 season_scrape_debounce,
                 metadata_tag_map_cache,
+                browse_node_cache,
             },
             sessions: DashMap::new(),
             session_hub: SessionHub::default(),
@@ -723,8 +735,25 @@ fn validate_runtime_config(cfg: &DynamicConfig) -> Result<()> {
         "sync.special_mode 必须为 season0 或 filter"
     );
     anyhow::ensure!(
-        matches!(cfg.scraper_no_match_policy.as_str(), "archive" | "auto_local"),
-        "scraper.no_match_policy 必须为 archive 或 auto_local"
+        matches!(
+            cfg.scraper_no_match_policy.as_str(),
+            "archive" | "auto_local" | "browse_folder"
+        ),
+        "scraper.no_match_policy 必须为 archive、auto_local 或 browse_folder"
+    );
+    if !cfg.scraper_llm_api_base_url.trim().is_empty() {
+        validate_url(
+            &cfg.scraper_llm_api_base_url,
+            &["http", "https"],
+            "LLM API base",
+        )?;
+    }
+    anyhow::ensure!(
+        matches!(
+            cfg.scraper_llm_reasoning_effort.as_str(),
+            "" | "none" | "low" | "medium"
+        ),
+        "scraper.llm_reasoning_effort 必须为空或 none / low / medium"
     );
 
     validate_url(&cfg.tmdb_api_base, &["http", "https"], "TMDB API base")?;
@@ -778,6 +807,15 @@ pub fn build_tmdb_client(proxy_url: Option<&str>) -> Result<Client> {
     }
 
     builder.build().context("构建 TMDB HTTP Client 失败")
+}
+
+fn build_llm_client() -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(4)
+        .build()
+        .context("构建 LLM HTTP Client 失败")
 }
 
 pub fn build_alist_client() -> Result<Client> {

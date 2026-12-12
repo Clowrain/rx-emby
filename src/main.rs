@@ -17,6 +17,26 @@ use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.first().map(String::as_str) == Some("audit-parse") {
+        return sync::recognizer::audit::run_cli(&cli_args[1..]);
+    }
+
+    if cli_args.first().map(String::as_str) == Some("import-catalog") {
+        let file_cfg = BootstrapFileConfig::load_with_env("config.toml")?;
+        let db = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(&file_cfg.server.database_url)
+            .await
+            .context("连接 PostgreSQL 数据库失败")?;
+        sqlx::migrate!("./migrations")
+            .run(&db)
+            .await
+            .context("执行数据库迁移失败")?;
+        return scraper::catalog_matcher::run_import_cli(&db, &cli_args[1..]).await;
+    }
+
     state::configure_process_allocator();
 
     tracing_subscriber::fmt()

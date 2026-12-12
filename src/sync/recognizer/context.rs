@@ -80,7 +80,12 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
         let trimmed = tokens::trim(stem);
         let caps = PREFIXED_EP.captures(trimmed)?;
         let prefix = tokens::title_key(caps.get(1)?.as_str());
-        if prefix.chars().count() < 2 {
+        if prefix.chars().count() < 2
+            || matches!(
+                prefix.as_str(),
+                "bd" | "cd" | "dvd" | "disc" | "uhd" | "hd" | "pt" | "part"
+            )
+        {
             return None;
         }
         let ep: i32 = caps.get(2)?.as_str().parse().ok()?;
@@ -183,11 +188,19 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
                     || (rec.inferred_category == "动漫"
                         && !parent_leaf.contains("电影")
                         && !parent_leaf.contains("剧场版")));
-            let matched_prefixed = extract_prefixed(&stem).filter(|(prefix, _)| {
-                prefixed
-                    .get(&(parent.to_owned(), prefix.clone()))
-                    .is_some_and(|eps| eps.len() >= 3)
-            });
+            let matched_prefixed = (rec.inferred_category != "电影"
+                && !rec.file_name.contains("剧场版")
+                && !rec.file_name.contains("大电影")
+                && !parent_leaf.contains("剧场版")
+                && !parent_leaf.contains("大电影"))
+            .then(|| {
+                extract_prefixed(&stem).filter(|(prefix, _)| {
+                    prefixed
+                        .get(&(parent.to_owned(), prefix.clone()))
+                        .is_some_and(|eps| eps.len() >= 3)
+                })
+            })
+            .flatten();
             let is_doc_series_dir = rec.inferred_category == "纪录片"
                 && is_non_collection_leaf
                 && !parent_leaf.contains("TED")

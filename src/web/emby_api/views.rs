@@ -157,6 +157,38 @@ pub(super) async fn get_user_views(
         }));
     }
 
+    // 追加 Tier 4（方案 4B）独立物理「网盘目录」视图（仅当存在 browse_nodes 且未被用户隐藏时展示）
+    if !hidden_views.iter().any(|hidden| hidden == "lib_folders") {
+        let has_browse_nodes = state
+            .caches
+            .browse_node_cache
+            .try_get_with("has_any".to_string(), async {
+                let exists = crate::scraper::browse_tree::has_any_browse_nodes(&state.db).await?;
+                Ok::<_, anyhow::Error>(json!(exists))
+            })
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if has_browse_nodes {
+            let (cover, revision) = base_cover_map
+                .get("lib_folders")
+                .map(|(v, r)| (Some(v.as_str()), *r))
+                .unwrap_or((None, 1));
+            let tag = compute_cover_image_tag(cover, revision);
+            items.push(json!({
+                "Id": "lib_folders",
+                "Name": crate::scraper::browse_tree::BROWSE_CATEGORY,
+                "ServerId": cfg.server_id,
+                "Type": "CollectionFolder",
+                "CollectionType": "folders",
+                "IsFolder": true,
+                "ImageTags": { "Primary": tag }
+            }));
+        }
+    }
+
     Ok(Json(json!({
         "Items": items,
         "TotalRecordCount": items.len(),

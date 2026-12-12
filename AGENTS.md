@@ -4,7 +4,10 @@
 | Task | Command |
 |------|---------|
 | Backend check | `cargo check` |
-| Recognizer regression tests | `cargo test --bin rx-emby sync::recognizer::tests` |
+| Recognizer & funnel regression tests | `cargo test --bin rx-emby sync::recognizer::tests && cargo test --bin rx-emby scraper::catalog_matcher::tests && cargo test --bin rx-emby scraper::llm::tests && cargo test --bin rx-emby scraper::browse_tree::tests` |
+| Offline full-library parse audit & diff | `cargo run --release -- audit-parse <strm.txt> [--save-snapshot out.tsv] [--diff-snapshot old.tsv]` |
+| Import external Tier 2 offline catalog | `rx-emby import-catalog (--tmdb-movie <json\|-> \| --tmdb-tv <json\|-> \| --tsv <tsv\|->)` |
+| Export lossless PG metadata seed | `bash docs/sql/export_reusable_seed.sh [out.sql]` |
 | Playback & AList tests | `cargo test --bin rx-emby web::emby_api::playback && cargo test --bin rx-emby web::emby_api::subtitles && cargo test --bin rx-emby web::emby_api::compat_tests && cargo test --bin rx-emby alist::tests` |
 | Frontend tests | `cd frontend && npm test` |
 | Frontend build | `cd frontend && npm run build` |

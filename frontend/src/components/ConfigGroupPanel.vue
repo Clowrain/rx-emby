@@ -146,6 +146,7 @@ import { useToast } from '../composables/useToast'
 import {
   SPECIAL_MODE_OPTIONS,
   NO_MATCH_POLICY_OPTIONS,
+  LLM_REASONING_EFFORT_OPTIONS,
   RECOGNITION_WORD_EXAMPLE
 } from '../utils/recognizerWords'
 
@@ -217,6 +218,15 @@ const labelMap = {
   'scraper.douban_min_interval_ms': '豆瓣最小请求间隔（毫秒）',
   'scraper.no_match_policy': 'TMDB 未命中处理策略',
   'scraper.auto_local_categories': '允许自动创建本地作品的分类',
+  'scraper.enable_catalog_reverse_match': '启用离线权威词典反向匹配（Tier 2）',
+  'scraper.llm_enabled': '启用 LLM 长尾批量兜底（Tier 3）',
+  'scraper.llm_api_base_url': 'LLM API 基础地址（OpenAI / CPAMC /v1）',
+  'scraper.llm_api_key': 'LLM API 密钥',
+  'scraper.llm_model': 'LLM 模型名称（如 gpt-6-luna / gpt-5-mini）',
+  'scraper.llm_reasoning_effort': 'LLM 思考强度（reasoning_effort）',
+  'scraper.llm_batch_size': 'LLM 单批处理目录数（10~100）',
+  'scraper.llm_min_interval_sec': 'LLM 批量调用冷却间隔（秒）',
+  'scraper.llm_daily_limit': 'LLM 每日处理目录上限（0 为不限）',
   'image_cache.disk_cache_enabled': '海报与剧照本地磁盘缓存',
   'image_cache.cache_dir': '本地图片缓存目录',
   'image_cache.max_size_mb': '图片缓存最大磁盘配额（MB）',
@@ -252,8 +262,17 @@ const descMap = {
   'scraper.enable_douban_fallback': 'TMDB 未命中时回退豆瓣检索，建议配合下方豆瓣 Cookie 提升成功率',
   'scraper.douban_cookie': '搜索或绑定豆瓣条目所需的登录 Cookie，未填写时豆瓣检索可能被风控拦截',
   'scraper.douban_min_interval_ms': '两次豆瓣请求之间的最小间隔，避免触发频率限制，建议 800~2000',
-  'scraper.no_match_policy': '全库刮削仍未命中 TMDB 时：归档保留在待处理中间表等待人工纠偏，或按分类自动转为本地作品直接入库',
-  'scraper.auto_local_categories': '允许「自动转本地作品」的分类列表（逗号分隔，如 电影,电视剧,动漫），留空表示不自动转换',
+  'scraper.no_match_policy': '全库刮削仍未命中 TMDB 时：保留在中间表、直接混入分类海报墙，或归入独立「网盘目录」树原样可播（推荐 browse_folder）',
+  'scraper.auto_local_categories': '允许「自动转本地作品」的分类列表（逗号分隔，如 纪录片,综艺），留空表示不自动转换',
+  'scraper.enable_catalog_reverse_match': '针对脏目录名先用 PostgreSQL 离线 IMDb/TMDB 权威片名词典反向提取，零应用内存占用，大幅减少无效 TMDB 请求',
+  'scraper.llm_enabled': '仅对 Tier 1 + Tier 2 仍未命中的长尾目录启用紧凑 TSV 批量语义解析；LLM 永不直接绑定 ID，且结果永久缓存',
+  'scraper.llm_api_base_url': 'OpenAI 兼容接口根地址（例如 http://192.168.1.10:8317/v1），保存后可在「漏斗与网盘目录」拉取可用模型并 10 条试跑',
+  'scraper.llm_api_key': '对应网关（如 CPAMC）的 Bearer API Key',
+  'scraper.llm_model': '用于长尾清洗的模型 ID，例如 gpt-6-luna 或 gpt-5-mini；也可在「漏斗与网盘目录」面板点选一键应用',
+  'scraper.llm_reasoning_effort': '仅在模型支持 reasoning_effort 时下发，留空则不传该字段，兼容各类代理与非思考模型',
+  'scraper.llm_batch_size': '单次请求合并处理的目录数（推荐 60），在保护 ChatGPT Plus 额度的同时降低单条 Token 开销',
+  'scraper.llm_min_interval_sec': '后台连续两次 LLM 批处理之间的最小间隔秒数（默认 30 秒），避免打满日常对话额度',
+  'scraper.llm_daily_limit': '每日最多交给 LLM 清洗的目录总数（默认 800），达到上限后自动暂停至次日 UTC 0 点恢复',
   'image_cache.disk_cache_enabled': '开启后将拉取的 TMDB 海报与剧照落盘保存，配合 24 MB 轻量内存热缓存实现秒开与低内存常驻；关闭后不写磁盘，内存淘汰后需实时回源 TMDB',
   'image_cache.cache_dir': '海报与剧照在本地磁盘上的存储目录路径',
   'image_cache.max_size_mb': '本地图片缓存允许占用的最大磁盘空间（MB）',
@@ -321,6 +340,7 @@ function multilinePlaceholder(c) {
 function selectOptions(c) {
   if (c.config_key === 'sync.special_mode') return SPECIAL_MODE_OPTIONS
   if (c.config_key === 'scraper.no_match_policy') return NO_MATCH_POLICY_OPTIONS
+  if (c.config_key === 'scraper.llm_reasoning_effort') return LLM_REASONING_EFFORT_OPTIONS
   return null
 }
 
