@@ -230,6 +230,49 @@ pub(super) fn refine(records: &mut [ParsedStrmRecord], rules: &[words::Word]) {
     resolve_stacked_episodes(records, rules);
 }
 
+// 电影按文件片名生成的虚拟目录会拆散同级文件，须按物理路径检查是否混有其他片名。
+pub(super) fn review_siblings(
+    records: &[ParsedStrmRecord],
+    reviews: &mut HashMap<i64, &'static str>,
+) {
+    let mut titles = HashMap::new();
+    for rec in records {
+        // 连续分集已按剧名归并，分集副标题与剧名不同不再构成电影片名冲突。
+        if rec.inferred_media_type == "tv"
+            && reviews.get(&rec.path_hash) == Some(&super::YEARLESS_TITLE_CONFLICT)
+        {
+            reviews.remove(&rec.path_hash);
+        }
+        if tokens::release_residue(&rec.clean_title)
+            || rec.en_title.as_deref().is_some_and(tokens::release_residue)
+        {
+            reviews.entry(rec.path_hash).or_insert("清洗后的片名仍含编码、压制组或语言标签");
+        }
+        if rec.is_special {
+            continue;
+        }
+        let Some((parent, _)) = rec.alist_path.rsplit_once('/') else { continue };
+        let title = titles.entry(parent).or_insert(Some(rec.clean_title.as_str()));
+        if title.is_some_and(|first| first != rec.clean_title
+            && tokens::title_key(first) != tokens::title_key(&rec.clean_title)) {
+            *title = None;
+        }
+    }
+    for rec in records {
+        if rec.inferred_media_type != "movie" || rec.year.is_some()
+            || rec.tmdb_id.is_some() || rec.imdb_id.is_some() {
+            continue;
+        }
+        let Some((parent, _)) = rec.alist_path.rsplit_once('/') else { continue };
+        let leaf = parent.rsplit('/').next().unwrap_or("");
+        if matches!(titles.get(parent), Some(None))
+            && !parser::is_collection_or_category_folder(leaf)
+            && !parser::is_generic_non_title(leaf) {
+            reviews.entry(rec.path_hash).or_insert("同一物理目录有多个片名，文件归属不明");
+        }
+    }
+}
+
 /// 同季多文件集号差分补全：
 /// - 当同一剧集同一季出现 >= 3 个不同文件全部挤在 E01（无 air_date）时，剥离最长公共前后缀抽出真实集号，缺少数字证据时保留原集号；
 /// - 当整季 >= 80% 文件塌缩到同一个非 E01 集号（如续集名 `僵尸道长2` / `壹号皇庭5` 被误判为集号）时，仅在差异段能抽出真实集号时补全，避免误伤同集多版本。

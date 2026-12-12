@@ -339,11 +339,17 @@ async fn local_links(
     Ok(rows.into_iter().map(|row| (row.path_hash, row)).collect())
 }
 
-struct FolderMatch {
+pub(crate) struct FolderMatch {
     rank: i32,
-    work_id: Option<i64>,
-    confidence: i16,
-    reason: Option<&'static str>,
+    pub(crate) work_id: Option<i64>,
+    pub(crate) confidence: i16,
+    pub(crate) reason: Option<&'static str>,
+}
+
+impl FolderMatch {
+    pub(crate) fn is_manual(&self) -> bool {
+        self.rank <= 2 && self.work_id.is_some()
+    }
 }
 
 fn group_links<'a>(
@@ -803,6 +809,38 @@ pub struct SyncDryRunReport {
     pub samples: Vec<SyncDryRunSample>,
 }
 
+async fn preview_links(
+    conn: &mut sqlx::PgConnection,
+    records: &[ParsedStrmRecord],
+) -> Result<(HashMap<i64, PreviousFile>, HashMap<i64, LocalLink>)> {
+    let mut previous = HashMap::new();
+    let mut links = HashMap::new();
+    for chunk in records.chunks(1000) {
+        let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
+        let old = previous_files(conn, &hashes).await?;
+        links.extend(local_links(conn, chunk, &old, false).await?);
+        previous.extend(old);
+    }
+    Ok((previous, links))
+}
+
+pub(crate) async fn sandbox_matches(
+    conn: &mut sqlx::PgConnection,
+    samples: &[super::recognizer::RecognizeDebugResult],
+) -> Result<HashMap<String, FolderMatch>> {
+    let mut reviews = HashMap::new();
+    let records = deduplicate_paths(samples.iter().filter_map(|sample| {
+        let record = sample.record.as_ref()?;
+        if let Some(reason) = sample.parse_reason {
+            reviews.insert(record.path_hash, reason);
+        }
+        Some(record.clone())
+    }).collect());
+    let (_, links) = preview_links(conn, &records).await?;
+    Ok(group_links(&records, &links, &reviews).into_iter()
+        .map(|(root, group)| (root.to_owned(), group)).collect())
+}
+
 pub(super) async fn dry_run_diff(
     db: &PgPool,
     records: &[ParsedStrmRecord],
@@ -813,14 +851,7 @@ pub(super) async fn dry_run_diff(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let mut previous = HashMap::new();
-    let mut links = HashMap::new();
-    for chunk in records.chunks(1000) {
-        let hashes: Vec<_> = chunk.iter().map(|r| r.path_hash).collect();
-        let old = previous_files(&mut tx, &hashes).await?;
-        links.extend(local_links(&mut tx, chunk, &old, false).await?);
-        previous.extend(old);
-    }
+    let (previous, links) = preview_links(&mut tx, records).await?;
     let protected = |r: &ParsedStrmRecord| {
         previous
             .get(&r.path_hash)

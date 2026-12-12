@@ -40,6 +40,7 @@ impl Default for RecognizerOptions {
 pub struct RecognizeDebugResult {
     pub line_number: usize,
     pub record: Option<ParsedStrmRecord>,
+    pub parse_reason: Option<&'static str>,
     pub excluded_reason: Option<&'static str>,
     pub matched_rules: Vec<String>,
 }
@@ -51,10 +52,14 @@ pub fn test_recognize_lines(
     let recognizer = Recognizer::new(options);
     let mut results = Vec::with_capacity(lines.len());
     let mut records = Vec::new();
+    let mut reviews = std::collections::HashMap::new();
     for (i, line) in lines.iter().enumerate() {
         let mut matched_rules = Vec::new();
-        let excluded_reason = match recognizer.parse(line, &mut matched_rules) {
-            Ok(record) => {
+        let excluded_reason = match recognizer.parse_with_review(line, &mut matched_rules) {
+            Ok((record, reason)) => {
+                if let Some(reason) = reason {
+                    reviews.insert(record.path_hash, reason);
+                }
                 records.push(record);
                 None
             }
@@ -63,19 +68,23 @@ pub fn test_recognize_lines(
         results.push(RecognizeDebugResult {
             line_number: i + 1,
             record: None,
+            parse_reason: None,
             excluded_reason,
             matched_rules,
         });
     }
-    recognizer.refine(&mut records);
+    recognizer.refine_with_reviews(&mut records, &mut reviews);
     let mut records = records.into_iter();
     for result in &mut results {
         if result.excluded_reason.is_none() {
             result.record = records.next();
+            result.parse_reason = result.record.as_ref().and_then(|r| reviews.get(&r.path_hash).copied());
         }
     }
     results
 }
+
+const YEARLESS_TITLE_CONFLICT: &str = "无年份文件的片名与作品目录不一致";
 
 pub(super) struct Recognizer {
     filters: filter::Filters,
@@ -137,6 +146,7 @@ impl Recognizer {
         let mut parent_imdb = None;
         let mut folder_offset = 0;
         let mut id_root = None;
+        let mut range_folder = false;
         while let Some((above, segment)) = root.rsplit_once('/') {
             let repaired_seg = mojibake::repair_segment(segment);
             let (name, offset) = words::apply(&self.words, &repaired_seg, hits);
@@ -157,10 +167,11 @@ impl Recognizer {
                 .or_else(|| repaired_seg.trim().strip_suffix("全集"))
                 .or_else(|| repaired_seg.trim().strip_suffix('集'))
                 .is_some_and(|head| tokens::range(head.trim()));
+            let is_range = is_range_collection_subdir || tokens::range(&repaired_seg);
+            range_folder |= is_range || tokens::episode_bundle(&name);
             if token.title.is_empty()
                 || is_pure_year_dir
-                || tokens::range(&repaired_seg)
-                || is_range_collection_subdir
+                || is_range
                 || parser::is_auxiliary_subdir(&repaired_seg)
                 || parser::is_auxiliary_subdir(&token.title)
                 || token.special.is_some()
@@ -276,12 +287,14 @@ impl Recognizer {
             file.year
         };
         // 集号后的分集标题不是另一部作品，只有独立片名才参与冲突判断。
-        let title_conflict = !names_match && !file_title_generic
+        let independent_title = !names_match && !file_title_generic
             && !parser::is_generic_non_title(&folder.title)
             && !is_special && file.date.is_none()
-            && !parser::is_bare_or_tech_filename(&name)
+            && !parser::is_bare_or_tech_filename(&name);
+        let title_conflict = independent_title
             && (is_tv || folder.year.is_some() || parent_tmdb.is_some() || parent_imdb.is_some())
             && !tokens::title_key(&file.title).starts_with(&tokens::title_key(&folder.title));
+        let ambiguous_movie = !is_tv && file_year.is_none() && file.tmdb.is_none() && file.imdb.is_none();
         let mut review = if file.tmdb.zip(parent_tmdb).is_some_and(|(a, b)| a != b)
             || file.imdb.as_ref().zip(parent_imdb.as_ref()).is_some_and(|(a, b)| a != b)
         {
@@ -292,6 +305,12 @@ impl Recognizer {
             Some("目录与文件的片名冲突")
         } else if file.season.zip(parent_season).is_some_and(|(a, b)| a != b) && !is_special {
             Some("目录与文件的季号冲突")
+        } else if tokens::episode_bundle(&name) || tokens::range(&name) {
+            Some("文件名包含多集或分段范围")
+        } else if range_folder && ambiguous_movie {
+            Some("合集目录下缺少明确的单集或电影信息")
+        } else if independent_title && ambiguous_movie {
+            Some(YEARLESS_TITLE_CONFLICT)
         } else {
             None
         };
@@ -454,6 +473,15 @@ impl Recognizer {
 
     pub(super) fn refine(&self, records: &mut [ParsedStrmRecord]) {
         context::refine(records, &self.words);
+    }
+
+    pub(super) fn refine_with_reviews(
+        &self,
+        records: &mut [ParsedStrmRecord],
+        reviews: &mut std::collections::HashMap<i64, &'static str>,
+    ) {
+        self.refine(records);
+        context::review_siblings(records, reviews);
     }
 }
 

@@ -125,6 +125,22 @@ pattern!(
 );
 pattern!(BARE, r"^\d{1,3}$");
 pattern!(RANGE, r"^\d+\s*[-~～–]\s*\d+$");
+pattern!(
+    EPISODE_BUNDLE,
+    r"(?i)(?:^|[^a-z0-9])(?:parts?|episodes?|eps?|pt|s\d{1,2}e)[ ._-]*\d{1,4}[ ._]*(?:to|[-~～–至])[ ._]*(?:e|ep)?\d{1,4}(?:$|[^a-z0-9])|(?:^|[^0-9])第?\d{1,3}\s*[-~～–至]\s*\d{1,3}\s*(?:合集|全集|[集话期])|[\[【]\s*\d{1,3}\s*[-~～–]\s*\d{1,3}\s*[\]】]"
+);
+pattern!(
+    RELEASE_RESIDUE,
+    r"(?i)(?:^|[^a-z0-9])(?:xvid|divx|[xh][ ._-]?26[45]|dvdrip|bdrip|webrip|hevc|chdbits|hdsky|cmct|frds|chs|cht|dubbed|multi[ ._-]?audio)(?:$|[^a-z0-9])|[-_.](?:english|chinese|japanese|mandarin|cantonese)(?:$|[-_.])|(?:国粤双语|中英双语|简繁中字|英语中字|国语配音|字幕组)"
+);
+
+pub(super) fn episode_bundle(name: &str) -> bool {
+    EPISODE_BUNDLE.is_match(name)
+}
+
+pub(super) fn release_residue(title: &str) -> bool {
+    RELEASE_RESIDUE.is_match(title)
+}
 
 pub(super) fn trim(s: &str) -> &str {
     let mut cur = s.trim_matches(|c: char| c.is_whitespace() || "._-|".contains(c));

@@ -110,6 +110,18 @@ async function runDryRun() {
   }
 }
 
+const actionLabels = {
+  manual: '保留人工绑定',
+  reuse: '复用本地作品',
+  verify: '校验作品信息',
+  exact: '仅精确匹配',
+  llm: 'LLM 复核',
+  browse: '归入网盘目录',
+  archive: '保留待处理'
+}
+
+const confidenceLabels = { 1: '低', 2: '中', 3: '高' }
+
 function seasonEpisode(record) {
   const s = String(record.season_number ?? 0).padStart(2, '0')
   const e = String(record.episode_number ?? 1).padStart(2, '0')
@@ -147,7 +159,7 @@ function seasonEpisode(record) {
           </button>
         </div>
         <span class="text-xs text-slate-400">
-          {{ mode === 'sandbox' ? '实时查看片名、季集、特别篇与本地作品命中情况（0 API）' : '只读模拟全量重解析影响，确认无误后再去任务中心执行' }}
+          {{ mode === 'sandbox' ? '按本次样本和本地库预判处理方式，不调用外部接口。建议一起粘贴同目录文件。' : '只读模拟全量重解析影响，确认无误后再去任务中心执行' }}
         </span>
       </div>
 
@@ -205,7 +217,7 @@ function seasonEpisode(record) {
         </div>
         <div v-if="results.length > 0" class="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums">
           <div class="rounded-lg bg-slate-950/70 border border-slate-800 px-2.5 py-2">
-            <div class="text-[10px] text-slate-500">识别成功</div>
+            <div class="text-[10px] text-slate-500">已解析</div>
             <div class="text-emerald-300 font-bold mt-0.5">{{ stats.matched }}</div>
           </div>
           <div class="rounded-lg bg-slate-950/70 border border-slate-800 px-2.5 py-2">
@@ -225,7 +237,7 @@ function seasonEpisode(record) {
             <button
               v-for="opt in [
                 { key: 'all', label: '全部' },
-                { key: 'matched', label: '命中' },
+                { key: 'matched', label: '已解析' },
                 { key: 'excluded', label: '过滤' },
                 { key: 'local', label: '本地已有' }
               ]"
@@ -264,7 +276,7 @@ function seasonEpisode(record) {
                 <span v-if="item.record" class="font-semibold text-sm text-white truncate">
                   {{ item.record.clean_title }}
                 </span>
-                <span v-if="item.record?.en_title" class="text-[11px] text-slate-400 truncate">
+                <span v-if="item.record?.en_title && item.record.en_title !== item.record.clean_title" class="text-[11px] text-slate-400 truncate">
                   · {{ item.record.en_title }}
                 </span>
                 <span v-else-if="!item.record" class="text-xs text-rose-200">
@@ -273,7 +285,7 @@ function seasonEpisode(record) {
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <span
-                  v-if="item.record"
+                  v-if="item.record?.inferred_media_type === 'tv'"
                   class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono"
                 >
                   {{ seasonEpisode(item.record) }}
@@ -286,15 +298,21 @@ function seasonEpisode(record) {
                   本地已有 #{{ item.local_match.work_id }}
                 </span>
                 <span
-                  v-else-if="item.record"
-                  class="px-1.5 py-0.5 rounded bg-slate-900 text-slate-500 border border-slate-800 text-[10px]"
+                  v-if="item.action"
+                  class="px-1.5 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-800 text-[11px]"
                 >
-                  需新刮削
+                  {{ actionLabels[item.action] }}
                 </span>
               </div>
             </div>
 
             <div v-if="item.record" class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+              <span
+                class="px-1.5 py-0.5 rounded border"
+                :class="item.parse_confidence === 1 ? 'border-amber-500/30 text-amber-300' : 'border-slate-700 text-slate-300'"
+              >
+                {{ confidenceLabels[item.parse_confidence] }}置信度
+              </span>
               <span class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
                 {{ item.record.year || '年份未知' }}
               </span>
@@ -304,7 +322,7 @@ function seasonEpisode(record) {
                   ? 'bg-amber-950 text-amber-300 border border-amber-500/30'
                   : 'bg-sky-950 text-sky-300 border border-sky-500/30'"
               >
-                {{ item.record.inferred_media_type === 'movie' ? '电影' : '剧集' }} · {{ item.record.inferred_category }}
+                {{ item.parse_confidence === 1 ? '类型待确认' : item.record.inferred_media_type === 'movie' ? '电影' : '剧集' }} · {{ item.record.inferred_category }}
               </span>
               <span v-if="item.record.tmdb_id" class="px-1.5 py-0.5 rounded bg-sky-950 text-sky-300 border border-sky-500/30">
                 TMDB #{{ item.record.tmdb_id }}
@@ -318,6 +336,10 @@ function seasonEpisode(record) {
               <span v-if="item.record.version_tag" class="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-400">
                 {{ item.record.version_tag }}
               </span>
+            </div>
+
+            <div v-if="item.parse_reason" class="text-[11px] text-amber-300 break-words">
+              {{ item.parse_reason }}<span v-if="!item.local_match">，禁止直接绑定</span>
             </div>
 
             <div v-if="item.matched_rules?.length" class="flex flex-wrap items-center gap-1">

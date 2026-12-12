@@ -1194,7 +1194,7 @@ async fn scrape_single_folder_inner(
         }
         Ok(ResolvedFolder::LlmIneligible) => {
             let cfg = state.config.load();
-            if cfg.scraper_no_match_policy == "browse_folder" {
+            if browse_unmatched(&cfg.scraper_no_match_policy, folder.parse_confidence) {
                 resolver::convert_browse_folder(state, folder.id).await?;
             } else {
                 let mut tx = state.db.begin().await?;
@@ -1218,8 +1218,9 @@ async fn scrape_single_folder_inner(
             ).bind(no_match_key(&folder)).bind(effective_type).bind(folder.year).execute(&mut *tx).await?;
             let cfg = state.config.load();
             let waiting_for_llm = cfg.scraper_llm_enabled && !has_llm_result;
-            let browse_folder = cfg.scraper_no_match_policy == "browse_folder" && !waiting_for_llm;
-            let auto_local = !waiting_for_llm && cfg.scraper_no_match_policy != "browse_folder"
+            let browse_folder = !waiting_for_llm
+                && browse_unmatched(&cfg.scraper_no_match_policy, folder.parse_confidence);
+            let auto_local = !waiting_for_llm && !browse_folder && folder.parse_confidence > 1
                 && (cfg.scraper_no_match_policy == "auto_local"
                     || cfg
                         .scraper_auto_local_categories
@@ -1268,6 +1269,11 @@ async fn scrape_single_folder_inner(
     }
 
     Ok(())
+}
+
+// 低置信度目录不能通过自动转本地作品绕过复核。显式归档仍保留在待处理列表。
+pub(crate) fn browse_unmatched(policy: &str, confidence: i16) -> bool {
+    policy == "browse_folder" || (confidence <= 1 && policy == "auto_local")
 }
 
 fn tmdb_configured(state: &AppState) -> bool {

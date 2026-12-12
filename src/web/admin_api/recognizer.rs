@@ -70,54 +70,13 @@ fn merge_options(cfg: &crate::config::DynamicConfig, overrides: Option<DryRunOve
     options
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 struct LocalMatchInfo {
     work_id: i64,
     title: String,
     metadata_source: String,
 }
 
-/// 零 API 探测本地 `media_works` 是否已存在对应作品
-async fn probe_local_match(
-    db: &sqlx::PgPool,
-    record: &crate::sync::parser::ParsedStrmRecord,
-) -> Option<LocalMatchInfo> {
-    let row: Option<(i64, String, String)> = sqlx::query_as(
-        r#"
-        SELECT id, title, metadata_source
-        FROM media_works
-        WHERE media_type = $1
-          AND (
-            ($2::int4 IS NOT NULL AND tmdb_id = $2)
-            OR (
-              $2::int4 IS NULL
-              AND (lower(title) IN (lower($3), lower($4))
-                   OR lower(original_title) IN (lower($3), lower($4)))
-              AND year IS NOT DISTINCT FROM $5
-            )
-          )
-        ORDER BY (tmdb_id = $2) DESC NULLS LAST, id ASC
-        LIMIT 1
-        "#,
-    )
-    .bind(&record.inferred_media_type)
-    .bind(record.tmdb_id)
-    .bind(&record.clean_title)
-    .bind(record.en_title.as_deref().unwrap_or(&record.clean_title))
-    .bind(record.year)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-
-    row.map(|(work_id, title, metadata_source)| LocalMatchInfo {
-        work_id,
-        title,
-        metadata_source,
-    })
-}
-
-/// 识别规则沙箱：指定文本逐行测试识别结果，并附带本地库命中探测
 pub(super) async fn test_recognizer(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RecognizerTestReq>,
@@ -125,21 +84,42 @@ pub(super) async fn test_recognizer(
     if payload.lines.len() > 5000 {
         return Err((StatusCode::BAD_REQUEST, "单次最多测试 5000 行".into()));
     }
-    let options = merge_options(&state.config.load(), payload.overrides);
+    let cfg = state.config.load();
+    let options = merge_options(&cfg, payload.overrides);
     let results = test_recognize_lines(&payload.lines, &options);
+    let mut conn = state.db.acquire().await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let groups = crate::sync::batch_db::sandbox_matches(&mut conn, &results).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let ids: Vec<_> = groups.values().filter_map(|group| group.work_id).collect();
+    let works: HashMap<_, _> = sqlx::query_as::<_, LocalMatchInfo>(
+        "SELECT id AS work_id, title, metadata_source FROM media_works WHERE id = ANY($1)",
+    ).bind(&ids).fetch_all(&mut *conn).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter().map(|work| (work.work_id, work)).collect();
 
     let mut items = Vec::with_capacity(results.len());
     for result in results {
-        let local_match = match result.record.as_ref() {
-            Some(record) => probe_local_match(&state.db, record).await,
-            None => None,
-        };
+        let group = result.record.as_ref().and_then(|r| groups.get(&r.root_dir));
+        let local_match = group.and_then(|g| g.work_id).and_then(|id| works.get(&id));
+        let action = group.map(|g| {
+            if g.is_manual() { "manual" }
+            else if g.work_id.is_some() { "reuse" }
+            else if g.confidence == 3 { "verify" }
+            else if g.confidence == 2 { "exact" }
+            else if cfg.scraper_llm_enabled { "llm" }
+            else if crate::scraper::browse_unmatched(&cfg.scraper_no_match_policy, g.confidence) { "browse" }
+            else { "archive" }
+        });
         items.push(json!({
             "line_number": result.line_number,
             "record": result.record,
             "excluded_reason": result.excluded_reason,
             "matched_rules": result.matched_rules,
             "local_match": local_match,
+            "parse_confidence": group.map(|g| g.confidence),
+            "parse_reason": group.and_then(|g| g.reason),
+            "action": action,
         }));
     }
 

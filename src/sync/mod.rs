@@ -1000,7 +1000,7 @@ pub async fn run_sync_dry_run(
         }
     }
     drop(lines);
-    recognizer.refine(&mut records);
+    recognizer.refine_with_reviews(&mut records, &mut reviews);
     batch_db::dry_run_diff(&state.db, &deduplicate_paths(records), &reviews, report).await
 }
 
@@ -1231,7 +1231,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
 
             subtitle_index.attach(&mut parsed_records);
             drop(subtitle_index);
-            recognizer.refine(&mut parsed_records);
+            recognizer.refine_with_reviews(&mut parsed_records, &mut session.reviews);
             let deduped = if reparse {
                 deduplicate_paths(parsed_records)
             } else {
