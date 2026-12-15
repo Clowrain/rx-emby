@@ -41,8 +41,8 @@ const dryRunning = ref(false)
 const runningBatch = ref(false)
 const dryRunReport = ref(null)
 
-// Tier 4 网盘目录树（O(1) 懒加载）
-const parentId = ref(0)
+// Tier 4 网盘目录树（O(1) 懒加载；64-bit node_id 用字符串传递防 JS 浮点精度丢失）
+const parentId = ref('0')
 const breadcrumbs = ref([])
 const browseItems = ref([])
 const browseTotal = ref(0)
@@ -135,7 +135,7 @@ async function loadBrowseNodes(nextParentId = parentId.value) {
       offset: 0,
       limit: 120
     })
-    parentId.value = res.parent_id ?? 0
+    parentId.value = String(res.parent_id ?? '0')
     breadcrumbs.value = res.breadcrumbs || []
     browseItems.value = res.items || []
     browseTotal.value = res.total || 0
@@ -296,7 +296,7 @@ function enterDir(nodeId) {
 
 function goUp() {
   if (breadcrumbs.value.length <= 1) {
-    enterDir(0)
+    enterDir('0')
   } else {
     enterDir(breadcrumbs.value[breadcrumbs.value.length - 2].node_id)
   }
@@ -311,7 +311,7 @@ function tierSummary(tier) {
 
 onMounted(() => {
   loadStatus()
-  loadBrowseNodes(0)
+  loadBrowseNodes('0')
 })
 
 onUnmounted(() => {
@@ -576,14 +576,14 @@ onUnmounted(() => {
         <div class="flex flex-wrap items-center gap-1 text-xs">
           <button
             type="button"
-            @click="enterDir(0)"
+            @click="enterDir('0')"
             class="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white"
           >
             <Home class="w-3.5 h-3.5" />
             <span>根目录</span>
           </button>
           <button
-            v-if="parentId !== 0"
+            v-if="parentId !== '0'"
             type="button"
             @click="goUp"
             class="cursor-pointer inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white"

@@ -165,9 +165,13 @@ pub(super) async fn trigger_catalog_sync(
     })))
 }
 
+fn serialize_i64_str<S: serde::Serializer>(val: &i64, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&val.to_string())
+}
+
 #[derive(Deserialize)]
 pub(super) struct BrowseNodesQuery {
-    parent_id: Option<i64>,
+    parent_id: Option<String>,
     q: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
@@ -175,7 +179,9 @@ pub(super) struct BrowseNodesQuery {
 
 #[derive(Serialize, sqlx::FromRow)]
 struct AdminBrowseNodeItem {
+    #[serde(serialize_with = "serialize_i64_str")]
     node_id: i64,
+    #[serde(serialize_with = "serialize_i64_str")]
     parent_id: i64,
     node_kind: i16,
     name: String,
@@ -193,15 +199,25 @@ struct AdminBrowseNodeItem {
 
 #[derive(Serialize)]
 struct BrowseBreadcrumb {
+    #[serde(serialize_with = "serialize_i64_str")]
     node_id: i64,
     name: String,
+}
+
+fn parse_parent_id(raw: Option<&str>) -> Result<i64, (StatusCode, String)> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v
+            .parse::<i64>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "parent_id 格式无效".to_string())),
+        None => Ok(0),
+    }
 }
 
 pub(super) async fn list_browse_nodes(
     State(state): State<Arc<AppState>>,
     Query(q): Query<BrowseNodesQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let parent_id = q.parent_id.unwrap_or(0);
+    let parent_id = parse_parent_id(q.parent_id.as_deref())?;
     let offset = q.offset.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(100).clamp(1, 200);
     let keyword = q
@@ -290,7 +306,7 @@ pub(super) async fn list_browse_nodes(
     breadcrumbs.reverse();
 
     Ok(Json(json!({
-        "parent_id": parent_id,
+        "parent_id": parent_id.to_string(),
         "total": total,
         "offset": offset,
         "limit": limit,
@@ -552,4 +568,43 @@ pub(super) async fn archive_no_match_to_browse(
         "requested": ids.len(),
         "converted": converted,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browse_node_ids_serialize_as_exact_strings_and_parse_64bit_parent_id() {
+        let item = AdminBrowseNodeItem {
+            node_id: 4_461_650_523_909_888_424,
+            parent_id: -5_871_211_702_093_112_333,
+            node_kind: 0,
+            name: "动漫".into(),
+            full_path: "动漫/".into(),
+            folder_id: None,
+            work_id: None,
+            child_dir_count: 2,
+            file_count: 12447,
+            category: None,
+            inferred_media_type: None,
+            clean_title: None,
+            year: None,
+            scrape_state: None,
+        };
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["node_id"], "4461650523909888424");
+        assert_eq!(v["parent_id"], "-5871211702093112333");
+
+        let bc = BrowseBreadcrumb {
+            node_id: 4_461_650_523_909_888_424,
+            name: "动漫".into(),
+        };
+        assert_eq!(serde_json::to_value(&bc).unwrap()["node_id"], "4461650523909888424");
+
+        assert_eq!(parse_parent_id(None).unwrap(), 0);
+        assert_eq!(parse_parent_id(Some("4461650523909888424")).unwrap(), 4_461_650_523_909_888_424);
+        assert_eq!(parse_parent_id(Some("-5871211702093112333")).unwrap(), -5_871_211_702_093_112_333);
+        assert!(parse_parent_id(Some("bad")).is_err());
+    }
 }
