@@ -784,3 +784,65 @@ fn tightened_bundle_specials_season_prefix_index_bare_and_trailing_slash_guardra
     assert_eq!(v5[1].parse_reason, Some("清洗后的片名仍含编码、压制组或语言标签"));
 }
 
+
+#[test]
+fn index_ids_require_their_own_matching_title_and_year() {
+    let parse = |line: &str| {
+        super::Recognizer::new(&RecognizerOptions::default())
+            .parse_with_review(line, &mut vec![]).unwrap()
+    };
+    let (matched, review) = parse("同名作品 (2020) {tmdb-123} tt1234567/01.strm#/电影/同名作品 (2020)/同名作品.mkv");
+    assert_eq!(review, None);
+    assert_eq!(matched.tmdb_id, Some(123));
+    assert_eq!(matched.imdb_id.as_deref(), Some("tt1234567"));
+    for segment in ["另一作品 (2020) {tmdb-123} tt1234567", "{tmdb-123}", "同名作品 {tmdb-123}"] {
+        let (record, _) = parse(&format!("同名作品 (2020)/{segment}/01.strm#/电影/同名作品 (2020)/同名作品.mkv"));
+        assert_eq!((record.tmdb_id, record.imdb_id), (None, None), "{segment}");
+    }
+    let (split, review) = parse("目录作品 (2020) {tmdb-123}/01.strm#/电视剧/目录作品 (2020)/独立作品.S01E01.mkv");
+    assert_eq!(split.clean_title, "独立作品");
+    assert_eq!(split.tmdb_id, None);
+    assert_eq!(review, Some("目录与文件的片名冲突"));
+    for index in ["别名 {tmdb-456}", "同名作品 (2020) tt7654321", "同名作品 (2010) {tmdb-123}",
+                  "同名作品 (2020) {tmdb-456}/甲/乙/丙/丁"] {
+        let (record, review) = parse(&format!("{index}/01.strm#/电影/同名作品 (2020) {{tmdb-123}} tt1234567/同名作品.mkv"));
+        assert_eq!(record.tmdb_id, Some(123));
+        assert_eq!(record.imdb_id.as_deref(), Some("tt1234567"));
+        assert_eq!(review, Some("索引路径与物理路径的年份或 ID 冲突"));
+    }
+}
+
+#[test]
+fn tech_prefix_and_multiple_segment_ids_preserve_conflict_review() {
+    let parse = |line: &str| {
+        super::Recognizer::new(&RecognizerOptions::default())
+            .parse_with_review(line, &mut vec![]).unwrap()
+    };
+
+    // P1-01: 技术标签前缀后若仍有真实片名，不得吞掉片名并误归并到父目录作品。
+    let (diff_movie, review) = parse("/电影/盗梦空间 (2010) {tmdb-27205}/4K.星际穿越.mkv");
+    assert_eq!(diff_movie.clean_title, "星际穿越");
+    assert_eq!(review, Some("目录与文件的片名冲突"));
+
+    // 纯技术标签文件（无独立片名）仍可归属父目录。
+    let (bare_tech, bare_review) = parse("/电影/盗梦空间 (2010) {tmdb-27205}/4K.BDMV.mkv");
+    assert_eq!(bare_tech.clean_title, "盗梦空间");
+    assert_eq!(bare_review, None);
+
+    // P1-04: 同段出现多个不同 ID 时必须清零该冲突 ID 并标记复核；相同 ID 重复则保留。
+    let (right_multi, right_review) =
+        parse("/电影/同名作品 (2020) {tmdb-123} {tmdb-456}/同名作品.mkv");
+    assert_eq!(right_multi.tmdb_id, None);
+    assert_eq!(right_review, Some("目录与文件的外部 ID 冲突"));
+
+    let (left_multi, left_review) =
+        parse("同名作品 (2020) {tmdb-123} {tmdb-456}/01.strm#/电影/同名作品 (2020) {tmdb-123}/同名作品.mkv");
+    assert_eq!(left_multi.tmdb_id, Some(123));
+    assert_eq!(left_review, Some("索引路径与物理路径的年份或 ID 冲突"));
+
+    let (same_dup, same_review) =
+        parse("/电影/同名作品 (2020) {tmdb-123} [tmdbid=123] tt1234567/同名作品.mkv");
+    assert_eq!(same_dup.tmdb_id, Some(123));
+    assert_eq!(same_dup.imdb_id.as_deref(), Some("tt1234567"));
+    assert_eq!(same_review, None);
+}

@@ -5,7 +5,7 @@ pub(crate) mod mojibake;
 #[cfg(test)]
 mod tests;
 mod tokens;
-pub(crate) use tokens::title_key;
+pub(crate) use tokens::{has_explicit_episode_token, title_key};
 mod words;
 
 use super::parser::{self, ParsedStrmRecord};
@@ -84,6 +84,11 @@ pub fn test_recognize_lines(
     results
 }
 
+pub(super) fn scan_title_year(name: &str) -> (String, Option<i32>) {
+    let token = tokens::scan(name);
+    (token.title, token.year)
+}
+
 const YEARLESS_TITLE_CONFLICT: &str = "无年份文件的片名与作品目录不一致";
 const BARE_EPISODE_NEEDS_CONTEXT: &str = "纯数字文件名缺少季集目录或同级分集上下文";
 
@@ -159,6 +164,8 @@ impl Recognizer {
         let mut parent_explicit_special = false;
         let mut parent_tmdb = None;
         let mut parent_imdb = None;
+        let mut parent_tmdb_conflict = false;
+        let mut parent_imdb_conflict = false;
         let mut folder_offset = 0;
         let mut id_root = None;
         let mut range_folder = false;
@@ -171,6 +178,13 @@ impl Recognizer {
                 token.season = se_subdir_season;
             }
             parent_season = parent_season.or(token.season);
+            parent_tmdb_conflict |= token.tmdb_conflict
+                || parent_tmdb.zip(token.tmdb).is_some_and(|(a, b)| a != b);
+            parent_imdb_conflict |= token.imdb_conflict
+                || parent_imdb
+                    .as_deref()
+                    .zip(token.imdb.as_deref())
+                    .is_some_and(|(a, b)| a != b);
             parent_tmdb = parent_tmdb.or(token.tmdb);
             parent_imdb = parent_imdb.or_else(|| token.imdb.clone());
             parent_special = parent_special.or_else(|| token.special.clone());
@@ -286,7 +300,10 @@ impl Recognizer {
             && matches!(file.title.parse::<i32>(), Ok(1900..=2028))
             && !folder.title.is_empty()
             && folder.title != file.title;
-        let file_title_generic = parser::is_generic_non_title(&file.title) || file_title_is_pure_year;
+        let file_title_generic = parser::is_generic_non_title(&file.title) || file_title_is_pure_year
+            || (!is_tv && !folder.title.is_empty() && file.year.is_none()
+                && file.tmdb.is_none() && file.imdb.is_none()
+                && !name.bytes().all(|b| b.is_ascii_digit()) && parser::is_bare_or_tech_filename(&name));
         let folder_is_work = !folder.title.is_empty()
             && (names_match || file_title_generic || id_root.is_some() && !leaf.is_empty());
         let (preferred, alternate) = if is_tv
@@ -344,9 +361,17 @@ impl Recognizer {
                 || in_series_category_with_year)
             && !tokens::title_key(&file.title).starts_with(&tokens::title_key(&folder.title));
         let ambiguous_movie = !is_tv && file_year.is_none() && file.tmdb.is_none() && file.imdb.is_none();
-        let mut review = if file.tmdb.zip(parent_tmdb).is_some_and(|(a, b)| a != b)
-            || file.imdb.as_ref().zip(parent_imdb.as_ref()).is_some_and(|(a, b)| a != b)
-        {
+        let file_parent_tmdb_conflict = file.tmdb_conflict
+            || parent_tmdb_conflict
+            || file.tmdb.zip(parent_tmdb).is_some_and(|(a, b)| a != b);
+        let file_parent_imdb_conflict = file.imdb_conflict
+            || parent_imdb_conflict
+            || file
+                .imdb
+                .as_ref()
+                .zip(parent_imdb.as_ref())
+                .is_some_and(|(a, b)| a != b);
+        let mut review = if file_parent_tmdb_conflict || file_parent_imdb_conflict {
             Some("目录与文件的外部 ID 冲突")
         } else if file_year.zip(folder_year).is_some_and(|(a, b)| a.abs_diff(b) > 1) {
             Some("目录与文件的发行年份冲突")
@@ -373,22 +398,39 @@ impl Recognizer {
             None
         };
         let year = file_year.or(folder_year);
-        let right_tmdb_id = file.tmdb.or(parent_tmdb);
+        let right_tmdb_id = if file_parent_tmdb_conflict {
+            None
+        } else {
+            file.tmdb.or(parent_tmdb)
+        };
+        let right_imdb_id = if file_parent_imdb_conflict {
+            None
+        } else {
+            file.imdb.as_deref().or(parent_imdb.as_deref())
+        };
         let mut left_tmdb_id = None;
+        let mut left_imdb_id: Option<String> = None;
         let left = if self.ignore_left {
             String::new()
         } else {
             parser::lossy_url_decode(left)
         };
+        // 片名冲突的剧集按文件独立分组，校验索引 ID 时也只能使用该文件的片名。
+        if is_tv && title_conflict {
+            clean_title = file.title.clone();
+            en_title = file.english.clone();
+        }
         let mut left_title = None;
-        let mut left_id = None;
-        let mut year_conflict = false;
+        let mut index_conflict = false;
         for (position, segment) in left
             .rsplit('/')
             .filter(|s| !s.is_empty())
-            .take(4)
             .enumerate()
         {
+            // 深层索引也可能带有冲突 ID，普通上级分类无需重复扫描。
+            if position >= 4 && !segment.contains(['{', '[']) && !segment.to_ascii_lowercase().contains("tt") {
+                continue;
+            }
             let left_name = if position == 0 {
                 segment
                     .strip_suffix(".strm")
@@ -399,44 +441,35 @@ impl Recognizer {
             };
             let repaired_left = mojibake::repair_segment(left_name);
             let token = tokens::scan(&repaired_left);
-            if token.tmdb.is_some()
-                && year
-                    .zip(token.year)
-                    .is_some_and(|(right, left)| (right - left).abs() > 1)
-            {
-                year_conflict = true;
-            }
-            left_id = left_id.or(token.tmdb);
+            // 不同 ID 本身就是冲突证据，即使索引段缺少年份或片名也不能忽略。
+            index_conflict |= token.tmdb_conflict
+                || token.imdb_conflict
+                || right_tmdb_id.zip(token.tmdb).is_some_and(|(a, b)| a != b)
+                || right_imdb_id.zip(token.imdb.as_deref()).is_some_and(|(a, b)| a != b);
             if !token.title.is_empty()
                 && !parser::is_collection_or_category_folder(segment)
                 && !parser::is_auxiliary_subdir(segment)
                 && !parser::is_special_season_dir(segment)
             {
-                let names_agree = [&file, &folder].iter().any(|right| {
-                    !right.title.is_empty()
-                        && [Some(right.title.as_str()), right.english.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .any(|name| {
-                                [Some(token.title.as_str()), token.english.as_deref()]
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|other| {
-                                        tokens::title_key(name) == tokens::title_key(other)
-                                    })
-                            })
-                });
-                let year_agrees = year
-                    .is_none_or(|right| token.year.is_some_and(|left| (right - left).abs() <= 1));
-                if left_tmdb_id.is_none() && names_agree && year_agrees {
-                    left_tmdb_id = left_id;
+                let names_agree = std::iter::once(clean_title.as_str()).chain(en_title.as_deref())
+                    .filter(|name| !parser::is_generic_non_title(name))
+                    .any(|name| std::iter::once(token.title.as_str()).chain(token.english.as_deref())
+                        .any(|other| tokens::title_key(name) == tokens::title_key(other)));
+                if names_agree && (token.tmdb.is_some() || token.imdb.is_some()) {
+                    index_conflict |= year.zip(token.year).is_some_and(|(a, b)| a.abs_diff(b) > 1)
+                        || left_tmdb_id.zip(token.tmdb).is_some_and(|(a, b)| a != b)
+                        || left_imdb_id.as_deref().zip(token.imdb.as_deref()).is_some_and(|(a, b)| a != b);
+                    if year.is_none() || token.year.is_some() {
+                        left_tmdb_id = left_tmdb_id.or(token.tmdb);
+                        left_imdb_id = left_imdb_id.or(token.imdb);
+                    }
                 }
-                if left_title.is_none() && tokens::has_chinese(&token.title) {
+                if position < 4 && left_title.is_none() && tokens::has_chinese(&token.title) {
                     left_title = Some(token.title);
                 }
             }
         }
-        if year_conflict || right_tmdb_id.zip(left_tmdb_id).is_some_and(|(a, b)| a != b) {
+        if index_conflict {
             review = Some("索引路径与物理路径的年份或 ID 冲突");
         }
         if clean_title.is_empty() {
@@ -446,8 +479,6 @@ impl Recognizer {
         }
 
         let root_dir = if is_tv && title_conflict {
-            clean_title = file.title.clone();
-            en_title = file.english.clone();
             context::movie_key(parent.trim_start_matches('/'), &clean_title, file_year)
         } else if let Some(id_root) = id_root.filter(|_| !is_tv) {
             id_root.trim_start_matches('/').to_owned()
@@ -519,8 +550,10 @@ impl Recognizer {
             year,
             inferred_media_type: if is_tv { "tv" } else { "movie" }.into(),
             inferred_category: parser::infer_category_from_segments(&repaired_parent_refs, is_tv),
-            tmdb_id: right_tmdb_id.or(left_tmdb_id.filter(|_| !year_conflict)),
-            imdb_id: file.imdb.or(parent_imdb),
+            tmdb_id: right_tmdb_id.or(left_tmdb_id.filter(|_| !index_conflict)),
+            imdb_id: right_imdb_id
+                .map(str::to_owned)
+                .or_else(|| left_imdb_id.filter(|_| !index_conflict)),
             air_date: file.date,
             sub_title,
             is_special,

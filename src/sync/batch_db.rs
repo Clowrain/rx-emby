@@ -16,6 +16,7 @@ pub struct SyncDiffStats {
     pub new_media_items: i32,
     pub updated_folder_ids: Vec<i64>,
     pub deleted_work_ids: Vec<i64>,
+    pub browse_changed: bool,
 }
 
 #[cfg(test)]
@@ -343,6 +344,8 @@ pub(crate) struct FolderMatch {
     rank: i32,
     pub(crate) work_id: Option<i64>,
     pub(crate) confidence: i16,
+    tmdb_id: Option<i32>,
+    imdb_id: Option<String>,
     pub(crate) reason: Option<&'static str>,
 }
 
@@ -393,7 +396,13 @@ fn group_links<'a>(
                     None
                 }
             });
-            FolderMatch { rank: 8, work_id: None, confidence: 3, reason }
+            FolderMatch {
+                rank: 8, work_id: None, confidence: 3, reason,
+                tmdb_id: (folder.tmdb_ids.len() == 1).then(|| folder.tmdb_ids.iter().next().copied()).flatten(),
+                imdb_id: (folder.imdb_ids.len() == 1)
+                    .then(|| folder.imdb_ids.iter().next().map(|id| (*id).to_owned()))
+                    .flatten(),
+            }
         });
         let has_id = rec.tmdb_id.is_some() || rec.imdb_id.is_some();
         let lexical = super::recognizer::compute_parse_confidence(
@@ -408,10 +417,10 @@ fn group_links<'a>(
         let Some(work) = link.work_id else { continue; };
         if link.rank > 2 {
             // 旧路径和标题缓存不能替代本次解析的作品证据。
-            if folder.media_types.iter().any(|kind| Some(*kind) != link.target_media_type.as_deref())
+            if !folder.imdb_ids.is_empty() || folder.media_types.iter().any(|kind| Some(*kind) != link.target_media_type.as_deref())
                 || folder.tmdb_ids.iter().any(|id| Some(*id) != link.target_tmdb_id)
                 || folder.years.iter().any(|year| link.target_year.is_none_or(|y| y.abs_diff(*year) > 1))
-                || (link.rank != 3 && (rec.year.is_none() || rec.year != link.target_year || rec.imdb_id.is_some()))
+                || (link.rank != 3 && (rec.year.is_none() || rec.year != link.target_year))
             {
                 continue;
             }
@@ -607,6 +616,10 @@ enum DateReconciliation {
     Preview,
 }
 
+pub(crate) fn has_explicit_episode(file_name: &str) -> bool {
+    super::recognizer::has_explicit_episode_token(file_name)
+}
+
 async fn dated_episode_numbers<'a>(
     conn: &mut sqlx::PgConnection,
     records: impl IntoIterator<Item = &'a ParsedStrmRecord>,
@@ -616,13 +629,10 @@ async fn dated_episode_numbers<'a>(
     incremental: bool,
     reconciliation: DateReconciliation,
 ) -> Result<HashMap<i64, EpisodeNumber>> {
-    static EXPLICIT: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r"(?i)(?:(?-u:\b)EP?\d+|第\s*\d+\s*[集期话話回])").unwrap()
-    });
     let dated = |r: &ParsedStrmRecord| {
         r.inferred_media_type == "tv"
             && r.air_date.is_some()
-            && !EXPLICIT.is_match(&r.file_name)
+            && !has_explicit_episode(&r.file_name)
             && links
                 .get(&r.path_hash)
                 .is_none_or(|link| link.episode_offset.is_none())
@@ -915,7 +925,7 @@ pub(super) async fn dry_run_diff(
                     || old.en_title != folder.en_title
                     || old.year != folder.year
                     || old.parsed_tmdb_id != folder.tmdb_id
-                    || old.parsed_imdb_id != folder.imdb_id
+                    || old.parsed_imdb_id != groups[rec.root_dir.as_str()].imdb_id
                     || old.inferred_media_type != folder.inferred_media_type))
                 || old.root_dir != rec.root_dir
                 || old.work_id != work_id
@@ -1063,6 +1073,7 @@ pub(super) struct SyncStreamSession<'a> {
     touched_folder_ids: HashSet<i64>,
     inserted_file_folder_ids: HashSet<i64>,
     written_files: usize,
+    browse_changed: bool,
 }
 
 impl<'a> SyncStreamSession<'a> {
@@ -1124,6 +1135,7 @@ impl<'a> SyncStreamSession<'a> {
             touched_folder_ids: HashSet::new(),
             inserted_file_folder_ids: HashSet::new(),
             written_files: 0,
+            browse_changed: false,
         })
     }
 
@@ -1230,22 +1242,29 @@ impl<'a> SyncStreamSession<'a> {
                     "dir_key": dir_key, "content_hash": content_hash, "file_count": file_count,
                     "root_dir": r.root_dir, "raw_folder_name": r.raw_folder_name, "clean_title": r.clean_title,
                     "year": r.year, "media_type": r.inferred_media_type, "category": r.inferred_category,
-                    "tmdb_id": r.tmdb_id, "en_title": r.en_title, "imdb_id": r.imdb_id,
+                    "tmdb_id": group.tmdb_id, "en_title": r.en_title, "imdb_id": group.imdb_id,
                     "parse_confidence": group.confidence, "parse_reason": group.reason,
                     "work_id": group.work_id,
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })
                 }).collect();
+                let mut browse_works = HashMap::new();
                 if !empty_start {
                     let dir_keys: Vec<_> = chunk.iter().map(|r| compute_dir_key(&r.root_dir)).collect();
-                    let previous_work_ids: Vec<Option<i64>> = sqlx::query_scalar(
-                        "SELECT work_id FROM sync_folders WHERE dir_key = ANY($1)
-                         ORDER BY id FOR NO KEY UPDATE",
+                    let previous_work_ids: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+                        "SELECT f.id, f.work_id, b.work_id FROM sync_folders f
+                         LEFT JOIN browse_nodes b ON b.folder_id = f.id
+                         WHERE f.dir_key = ANY($1) ORDER BY f.id FOR NO KEY UPDATE OF f",
                     )
                     .bind(&dir_keys)
                     .fetch_all(&mut *self.tx)
                     .await?;
-                    self.affected_work_ids.extend(previous_work_ids.into_iter().flatten());
+                    for (id, work, browse_work) in previous_work_ids {
+                        self.affected_work_ids.extend(work);
+                        if let Some(wid) = browse_work {
+                            browse_works.insert(id, wid);
+                        }
+                    }
                 }
 
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
@@ -1269,9 +1288,7 @@ impl<'a> SyncStreamSession<'a> {
                            year = CASE WHEN sync_folders.is_locked THEN sync_folders.year ELSE EXCLUDED.year END,
                            inferred_media_type = CASE WHEN sync_folders.is_locked THEN sync_folders.inferred_media_type ELSE EXCLUDED.inferred_media_type END,
                            category = CASE WHEN sync_folders.is_locked THEN sync_folders.category ELSE EXCLUDED.category END,
-                           parsed_tmdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_tmdb_id
-                               WHEN $2 OR EXCLUDED.work_id IS DISTINCT FROM sync_folders.work_id THEN EXCLUDED.parsed_tmdb_id
-                               ELSE COALESCE(EXCLUDED.parsed_tmdb_id, sync_folders.parsed_tmdb_id) END,
+                           parsed_tmdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_tmdb_id ELSE EXCLUDED.parsed_tmdb_id END,
                            en_title = CASE WHEN sync_folders.is_locked THEN sync_folders.en_title ELSE EXCLUDED.en_title END,
                            parsed_imdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_imdb_id ELSE EXCLUDED.parsed_imdb_id END,
                            parse_version = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_version ELSE EXCLUDED.parse_version END,
@@ -1284,25 +1301,35 @@ impl<'a> SyncStreamSession<'a> {
                            work_id = CASE WHEN sync_folders.is_locked THEN sync_folders.work_id
                                ELSE EXCLUDED.work_id END,
                            is_locked = sync_folders.is_locked OR EXCLUDED.is_locked,
-                           scrape_state = CASE
-                               WHEN sync_folders.is_locked THEN sync_folders.scrape_state
-                               WHEN EXCLUDED.work_id IS NOT NULL THEN EXCLUDED.scrape_state
-                               WHEN $2 OR sync_folders.work_id IS NOT NULL OR sync_folders.parse_version < 2 THEN 'pending'
-                               WHEN sync_folders.scrape_state IN ('conflict', 'failed')
-                                 AND (sync_folders.clean_title, sync_folders.year) IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year) THEN 'pending'
-                               ELSE sync_folders.scrape_state END,
-                           conflict_reason = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                               OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN NULL ELSE sync_folders.conflict_reason END,
-                           conflict_kind = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                               OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN 0::smallint ELSE sync_folders.conflict_kind END,
-                           retry_count = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                               OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN 0::smallint ELSE sync_folders.retry_count END,
-                           next_retry_at = CASE WHEN NOT sync_folders.is_locked AND ($2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
-                               OR (sync_folders.scrape_state IN ('conflict', 'failed') AND (sync_folders.clean_title, sync_folders.year)
-                               IS DISTINCT FROM (EXCLUDED.clean_title, EXCLUDED.year))) THEN NULL ELSE sync_folders.next_retry_at END,
+                           (scrape_state, conflict_reason, conflict_kind, retry_count, next_retry_at) = (
+                               SELECT CASE WHEN sync_folders.is_locked THEN sync_folders.scrape_state
+                                           WHEN EXCLUDED.work_id IS NOT NULL THEN EXCLUDED.scrape_state
+                                           WHEN reset OR sync_folders.parse_version < 2 THEN 'pending'
+                                           ELSE sync_folders.scrape_state END,
+                                      CASE WHEN NOT reset THEN sync_folders.conflict_reason END,
+                                      CASE WHEN reset THEN 0::smallint ELSE sync_folders.conflict_kind END,
+                                      CASE WHEN reset THEN 0::smallint ELSE sync_folders.retry_count END,
+                                      CASE WHEN NOT reset THEN sync_folders.next_retry_at END
+                               FROM (SELECT NOT sync_folders.is_locked AND (
+                                   $2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
+                                   OR (sync_folders.scrape_state IN ('conflict', 'failed') AND
+                                       (sync_folders.parsed_tmdb_id, sync_folders.parsed_imdb_id, sync_folders.parse_confidence,
+                                        sync_folders.clean_title, sync_folders.en_title, sync_folders.year,
+                                        sync_folders.inferred_media_type, sync_folders.parse_reason)
+                                       IS DISTINCT FROM
+                                       (EXCLUDED.parsed_tmdb_id, EXCLUDED.parsed_imdb_id, EXCLUDED.parse_confidence,
+                                        EXCLUDED.clean_title, EXCLUDED.en_title, EXCLUDED.year,
+                                        EXCLUDED.inferred_media_type, EXCLUDED.parse_reason))
+                                   OR (sync_folders.scrape_state = 'no_match' AND NOT sync_folders.is_ignored AND
+                                       (sync_folders.parsed_tmdb_id, sync_folders.parsed_imdb_id, sync_folders.parse_confidence,
+                                        sync_folders.clean_title, sync_folders.en_title, sync_folders.year, sync_folders.inferred_media_type,
+                                        sync_folders.parse_reason, sync_folders.conflict_reason)
+                                       IS DISTINCT FROM
+                                       (EXCLUDED.parsed_tmdb_id, EXCLUDED.parsed_imdb_id, EXCLUDED.parse_confidence,
+                                        EXCLUDED.clean_title, EXCLUDED.en_title, EXCLUDED.year, EXCLUDED.inferred_media_type,
+                                        EXCLUDED.parse_reason, EXCLUDED.conflict_reason))
+                               ) AS reset) flags
+                           ),
                            updated_at = NOW()
                        RETURNING id, root_dir, (xmax = 0), work_id"#,
                 )
@@ -1312,6 +1339,9 @@ impl<'a> SyncStreamSession<'a> {
                 .await
                 .context("批量 UPSERT sync_folders 失败")?;
                 for (id, root, inserted, work_id) in rows {
+                    if browse_works.get(&id).is_some_and(|&old| Some(old) != work_id) {
+                        self.browse_changed |= crate::scraper::browse_tree::remove_browse_leaf(&mut self.tx, id).await?;
+                    }
                     self.dirty_folder_ids.insert(id);
                     self.touched_folder_ids.insert(id);
                     if inserted {
@@ -1579,6 +1609,23 @@ impl<'a> SyncStreamSession<'a> {
             .await?;
             self.affected_work_ids.extend(current_work_ids.into_iter().flatten());
 
+            let orphan_browse: Vec<i64> = sqlx::query_scalar(
+                r#"
+                SELECT b.folder_id
+                FROM browse_nodes b
+                JOIN sync_folders f ON f.id = b.folder_id
+                WHERE f.id = ANY($1) AND NOT f.is_locked AND NOT EXISTS (
+                    SELECT 1 FROM sync_files sf WHERE sf.folder_id = f.id
+                )
+                "#,
+            )
+            .bind(&dirty)
+            .fetch_all(&mut *self.tx)
+            .await?;
+            for fid in orphan_browse {
+                self.browse_changed |= crate::scraper::browse_tree::remove_browse_leaf(&mut self.tx, fid).await?;
+            }
+
             sqlx::query(
                 r#"
                 DELETE FROM sync_folders f
@@ -1718,6 +1765,7 @@ impl<'a> SyncStreamSession<'a> {
             new_media_items: self.new_folders_count,
             updated_folder_ids,
             deleted_work_ids,
+            browse_changed: self.browse_changed,
         })
     }
 }
@@ -1822,9 +1870,26 @@ mod tests {
         deduplicate_records, select_folders_with_inserted_files, subtitle_digest_changed,
         subtitles_digest,
     };
-    use super::{compute_dir_key, encode_version_flags, physical_root_dir, FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE};
 use crate::sync::parser::ParsedStrmRecord;
     use std::collections::HashSet;
+
+    #[test]
+    fn dated_episode_alignment_preserves_explicit_numbers_only() {
+        for code in [
+            "S01E07", "S1E7", "S0107", "SE01-07", "01x07", "EP07", "E7",
+            "第07集", "第七集", "第7期", "Ch07", "[07]", "S2020E07",
+        ] {
+            assert!(super::has_explicit_episode(&format!("节目_{code}.2024-05-18.mkv")), "{code}");
+        }
+        for name in [
+            "2024-05-18.mkv",
+            "2024.05.18.1920x1080.mkv",
+            "20240518.HEVC.mkv",
+            "节目.[2024].2024-05-18.mkv",
+        ] {
+            assert!(!super::has_explicit_episode(name), "{name}");
+        }
+    }
 
     fn sample_record(
         path_hash: i64,
@@ -1857,6 +1922,36 @@ use crate::sync::parser::ParsedStrmRecord;
             has_noise_prefix: false,
             subtitles: vec![],
         }
+    }
+
+    #[test]
+    fn sync_keeps_sibling_imdb_evidence_for_tmdb_cross_check() {
+        let first = sample_record(1, "作品", "E01.mkv", 50, Some(11));
+        let mut second = sample_record(2, "作品", "E02.mkv", 10, None);
+        let link = super::LocalLink {
+            path_hash: 1, work_id: Some(7), rank: 3, target_tmdb_id: Some(11),
+            target_year: Some(2024), target_title: Some("Test".into()), target_original: None,
+            target_media_type: Some("tv".into()), lock_folder: false,
+            season_override: None, episode_offset: None, manual: false,
+        };
+        let links = std::collections::HashMap::from([(1, link)]);
+        let single = super::group_links(std::slice::from_ref(&first), &links, &Default::default());
+        assert_eq!(single["作品"].work_id, Some(7));
+        second.imdb_id = Some("tt1234567".into());
+        let records = [first.clone(), second];
+        let group = super::group_links(&records, &links, &Default::default());
+        assert_eq!(group["作品"].work_id, None);
+        assert_eq!(group["作品"].tmdb_id, Some(11));
+        assert_eq!(group["作品"].imdb_id.as_deref(), Some("tt1234567"));
+
+        // P1-03: 同目录出现多个不同外部 ID 时，必须清除冲突 ID 并降级复核。
+        let third = sample_record(3, "作品", "E03.mkv", 20, Some(22));
+        let conflict_records = [first, third];
+        let conflict_group = super::group_links(&conflict_records, &links, &Default::default());
+        assert_eq!(conflict_group["作品"].work_id, None);
+        assert_eq!(conflict_group["作品"].tmdb_id, None);
+        assert_eq!(conflict_group["作品"].confidence, 1);
+        assert_eq!(conflict_group["作品"].reason, Some("同目录存在多个外部 ID"));
     }
 
     #[test]

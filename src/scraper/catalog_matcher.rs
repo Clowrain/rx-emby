@@ -193,6 +193,7 @@ fn matches_ascii_word_boundary(haystack_lower: &str, needle_norm: &str) -> bool 
     if has_cjk(needle_norm) {
         return true;
     }
+    let Some(first) = needle_norm.chars().next() else { return false; };
     let hay_bytes = haystack_lower.as_bytes();
     let mut start = 0;
     while let Some(pos) = haystack_lower[start..].find(needle_norm) {
@@ -203,7 +204,7 @@ fn matches_ascii_word_boundary(haystack_lower: &str, needle_norm: &str) -> bool 
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + first.len_utf8();
     }
     false
 }
@@ -224,7 +225,8 @@ pub fn pick_best_catalog_hit(
         if !passes_length_guardrail(&c.norm_title, is_exact, local_year, c.year) {
             return false;
         }
-        if !super::year_matches(local_year, c.year) || (local_year.is_none() && !is_exact) {
+        let undated_tmdb = c.year.is_none() && c.tmdb_id.is_some();
+        if (!undated_tmdb && !super::year_matches(local_year, c.year)) || (local_year.is_none() && !is_exact) {
             return false;
         }
         if !is_exact {
@@ -310,7 +312,7 @@ pub(super) async fn match_catalog_in_db(
         FROM catalog_titles
         WHERE media_type = $1
           AND norm_title = ANY($2)
-          AND ($3::smallint IS NULL OR abs(year - $3) <= 1)
+          AND ($3::smallint IS NULL OR (year IS NULL AND tmdb_id IS NOT NULL) OR abs(year - $3) <= 1)
         ORDER BY char_len DESC, popularity DESC
         LIMIT 13
         "#,
@@ -350,7 +352,7 @@ pub(super) async fn match_catalog_in_db(
           AND char_len >= 3
           AND norm_title <% $2
           AND position(norm_title in $2) > 0
-          AND ($3::smallint IS NULL OR abs(year - $3) <= 1)
+          AND ($3::smallint IS NULL OR (year IS NULL AND tmdb_id IS NOT NULL) OR abs(year - $3) <= 1)
         ORDER BY char_len DESC, popularity DESC
         LIMIT 13
         "#,
@@ -1016,6 +1018,20 @@ mod tests {
             norm_title: norm,
             year,
             popularity: pop,
+        }
+    }
+
+    #[test]
+    fn multibyte_word_boundary_retries_and_undated_tmdb_stays_unique() {
+        for name in ["あいうえおか", "가나다라마바사"] {
+            let pick = |raw: &str, hits| pick_best_catalog_hit(hits, &normalize_catalog_title(raw), raw, &[], Some(2020));
+            let candidate = hit(name, None, Some(12), 0.0);
+            let raw = format!("x{name} / {name}");
+            assert!(pick(&raw, vec![candidate.clone()]).is_some());
+            assert!(pick(&format!("x{name}"), vec![candidate.clone()]).is_none());
+            assert!(pick(&raw, vec![candidate, hit(name, None, Some(13), 99.0)]).is_none());
+            assert!(pick(&raw, vec![hit(name, None, None, 1.0)]).is_none());
+            assert!(pick(&raw, vec![hit(name, Some(2010), Some(12), 1.0)]).is_none());
         }
     }
 

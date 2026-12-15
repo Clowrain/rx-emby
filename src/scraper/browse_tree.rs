@@ -220,7 +220,7 @@ async fn refresh_ancestors_upward(
 /// 同步删掉过期 `sync_folders` 后调用：清理因 ON DELETE CASCADE 留下的空虚拟目录并修复聚合计数。
 pub async fn prune_empty_browse_dirs(db: &PgPool) -> Result<u64> {
     let mut total_deleted = 0u64;
-    for _ in 0..16 {
+    loop {
         let res = sqlx::query(
             r#"
             DELETE FROM browse_nodes p
@@ -238,26 +238,28 @@ pub async fn prune_empty_browse_dirs(db: &PgPool) -> Result<u64> {
             break;
         }
     }
-    if total_deleted > 0 {
-        // 仅在确实删掉节点时修正上层计数
-        let _ = sqlx::query(
-            r#"
-            UPDATE browse_nodes p
-            SET child_dir_count = sub.cnt,
-                file_count = sub.files,
-                updated_at = NOW()
-            FROM (
-                SELECT parent_id, COUNT(*)::int AS cnt, COALESCE(SUM(file_count), 0)::int AS files
-                FROM browse_nodes
-                GROUP BY parent_id
-            ) sub
-            WHERE p.node_id = sub.parent_id AND p.node_kind = 0
-              AND (p.child_dir_count IS DISTINCT FROM sub.cnt OR p.file_count IS DISTINCT FROM sub.files)
-            "#,
+    // 级联删除叶子后父目录可能仍非空。直接汇总存活叶子，避免读取尚未更新的子目录计数。
+    sqlx::query(
+        r#"
+        WITH RECURSIVE files(parent_id, file_count) AS (
+            SELECT parent_id, file_count FROM browse_nodes WHERE node_kind = 1
+            UNION ALL
+            SELECT p.parent_id, f.file_count FROM files f
+            JOIN browse_nodes p ON p.node_id = f.parent_id AND p.node_kind = 0
+        ), totals AS (
+            SELECT parent_id, SUM(file_count)::int AS files FROM files GROUP BY parent_id
+        ), children AS (
+            SELECT parent_id, COUNT(*)::int AS cnt FROM browse_nodes GROUP BY parent_id
         )
-        .execute(db)
-        .await;
-    }
+        UPDATE browse_nodes p
+        SET child_dir_count = c.cnt, file_count = t.files, updated_at = NOW()
+        FROM children c JOIN totals t USING (parent_id)
+        WHERE p.node_id = c.parent_id AND p.node_kind = 0
+          AND (p.child_dir_count, p.file_count) IS DISTINCT FROM (c.cnt, t.files)
+        "#,
+    )
+    .execute(db)
+    .await?;
     Ok(total_deleted)
 }
 
@@ -271,6 +273,32 @@ pub async fn has_any_browse_nodes(db: &PgPool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要 TEST_DATABASE_URL，使用单连接临时表"]
+    async fn leaf_removal_updates_shared_ancestors_and_prunes_last_branch() -> Result<()> {
+        let db = sqlx::postgres::PgPoolOptions::new().max_connections(1)
+            .connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+        sqlx::query("CREATE TEMP TABLE browse_nodes(node_id bigint PRIMARY KEY, parent_id bigint,
+            node_kind smallint, name text, full_path text, folder_id bigint, work_id bigint,
+            child_dir_count int, file_count int, updated_at timestamptz)").execute(&db).await?;
+        let mut tx = db.begin().await?;
+        upsert_browse_leaf(&mut tx, 1, 11, "根/分组/甲", 3).await?;
+        upsert_browse_leaf(&mut tx, 2, 12, "根/分组/乙", 5).await?;
+        tx.commit().await?;
+        sqlx::query("DELETE FROM browse_nodes WHERE folder_id = 1").execute(&db).await?;
+        assert_eq!(prune_empty_browse_dirs(&db).await?, 0);
+        let counts: Vec<(i32, i32)> = sqlx::query_as(
+            "SELECT child_dir_count, file_count FROM browse_nodes WHERE node_kind = 0"
+        ).fetch_all(&db).await?;
+        assert_eq!(counts, [(1, 5), (1, 5)]);
+        let mut tx = db.begin().await?;
+        assert!(remove_browse_leaf(&mut tx, 2).await?);
+        assert!(!remove_browse_leaf(&mut tx, 2).await?);
+        tx.commit().await?;
+        assert!(!has_any_browse_nodes(&db).await?);
+        Ok(())
+    }
 
     #[test]
     fn plan_browse_path_splits_nested_dirs_and_single_file_suffix() {

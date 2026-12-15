@@ -185,7 +185,9 @@ pub async fn bind_folder_to_external(
 }
 
 pub async fn convert_folder_to_local_work(state: &AppState, folder_id: i64) -> Result<i64> {
-    convert_local(state, folder_id, true).await
+    convert_local_checked(state, folder_id, true, None)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("目录不存在或已由其他操作处理"))
 }
 
 /// 本地作品的跨实例稳定标识：基于归一化后的目录路径取 sha256 前 16 位 hex，
@@ -205,11 +207,27 @@ pub(super) fn local_external_id(root_dir: &str) -> String {
     format!("local:{hex}")
 }
 
-pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool) -> Result<i64> {
+pub(super) async fn convert_local_checked(
+    state: &AppState,
+    folder_id: i64,
+    manual: bool,
+    expected_content_hash: Option<i64>,
+) -> Result<Option<i64>> {
     let mut tx = state.db.begin().await?;
-    let (kind, title, year, category, root_dir): (String, String, Option<i32>, String, String) = sqlx::query_as(
-        "SELECT inferred_media_type, clean_title, year::int, category, root_dir FROM sync_folders WHERE id=$1 FOR UPDATE",
+    let (kind, title, year, category, root_dir, current_hash): (
+        String,
+        String,
+        Option<i32>,
+        String,
+        String,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT inferred_media_type, clean_title, year::int, category, root_dir, content_hash FROM sync_folders WHERE id=$1 FOR UPDATE",
     ).bind(folder_id).fetch_one(&mut *tx).await?;
+    if expected_content_hash.is_some_and(|expected| current_hash != expected) {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     let id = sqlx::query_scalar(
         "INSERT INTO media_works (media_type,title,year,category,metadata_source,external_id,metadata_version,metadata_fetched_at)
          VALUES ($1,$2,$3,$4,'local',$5,2,NOW())
@@ -221,7 +239,22 @@ pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool
         "INSERT INTO media_work_details (work_id, overview, tmdb_metadata)
          VALUES ($1, NULL, '{}') ON CONFLICT (work_id) DO NOTHING",
     ).bind(id).execute(&mut *tx).await?;
-    attach(&mut tx, folder_id, id, "local_verified", manual, None).await?;
+    if !attach_with_states(
+        &mut tx,
+        folder_id,
+        id,
+        "local_verified",
+        manual,
+        None,
+        &["pending", "failed"],
+        expected_content_hash,
+        None,
+    )
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
     if kind == "tv" {
         seed_local_episodes(&mut tx, id, folder_id).await?;
     }
@@ -230,25 +263,40 @@ pub(super) async fn convert_local(state: &AppState, folder_id: i64, manual: bool
     state.caches.browse_node_cache.invalidate_all();
     super::invalidate_admin_stats(state);
     super::broadcast_verified_work(state, id, &category);
-    Ok(id)
+    Ok(Some(id))
 }
 
 /// Tier 4（方案 4B）：将未匹配/非标准影视目录挂入独立「网盘目录」树，零污染海报墙且 100% 复用既有播放链。
 pub async fn convert_browse_folder(state: &AppState, folder_id: i64) -> Result<i64> {
+    convert_browse_folder_checked(state, folder_id, None)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("目录不存在或已由其他操作处理"))
+}
+
+pub(super) async fn convert_browse_folder_checked(
+    state: &AppState,
+    folder_id: i64,
+    expected_content_hash: Option<i64>,
+) -> Result<Option<i64>> {
     let mut tx = state.db.begin().await?;
-    let (kind, raw_name, clean_title, year, root_dir, file_count): (
+    let (kind, raw_name, clean_title, year, root_dir, file_count, current_hash): (
         String,
         String,
         String,
         Option<i32>,
         String,
         i32,
+        i64,
     ) = sqlx::query_as(
-        "SELECT inferred_media_type, raw_folder_name, clean_title, year::int, root_dir, file_count FROM sync_folders WHERE id = $1 FOR UPDATE",
+        "SELECT inferred_media_type, raw_folder_name, clean_title, year::int, root_dir, file_count, content_hash FROM sync_folders WHERE id = $1 FOR UPDATE",
     )
     .bind(folder_id)
     .fetch_one(&mut *tx)
     .await?;
+    if expected_content_hash.is_some_and(|expected| current_hash != expected) {
+        tx.rollback().await?;
+        return Ok(None);
+    }
 
     let display_title = if !raw_name.trim().is_empty() {
         raw_name.chars().take(250).collect::<String>()
@@ -281,7 +329,7 @@ pub async fn convert_browse_folder(state: &AppState, folder_id: i64) -> Result<i
     .execute(&mut *tx)
     .await?;
 
-    attach_with_states(
+    if !attach_with_states(
         &mut tx,
         folder_id,
         id,
@@ -289,12 +337,14 @@ pub async fn convert_browse_folder(state: &AppState, folder_id: i64) -> Result<i
         false,
         None,
         &["pending", "failed", "no_match", "conflict"],
+        expected_content_hash,
+        Some(4),
     )
-    .await?;
-    sqlx::query("UPDATE sync_folders SET match_tier = 4 WHERE id = $1")
-        .bind(folder_id)
-        .execute(&mut *tx)
-        .await?;
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
 
     if kind == "tv" {
         seed_local_episodes(&mut tx, id, folder_id).await?;
@@ -304,7 +354,7 @@ pub async fn convert_browse_folder(state: &AppState, folder_id: i64) -> Result<i
     state.caches.metadata_tag_map_cache.invalidate_all();
     state.caches.browse_node_cache.invalidate_all();
     super::invalidate_admin_stats(state);
-    Ok(id)
+    Ok(Some(id))
 }
 
 pub(super) async fn store_detail(
@@ -334,7 +384,18 @@ pub(super) async fn store_detail(
          WHERE NOT (SELECT is_locked FROM media_works WHERE id = $1)
            AND media_work_details.overview IS DISTINCT FROM EXCLUDED.overview",
     ).bind(id).bind(c.overview).execute(&mut *tx).await?;
-    attach(&mut tx, folder_id, id, "verified", manual, None).await?;
+    attach_with_states(
+        &mut tx,
+        folder_id,
+        id,
+        "verified",
+        manual,
+        None,
+        &["pending", "failed"],
+        None,
+        Some(if manual { 0 } else { 1 }),
+    )
+    .await?;
     if c.media_type == "tv" {
         seed_local_episodes(&mut tx, id, folder_id).await?;
     }
@@ -353,7 +414,7 @@ pub(super) async fn attach(
     manual: bool,
     tmdb_id: Option<i32>,
 ) -> Result<()> {
-    attach_with_states(
+    let _ = attach_with_states(
         tx,
         folder_id,
         work_id,
@@ -361,6 +422,32 @@ pub(super) async fn attach(
         manual,
         tmdb_id,
         &["pending", "failed"],
+        None,
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn attach_with_checked_hash(
+    tx: &mut Transaction<'_, Postgres>,
+    folder_id: i64,
+    work_id: i64,
+    status: &str,
+    tmdb_id: Option<i32>,
+    expected_content_hash: i64,
+    match_tier: i16,
+) -> Result<bool> {
+    attach_with_states(
+        tx,
+        folder_id,
+        work_id,
+        status,
+        false,
+        tmdb_id,
+        &["pending", "failed"],
+        Some(expected_content_hash),
+        Some(match_tier),
     )
     .await
 }
@@ -373,13 +460,16 @@ async fn attach_with_states(
     manual: bool,
     tmdb_id: Option<i32>,
     allowed_states: &[&str],
-) -> Result<()> {
+    expected_content_hash: Option<i64>,
+    match_tier: Option<i16>,
+) -> Result<bool> {
     let previous_work = lock_folder(tx, folder_id).await?;
     let result = sqlx::query(
         "UPDATE sync_folders SET work_id=$1,scrape_state=$2,is_locked=is_locked OR $3,
            parsed_tmdb_id=CASE WHEN $3 THEN $4 ELSE parsed_tmdb_id END,
+           match_tier=CASE WHEN $3 THEN 0 ELSE COALESCE($8, match_tier) END,
            conflict_reason=NULL,conflict_kind=0,retry_count=0,next_retry_at=NULL,updated_at=NOW()
-         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state = ANY($6)))",
+         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state = ANY($6) AND ($7::bigint IS NULL OR content_hash = $7)))",
     )
     .bind(work_id)
     .bind(status)
@@ -387,11 +477,19 @@ async fn attach_with_states(
     .bind(tmdb_id)
     .bind(folder_id)
     .bind(allowed_states)
+    .bind(expected_content_hash)
+    .bind(match_tier)
     .execute(&mut **tx)
     .await?;
-    ensure!(result.rows_affected() == 1, "目录不存在或已由其他操作处理");
+    if result.rows_affected() == 0 {
+        if !manual && expected_content_hash.is_some() {
+            return Ok(false);
+        }
+        anyhow::bail!("目录不存在或已由其他操作处理");
+    }
     browse_tree::remove_browse_leaf(tx, folder_id).await?;
-    refresh_work_counts(tx, &[Some(work_id), previous_work]).await
+    refresh_work_counts(tx, &[Some(work_id), previous_work]).await?;
+    Ok(true)
 }
 
 pub(super) async fn lock_folder(

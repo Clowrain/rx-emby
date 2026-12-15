@@ -865,6 +865,7 @@ pub(super) async fn split_folder_to_new_work(
         r#"
         UPDATE sync_folders
         SET work_id = $1,
+            match_tier = 0,
             parsed_tmdb_id = NULL,
             scrape_state = 'verified',
             conflict_kind = 0, conflict_reason = NULL,

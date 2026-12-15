@@ -5,8 +5,6 @@ use std::collections::HashSet;
 
 static TMDB_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\{tmdb-(\d+)\}|\[tmdbid[=:\-](\d+)\]").unwrap());
-static YEAR_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[\(\[（](19\d{2}|20\d{2})[\)\]）]|\b(19\d{2}|20\d{2})\b").unwrap());
 static SEASON_DIR_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:(?:^|[\s._\-\[\(])Season\s*(\d{1,4})(?:$|[\s._\-\]\)])|(?:^|[\s._\-\[\(])S0*(\d{1,3})(?:$|[\s._\-\]\)])|第\s*(\d{1,3})\s*季)").unwrap()
 });
@@ -85,7 +83,7 @@ pub(super) fn video_stem_container(name: &str) -> Option<(&str, String)> {
 }
 
 /// 剥离域名与 ?sign= 参数，返回归一化且容错解码后的 AList 逻辑路径
-pub(super) fn extract_clean_alist_path(raw_url: &str) -> Option<String> {
+pub(crate) fn extract_clean_alist_path(raw_url: &str) -> Option<String> {
     let without_query = raw_url.split('?').next().unwrap_or(raw_url).trim();
     // 直接剥离 scheme://host，避免 Url::parse 把文件名里的 `#` 当作 URL fragment 截断
     let raw_path = if let Some((_, after_scheme)) = without_query.split_once("://") {
@@ -345,16 +343,21 @@ fn should_extract_from_filename_for_pure_tmdb(
     if trimmed.is_empty() {
         return true;
     }
-    let (_, parent_year) = extract_title_and_year(trimmed);
+    let (parent_clean, parent_year) = super::recognizer::scan_title_year(trimmed);
     if parent_year.is_some() {
         return false;
     }
-    if is_collection_or_category_folder(trimmed) || is_auxiliary_subdir(trimmed) {
+    if is_collection_or_category_folder(trimmed)
+        || is_auxiliary_subdir(trimmed)
+        || parent_clean.trim().ends_with("电影")
+    {
         return true;
     }
     grandparent_seg.is_some_and(|gp| {
         let gp_trimmed = gp.trim();
-        !gp_trimmed.is_empty() && is_collection_or_category_folder(gp_trimmed)
+        !gp_trimmed.is_empty()
+            && !is_category_bucket_dir(gp_trimmed)
+            && is_collection_or_category_folder(gp_trimmed)
     })
 }
 
@@ -445,17 +448,32 @@ fn clean_video_stem(file_name: &str) -> Option<String> {
 }
 
 pub(super) fn is_bare_or_tech_filename(stem_clean: &str) -> bool {
-    static BARE_EP_OR_TECH_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)^(?:S\d{1,3}E\d{1,4}|E\d{1,4}|EP\d{1,4}|第\s*\d+\s*[集话期]|CD\d+|DISC\s*\d+|PART\s*\d+|4K|2160P|1080P|720P|REMUX|BDMV)(?:$|[\s._\-\[\(])").unwrap()
+    static BARE_EP_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^(?:S\d{1,3}E\d{1,4}|E\d{1,4}|EP\d{1,4}|第\s*\d+\s*[集话期]|CD\d+|DISC\s*\d+|PART\s*\d+)(?:$|[\s._\-\[\(])").unwrap()
     });
-    stem_clean.is_empty()
-        || stem_clean.chars().all(|c| c.is_ascii_digit())
-        || BARE_EP_OR_TECH_RE.is_match(stem_clean)
+    static BARE_TECH_ONLY_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^(?:4K|2160P|1080P|720P|480P|REMUX|BDMV|ISO|HEVC|AVC|X264|X265|H264|H265|WEB-DL|BLURAY|HDR|DV|ATMOS|DTS|AAC)$").unwrap()
+    });
+    let trimmed = stem_clean.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().all(|c| c.is_ascii_digit())
+        || BARE_EP_PREFIX_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    let (title, _) = super::recognizer::scan_title_year(trimmed);
+    let t = title.trim();
+    t.is_empty()
+        || is_generic_non_title(t)
+        || t.split(|c: char| c.is_whitespace() || c == '.' || c == '_' || c == '-')
+            .filter(|w| !w.is_empty())
+            .all(|w| BARE_TECH_ONLY_RE.is_match(w))
 }
 
 pub fn extract_title_and_year_from_filename(file_name: &str) -> Option<(String, Option<i32>)> {
     let stem_clean = clean_video_stem(file_name)?;
-    Some(extract_title_and_year(&stem_clean))
+    let parsed = super::recognizer::scan_title_year(&stem_clean);
+    (!is_generic_non_title(&parsed.0)).then_some(parsed)
 }
 
 /// 为历史存量纯 {tmdb-xxx} 目录在刮削阶段提供自愈修正：
@@ -476,7 +494,7 @@ pub fn resolve_pure_tmdb_folder_title_year(
     if is_tv {
         if extract_season_from_dir(parent_seg).is_some() {
             if let Some(show_seg) = rev_segs.next() {
-                return Some(extract_title_and_year(show_seg));
+                return Some(super::recognizer::scan_title_year(show_seg));
             }
         }
         return None;
@@ -491,71 +509,6 @@ pub fn resolve_pure_tmdb_folder_title_year(
         }
     }
     None
-}
-
-fn extract_title_and_year(folder_name: &str) -> (String, Option<i32>) {
-    use chrono::Datelike;
-
-    // 先移除 {tmdb-12345} 标签
-    let without_tmdb = TMDB_ID_RE.replace_all(folder_name, "").trim().to_string();
-    let max_valid_year = chrono::Utc::now().year() + 2;
-
-    // 收集所有位于合理区间 [1900, 当前年+2] 且前面存在有效片名的年份候选，
-    // 优先取括号包裹的年份（如 "2040 (2019)"），其次取最后一个候选年份（避免将片名中的数字如 "2040"/"1917" 当成发行年份）。
-    let mut best_match: Option<(usize, i32, bool)> = None;
-    for caps in YEAR_RE.captures_iter(&without_tmdb) {
-        let full = match caps.get(0) {
-            Some(m) => m,
-            None => continue,
-        };
-        let is_bracketed = caps.get(1).is_some();
-        let yr = match caps
-            .get(1)
-            .or_else(|| caps.get(2))
-            .and_then(|m| m.as_str().parse::<i32>().ok())
-        {
-            Some(y) if (1900..=max_valid_year).contains(&y) => y,
-            _ => continue,
-        };
-
-        let prefix_clean = without_tmdb[..full.start()].trim_end_matches(|c: char| {
-            c == '(' || c == '[' || c == '（' || c == '.' || c == '-' || c.is_whitespace()
-        });
-        if prefix_clean.is_empty() {
-            // 年份处于最开头（前面没有任何片名，如目录就叫 "2040" 或 "1917"），这是片名本身，不能当成发行年份
-            continue;
-        }
-
-        match best_match {
-            None => best_match = Some((full.start(), yr, is_bracketed)),
-            Some((_, _, prev_bracketed)) => {
-                if is_bracketed || !prev_bracketed {
-                    best_match = Some((full.start(), yr, is_bracketed));
-                }
-            }
-        }
-    }
-
-    let (title_part, year) = if let Some((pos, yr, _)) = best_match {
-        (&without_tmdb[..pos], Some(yr))
-    } else {
-        (without_tmdb.as_str(), None)
-    };
-
-    let clean = title_part
-        .trim_end_matches(|c: char| {
-            c == '(' || c == '[' || c == '（' || c == '.' || c == '-' || c.is_whitespace()
-        })
-        .replace('.', " ")
-        .trim()
-        .to_string();
-
-    let final_title = if clean.is_empty() {
-        without_tmdb
-    } else {
-        clean
-    };
-    (final_title, year)
 }
 
 /// 多维版本标签提取与权重评分（分辨率 + 介质 + 动态范围 + 帧率 + 音轨规格 + 压制组/语言）
@@ -831,8 +784,11 @@ mod tests {
         let line = "刮削失败/115/电视剧/东南亚/泰国爱侣 (2017)/Season 1/泰国爱侣.2017.S01E01.strm#http://xiaoya.host:5678/d/🏷️我的115分享/电视剧/泰剧/泰国爱侣num中字/【百度num吧】泰剧《泰国爱侣》第01集【泰语中字】.mp4?sign=SIGN_STR";
         let rec = parse_strm_line(line).expect("应当成功解析");
 
-        assert_eq!(rec.clean_title, "泰国爱侣");
-        assert_eq!(rec.year, Some(2017));
+        // 左侧标注为刮削失败，不能用索引年份把带噪音的物理标题升级为高置信度。
+        let result = super::super::recognizer::test_recognize_lines(&[line.to_owned()], &Default::default());
+        assert_eq!(result[0].parse_reason, Some("目录与文件的片名冲突"));
+        assert!(rec.clean_title.contains("泰国爱侣"));
+        assert_eq!(rec.year, None);
         assert_eq!(rec.inferred_media_type, "tv");
         assert_eq!(rec.season_number, 1);
         assert_eq!(rec.episode_number, 1);
@@ -961,36 +917,46 @@ mod tests {
     }
 
     #[test]
+    fn pure_tmdb_repair_uses_token_cleaning_and_skips_version_only_files() {
+        let root = "电影/电影合集/{tmdb-123}";
+        let files = ["CD1.mkv".to_owned(), "[Group]星空之下.1080p.BluRay.x264.mkv".to_owned()];
+        assert_eq!(resolve_pure_tmdb_folder_title_year(root, false, &files), Some(("星空之下".into(), None)));
+        assert_eq!(resolve_pure_tmdb_folder_title_year(root, false, &files[..1]), None);
+        assert_eq!(resolve_pure_tmdb_folder_title_year("电影/星空之下 (2020)/{tmdb-123}", false, &files), None);
+    }
+
+    #[test]
     fn test_strm_real_world_pure_tmdb_specimens() {
         // 1. 电影合集/系列/分类目录（无年份）-> 必须从视频文件名提取真实片名
         let collection_cases = [
             (
                 "电影/4K系列/007系列电影/{tmdb-709}/007之十六.杀人执照..Licence.to.Kill.1989.mkv#http://127.0.0.1:5678/d/电影/4K系列/007系列电影/007之十六.杀人执照..Licence.to.Kill.1989.mkv",
-                "007之十六 杀人执照  Licence to Kill",
+                "007之十六 杀人执照", "Licence to Kill",
                 Some(1989),
             ),
             (
                 "电影/韩国/韩国电影（国语配音）/{tmdb-52120}/奶奶强盗团.Twilight.Gangsters.2010.HDTV.1080p.x265.3Audios.mkv#http://127.0.0.1:5678/d/电影/韩国/韩国电影（国语配音）/奶奶强盗团.Twilight.Gangsters.2010.HDTV.1080p.x265.3Audios.mkv",
-                "奶奶强盗团 Twilight Gangsters",
+                "奶奶强盗团", "Twilight Gangsters",
                 Some(2010),
             ),
             (
                 "音乐/演唱会/{tmdb-360580}/邓紫棋2013世界巡回演唱会.GEM.XXX.Live.2013.BluRay.1080p.mkv#http://127.0.0.1:5678/d/音乐/演唱会/邓紫棋2013世界巡回演唱会.GEM.XXX.Live.2013.BluRay.1080p.mkv",
-                "邓紫棋2013世界巡回演唱会 GEM XXX Live",
+                "邓紫棋2013世界巡回演唱会", "GEM XXX Live",
                 Some(2013),
             ),
         ];
-        for (line, expected_title, expected_year) in collection_cases {
+        for (line, expected_title, english, expected_year) in collection_cases {
             let rec = parse_strm_line(line).unwrap();
+            assert_eq!(rec.en_title.as_deref(), Some(english));
             assert_eq!(rec.clean_title, expected_title, "line={}", line);
             assert_eq!(rec.year, expected_year, "line={}", line);
         }
 
-        // 2. 独立电影目录（即使无年份且文件名只有版本号如 4K.帧琦映画），必须保留目录片名
+        // 2. 独立电影目录：文件名带 4K 前缀且剥离技术标签后仍有文字（如 4K.帧琦映画）时，不硬猜剥离片名（防止吞掉 4K.星际穿越 等真片名），交给 LLM；同名或纯技术文件名保留目录片名
         let movie_keep_parent = [
             (
                 "电影/香港/扎职2/{tmdb-993100}/4K.帧琦映画（粤语）.mp4#http://127.0.0.1:5678/d/电影/香港/扎职2/4K.帧琦映画（粤语）.mp4",
-                "扎职2",
+                "帧琦映画",
                 None,
             ),
             (
@@ -1044,11 +1010,13 @@ mod tests {
             assert_eq!(rec.year, expected_year, "line={}", line);
         }
 
-        // 4. 剧集 Season X/{tmdb-xxx} 多季目录 -> 跳过 Season X/{tmdb-xxx} 聚合到主剧集目录
+        // 4. 左侧纯 ID 目录不参与跨语言片名归并。
         let season_tmdb_line = "电视剧/英剧/安妮卡 (2021)/Season 2/{tmdb-130273}/Annika.2021.S02E01.1080p.WEB.h264-EDITH.chs.eng.mp4#http://127.0.0.1:5678/d/电视剧/英剧/安妮卡 (2021)/Season 2/Annika.2021.S02E01.1080p.WEB.h264-EDITH.chs.eng.mp4";
         let rec_season = parse_strm_line(season_tmdb_line).unwrap();
-        assert_eq!(rec_season.root_dir, "电视剧/英剧/安妮卡 (2021)");
-        assert_eq!(rec_season.clean_title, "安妮卡");
+        // 双语对应关系未经核验，独立文件名按冲突分组，不能从左侧纯 ID 段借用剧集 ID。
+        assert_eq!(rec_season.root_dir, "电视剧/英剧/安妮卡 (2021)/Season 2::annika");
+        assert_eq!(rec_season.clean_title, "Annika");
+        assert_eq!(rec_season.tmdb_id, None);
         assert_eq!(rec_season.year, Some(2021));
         assert_eq!(rec_season.season_number, 2);
         assert_eq!(rec_season.episode_number, 1);
@@ -1147,28 +1115,24 @@ mod tests {
     }
 
     #[test]
-    fn test_specials_and_nested_structural_subdirs_collapse_to_show_root() {
-        // 1. 豪斯医生 {tmdb-1408}/Specials -> 归回主剧根目录并保留正确剧名与年份
+    fn test_physical_path_takes_precedence_over_index_subdirs() {
+        // 索引中的独立 ID 和 Specials 不能覆盖文件中的 S08E23。
         let house = parse_strm_line(
             "电视剧/欧美/美剧（已刮削）/豪斯医生 (2004)/{tmdb-1408}/Specials/House.S08E23.1080p.strm#http://127.0.0.1:5678/d/电视剧/欧美/美剧（已刮削）/豪斯医生 (2004)/House.S08/House.S08E23.1080p.mkv",
         )
         .unwrap();
-        assert_eq!(
-            house.root_dir,
-            "电视剧/欧美/美剧（已刮削）/豪斯医生 (2004)/{tmdb-1408}"
-        );
-        assert_eq!(house.clean_title, "豪斯医生");
-        assert_eq!(house.year, Some(2004));
-        assert_eq!(house.tmdb_id, Some(1408));
+        assert_eq!(house.root_dir, "电视剧/欧美/美剧（已刮削）/豪斯医生 (2004)::house");
+        assert_eq!(house.clean_title, "House");
+        assert_eq!((house.season_number, house.episode_number), (8, 23));
+        assert_eq!(house.tmdb_id, None);
 
-        // 2. Specials 下仅含“第01话” -> 应回溯为 Season 0 Episode 1（不能落到 S01E01）
         let zichuan = parse_strm_line(
             "动漫/国漫/2021/紫川 (2021)/{tmdb-153869}/Specials/紫川·隐藏互动剧 第01话.strm#http://127.0.0.1:5678/d/每日更新/动漫/国漫/2021/2021.紫川/紫川·隐藏互动剧 第01话.mp4",
         )
         .unwrap();
-        assert_eq!(zichuan.root_dir, "动漫/国漫/2021/紫川 (2021)/{tmdb-153869}");
+        assert_eq!(zichuan.root_dir, "每日更新/动漫/国漫/2021/2021.紫川");
         assert_eq!(zichuan.clean_title, "紫川");
-        assert_eq!(zichuan.season_number, 0);
+        assert_eq!(zichuan.season_number, 1);
         assert_eq!(zichuan.episode_number, 1);
 
         // 3. 多层嵌套：Season 1/extras、Season 03/Subbed、{tmdb}/国语、第一季、Season 2020
@@ -1176,10 +1140,8 @@ mod tests {
             "电视剧/欧美/美剧（已刮削）/黑死病 (2018)/{tmdb-76303}/Season 1/extras/bonus.strm#http://127.0.0.1:5678/d/电视剧/黑死病/bonus.mkv",
         )
         .unwrap();
-        assert_eq!(
-            extras.root_dir,
-            "电视剧/欧美/美剧（已刮削）/黑死病 (2018)/{tmdb-76303}"
-        );
+        assert_eq!(extras.root_dir, "电视剧/黑死病");
+        assert_eq!(extras.tmdb_id, None);
         assert_eq!(extras.clean_title, "黑死病");
         assert_eq!(extras.season_number, 0);
 
@@ -1187,7 +1149,7 @@ mod tests {
             "刮削失败/动漫/爷青回/飞哥与小佛 (2007)/Season 03/Subbed/S03E01.strm#http://127.0.0.1:5678/d/飞哥与小佛/S03E01.mkv",
         )
         .unwrap();
-        assert_eq!(subbed.root_dir, "动漫/爷青回/飞哥与小佛 (2007)");
+        assert_eq!(subbed.root_dir, "飞哥与小佛");
         assert_eq!(subbed.clean_title, "飞哥与小佛");
         assert_eq!(subbed.season_number, 3);
 
@@ -1195,17 +1157,14 @@ mod tests {
             "电视剧/港台/TVB/青春训练班 (2022)/{tmdb-155769}/国语/S01E01.strm#http://127.0.0.1:5678/d/青春训练班/01.mkv",
         )
         .unwrap();
-        assert_eq!(
-            lang_sub.root_dir,
-            "电视剧/港台/TVB/青春训练班 (2022)/{tmdb-155769}"
-        );
+        assert_eq!(lang_sub.root_dir, "青春训练班");
         assert_eq!(lang_sub.clean_title, "青春训练班");
 
         let cn_season = parse_strm_line(
             "115/电视剧/欧洲其它/追迹 (2018)/{tmdb-81987}/第二季/S02E01.strm#http://127.0.0.1:5678/d/追迹/S02E01.mkv",
         )
         .unwrap();
-        assert_eq!(cn_season.root_dir, "电视剧/欧洲其它/追迹 (2018)/{tmdb-81987}");
+        assert_eq!(cn_season.root_dir, "追迹");
         assert_eq!(cn_season.clean_title, "追迹");
         assert_eq!(cn_season.season_number, 2);
 
@@ -1213,18 +1172,21 @@ mod tests {
             "115/电视剧/中国/2020s/二十不惑 (2020)/{tmdb-137680}/Season 2020/S2020E01.strm#http://127.0.0.1:5678/d/二十不惑/01.mkv",
         )
         .unwrap();
-        assert_eq!(
-            year_season.root_dir,
-            "电视剧/中国/2020s/二十不惑 (2020)/{tmdb-137680}"
-        );
+        assert_eq!(year_season.root_dir, "二十不惑");
         assert_eq!(year_season.clean_title, "二十不惑");
 
-        // 4. 真实衍生剧子目录（爱·回家之八时入席）不得被误剥
+        // 衍生剧名只有在物理目录中出现时才能决定归属。
         let spinoff = parse_strm_line(
             "电视剧/港台/TVB/爱·回家 (2012)/{tmdb-84791}/爱·回家之八时入席/S01E01.strm#http://127.0.0.1:5678/d/爱回家/S01E01.mkv",
         )
         .unwrap();
-        assert_eq!(spinoff.clean_title, "爱·回家之八时入席");
+        assert_eq!(spinoff.clean_title, "爱回家");
+        assert_eq!(spinoff.tmdb_id, None);
+        let physical = parse_strm_line("/电视剧/爱·回家 (2012)/爱·回家之八时入席/Season 1/S01E01.mkv").unwrap();
+        assert_eq!(physical.clean_title, "爱·回家之八时入席");
+        let special = parse_strm_line("/动漫/紫川 (2021) {tmdb-153869}/Specials/第01话.mp4").unwrap();
+        assert_eq!((special.season_number, special.episode_number), (0, 1));
+        assert_eq!(special.tmdb_id, Some(153869));
     }
 
     #[test]
@@ -1243,7 +1205,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s20_dir.season_number, 0);
-        assert_eq!(s20_dir.clean_title, "哥哥太爱我了怎么办");
+        assert_eq!(s20_dir.clean_title, "哥哥太爱我了怎么办-电影版");
+        assert_eq!(s20_dir.tmdb_id, None);
 
         // 3. EP001 正确识别为 E01
         let ep_rec = parse_strm_line(

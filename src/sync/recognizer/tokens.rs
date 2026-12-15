@@ -310,17 +310,82 @@ pub(super) struct Tokens {
     pub special_is_en_word_only: bool,
     pub tmdb: Option<i32>,
     pub imdb: Option<String>,
+    pub tmdb_conflict: bool,
+    pub imdb_conflict: bool,
     pub series_hint: bool,
+}
+
+/// 判断视频文件名（含扩展名）是否包含显式季集或分集编号，保护带日期文件不被播出日期改写集号。
+pub(crate) fn has_explicit_episode_token(file_name: &str) -> bool {
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(head, _)| head);
+    let normalized = stem.replace('_', " ");
+    let s = TMDB.replace_all(&normalized, " ");
+    let s = IMDB.replace_all(&s, " ");
+    let s = DATE.replace_all(&s, " ");
+    let s = SERIES_HINT.replace_all(&s, " ");
+    let s = BRACKET_NOISE.replace_all(&s, |c: &regex::Captures| {
+        if PAIR.is_match(&c[0]) {
+            c[0].to_owned()
+        } else {
+            " ".to_owned()
+        }
+    });
+    let s = PAREN_NOISE.replace_all(&s, " ");
+    let s = BRACKET_EP_RANGE.replace_all(&s, " ");
+    let s = TECH.replace_all(&s, "$1$3 $2$4");
+    let s = TECH.replace_all(&s, "$1$3 $2$4");
+    if PAIR.is_match(&s) {
+        return true;
+    }
+    EP.captures_iter(&s).any(|c| {
+        if let Some(m) = c.get(3) {
+            return number(m.as_str())
+                .is_some_and(|n| (1..=5000).contains(&n) && !(1900..=2099).contains(&n));
+        }
+        [1, 5, 7, 9]
+            .into_iter()
+            .filter_map(|idx| c.get(idx))
+            .find_map(|m| number(m.as_str()))
+            .is_some_and(|n| (1..=5000).contains(&n))
+    })
 }
 
 pub(super) fn scan(s: &str) -> Tokens {
     let normalized = s.replace('_', " ");
     let s = normalized.as_str();
-    let tmdb = TMDB
-        .captures(s)
-        .and_then(|c| c.get(1).or_else(|| c.get(2)))
-        .and_then(|m| m.as_str().parse().ok());
-    let imdb = IMDB.find(s).map(|m| m.as_str().to_ascii_lowercase());
+    let mut tmdb: Option<i32> = None;
+    let mut tmdb_conflict = false;
+    for cap in TMDB.captures_iter(s) {
+        if let Some(id) = cap
+            .get(1)
+            .or_else(|| cap.get(2))
+            .and_then(|m| m.as_str().parse::<i32>().ok())
+        {
+            match tmdb {
+                None => tmdb = Some(id),
+                Some(prev) if prev != id => tmdb_conflict = true,
+                _ => {}
+            }
+        }
+    }
+    if tmdb_conflict {
+        tmdb = None;
+    }
+    let mut imdb: Option<String> = None;
+    let mut imdb_conflict = false;
+    for m in IMDB.find_iter(s) {
+        let id = m.as_str().to_ascii_lowercase();
+        match &imdb {
+            None => imdb = Some(id),
+            Some(prev) if prev != &id => imdb_conflict = true,
+            _ => {}
+        }
+    }
+    if imdb_conflict {
+        imdb = None;
+    }
     let s = TMDB.replace_all(s, " ");
     let s = IMDB.replace_all(&s, " ");
     let date = DATE.captures_iter(&s).find_map(|c| {
@@ -655,6 +720,8 @@ pub(super) fn scan(s: &str) -> Tokens {
         special_is_en_word_only,
         tmdb,
         imdb,
+        tmdb_conflict,
+        imdb_conflict,
         series_hint,
     }
 }

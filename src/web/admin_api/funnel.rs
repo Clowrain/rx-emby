@@ -382,15 +382,20 @@ pub(super) async fn promote_browse_folder_local(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let row: Option<(Option<i64>, String, String, String, Option<i32>)> = sqlx::query_as(
-        "SELECT work_id, inferred_media_type, category, clean_title, year::int FROM sync_folders WHERE id = $1 FOR UPDATE",
+    let row: Option<(i64, String, String, String, Option<i32>)> = sqlx::query_as(
+        "SELECT f.work_id, f.inferred_media_type, f.category, f.clean_title, f.year::int
+         FROM sync_folders f JOIN media_works w ON w.id = f.work_id
+         JOIN browse_nodes b ON b.folder_id = f.id AND b.work_id = w.id AND b.node_kind = 1
+         WHERE f.id = $1 AND f.match_tier = 4 AND w.metadata_source = 'local' AND w.category = $2
+         FOR UPDATE OF f, w",
     )
     .bind(folder_id)
+    .bind(crate::scraper::browse_tree::BROWSE_CATEGORY)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let Some((existing_work_id, inferred_type, folder_cat, clean_title, folder_year)) = row else {
-        return Err((StatusCode::NOT_FOUND, "目录不存在".into()));
+    let Some((work_id, inferred_type, folder_cat, clean_title, folder_year)) = row else {
+        return Err((StatusCode::NOT_FOUND, "网盘目录叶节点不存在".into()));
     };
 
     let target_cat = req
@@ -422,52 +427,30 @@ pub(super) async fn promote_browse_folder_local(
         .unwrap_or(clean_title.as_str());
     let target_year = req.year.or(folder_year);
 
-    let work_id = if let Some(wid) = existing_work_id {
-        sqlx::query(
-            "UPDATE media_works SET category = $1, title = LEFT($2, 255), media_type = $3, year = $4, is_locked = TRUE, updated_at = NOW() WHERE id = $5",
-        )
-        .bind(target_cat)
-        .bind(target_title)
-        .bind(target_type)
-        .bind(target_year)
-        .bind(wid)
-        .execute(&mut *tx)
+    sqlx::query(
+        "UPDATE media_works SET category = $1, title = LEFT($2, 255), media_type = $3, year = $4, is_locked = TRUE, updated_at = NOW() WHERE id = $5",
+    )
+    .bind(target_cat)
+    .bind(target_title)
+    .bind(target_type)
+    .bind(target_year)
+    .bind(work_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sqlx::query(
+        "UPDATE sync_folders SET scrape_state = 'local_verified', match_tier = 0, is_locked = TRUE, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(folder_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::scraper::browse_tree::remove_browse_leaf(&mut tx, folder_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        sqlx::query(
-            "UPDATE sync_folders SET scrape_state = 'local_verified', is_locked = TRUE, updated_at = NOW() WHERE id = $1",
-        )
-        .bind(folder_id)
-        .execute(&mut *tx)
+    tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        crate::scraper::browse_tree::remove_browse_leaf(&mut tx, folder_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        wid
-    } else {
-        tx.commit()
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let wid = crate::scraper::resolver::convert_folder_to_local_work(&state, folder_id)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-        sqlx::query(
-            "UPDATE media_works SET category = $1, title = LEFT($2, 255), media_type = $3, year = $4, is_locked = TRUE, updated_at = NOW() WHERE id = $5",
-        )
-        .bind(target_cat)
-        .bind(target_title)
-        .bind(target_type)
-        .bind(target_year)
-        .bind(wid)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        wid
-    };
 
     state.caches.browse_node_cache.invalidate_all();
     state.caches.metadata_tag_map_cache.invalidate_all();

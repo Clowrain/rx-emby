@@ -1287,6 +1287,8 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
         }
         if stats.deleted_episodes > 0 {
             state.caches.collage_cache.invalidate_all();
+        }
+        if stats.deleted_episodes > 0 || stats.browse_changed {
             if let Err(err) = crate::scraper::browse_tree::prune_empty_browse_dirs(&state.db).await {
                 warn!("清理空物理目录树节点失败: {err:#}");
             }
