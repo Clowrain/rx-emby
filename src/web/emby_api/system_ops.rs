@@ -303,7 +303,7 @@ mod scheduled_task_tests {
     }
 
     #[tokio::test]
-    async fn scheduled_scrape_without_tmdb_key_reports_unavailable() {
+    async fn scheduled_scrape_without_tmdb_key_triggers_sweep_without_error() {
         let result = post_run_scheduled_task(
             State(test_state(true).await),
             HeaderMap::new(),
@@ -311,7 +311,7 @@ mod scheduled_task_tests {
             query(),
         )
         .await;
-        assert_eq!(result.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(result.unwrap(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

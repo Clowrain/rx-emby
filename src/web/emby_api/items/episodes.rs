@@ -336,6 +336,7 @@ pub(in crate::web::emby_api) async fn get_episodes_listing(
                   ON we.work_id = fx.work_id AND we.season_number = sfx.season_number AND we.episode_number = sfx.episode_number
                 WHERE fx.work_id IS NOT NULL AND fx.is_ignored = FALSE
                   AND m.active_folder_count > 0
+                  AND m.category <> '网盘目录'
             "#,
         );
         push_metadata_query_filters(state, user_id, q, &mut sql).await?;
@@ -510,6 +511,8 @@ mod sql_tests {
         assert!(selection < dedup_sort);
         assert!(implementation[selection..dedup_sort]
             .contains("JOIN media_works m ON m.id = fx.work_id"));
+        assert!(implementation[selection..dedup_sort]
+            .contains("m.category <> '网盘目录'"));
     }
 }
 

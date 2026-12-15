@@ -705,30 +705,41 @@ pub(super) async fn unbind_media_tmdb(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     if reset_to_staging {
-        sqlx::query(
+        let folder_ids: Vec<i64> = sqlx::query_scalar(
             r#"
             UPDATE sync_folders
             SET work_id = NULL,
                 parsed_tmdb_id = NULL,
                 scrape_state = 'pending',
+                match_tier = 0,
                 is_locked = FALSE,
                 retry_count = 0,
                 next_retry_at = NULL,
                 conflict_kind = 0, conflict_reason = NULL,
                 updated_at = NOW()
             WHERE work_id = $1
+            RETURNING id
             "#,
         )
         .bind(work_id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+        let mut browse_changed = false;
+        for fid in folder_ids {
+            browse_changed |= crate::scraper::browse_tree::remove_browse_leaf(&mut tx, fid)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
         refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
         tx.commit()
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+        if browse_changed {
+            state.caches.browse_node_cache.invalidate_all();
+        }
         invalidate_admin_stats(&state);
         invalidate_work_image_meta(&state, work_id).await;
         broadcast_work_visibility(&state, work_id, false).await;
@@ -746,6 +757,7 @@ pub(super) async fn unbind_media_tmdb(
         SET parsed_tmdb_id = NULL,
             is_locked = TRUE,
             scrape_state = 'verified',
+            match_tier = 0,
             conflict_kind = 0, conflict_reason = NULL,
             updated_at = NOW()
         WHERE work_id = $1
@@ -753,6 +765,14 @@ pub(super) async fn unbind_media_tmdb(
     )
     .bind(work_id)
     .execute(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let previous_work: Option<(String, Option<i32>, Option<i32>, String, Option<String>)> = sqlx::query_as(
+        "SELECT media_type, tmdb_id, year, title, original_title FROM media_works WHERE id = $1",
+    )
+    .bind(work_id)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -784,6 +804,18 @@ pub(super) async fn unbind_media_tmdb(
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some((media_type, old_tmdb_id, year, title, original_title)) = previous_work {
+        crate::scraper::invalidate_reusable_work(
+            &state,
+            &media_type,
+            old_tmdb_id,
+            year,
+            &title,
+            original_title.as_deref(),
+        )
+        .await;
+    }
 
     invalidate_admin_stats(&state);
     invalidate_work_image_meta(&state, work_id).await;
@@ -1503,6 +1535,9 @@ struct StagingFolderRow {
     category: String,
     scrape_state: String,
     conflict_reason: Option<String>,
+    parse_reason: Option<String>,
+    conflict_kind: i16,
+    external_id_conflict: bool,
     retry_count: i32,
     next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
     is_locked: bool,
@@ -1551,7 +1586,9 @@ pub(super) async fn list_staging_folders(
         "WITH filtered AS (
            SELECT f.id, f.root_dir AS folder_path, f.clean_title AS parsed_title,
                   f.year::int4 AS parsed_year, f.parsed_tmdb_id AS hint_tmdb_id,
-                  f.inferred_media_type AS media_type, f.category, f.scrape_state, f.conflict_reason,
+                  f.inferred_media_type AS media_type, f.category, f.scrape_state,
+                  COALESCE(f.conflict_reason, f.parse_reason) AS conflict_reason,
+                  f.parse_reason, f.conflict_kind, f.external_id_conflict,
                   f.retry_count::int4, f.next_retry_at, f.is_locked, f.is_ignored, f.priority_boost,
                   f.work_id, w.title AS work_title, f.file_count::bigint, f.updated_at,
                   COUNT(*) OVER() AS total_count,
@@ -1597,9 +1634,11 @@ pub(super) async fn list_staging_folders(
         Some("type_conflict") => " AND f.conflict_kind = 1",
         Some("title_conflict") => " AND f.conflict_kind = 2",
         Some("year_conflict") => " AND f.conflict_kind = 3",
+        Some("parse_reason") => " AND f.parse_reason IS NOT NULL",
+        Some("external_id_conflict") => " AND f.external_id_conflict",
         Some("has_hint") => " AND f.parsed_tmdb_id IS NOT NULL",
         Some("no_hint") => " AND f.parsed_tmdb_id IS NULL",
-        Some("no_reason") => " AND f.conflict_reason IS NULL",
+        Some("no_reason") => " AND COALESCE(f.conflict_reason, f.parse_reason) IS NULL AND NOT f.external_id_conflict",
         Some(_) => " AND FALSE",
     });
     let (items, total) = fetch_page::<StagingFolderRow>(&state.db, sql, limit, offset).await?;
@@ -1613,9 +1652,11 @@ pub(super) async fn list_staging_folders(
                         'type_conflict', COUNT(*) FILTER (WHERE conflict_kind = 1),
                         'title_conflict', COUNT(*) FILTER (WHERE conflict_kind = 2),
                         'year_conflict', COUNT(*) FILTER (WHERE conflict_kind = 3),
+                        'parse_reason', COUNT(*) FILTER (WHERE parse_reason IS NOT NULL),
+                        'external_id_conflict', COUNT(*) FILTER (WHERE external_id_conflict),
                         'has_hint', COUNT(*) FILTER (WHERE parsed_tmdb_id IS NOT NULL),
                         'no_hint', COUNT(*) FILTER (WHERE parsed_tmdb_id IS NULL),
-                        'no_reason', COUNT(*) FILTER (WHERE conflict_reason IS NULL)
+                        'no_reason', COUNT(*) FILTER (WHERE COALESCE(conflict_reason, parse_reason) IS NULL AND NOT external_id_conflict)
                     ) AS reasons
              FROM sync_folders
              WHERE is_ignored = $1 AND ($2::text IS NULL OR category = $2)
@@ -1648,6 +1689,7 @@ pub(super) async fn list_staging_folders(
         Some(status @ ("conflict" | "failed" | "no_match")) => stats["reasons"].get(status).cloned()
             .unwrap_or_else(|| json!({
                 "type_conflict": 0, "title_conflict": 0, "year_conflict": 0,
+                "parse_reason": 0, "external_id_conflict": 0,
                 "has_hint": 0, "no_hint": 0, "no_reason": 0
             })),
         _ => Value::Null,
@@ -1701,7 +1743,7 @@ pub(super) async fn scrape_staging_folder(
     Path(folder_id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     sqlx::query(
-        "UPDATE sync_folders SET scrape_state = 'pending', is_locked = FALSE, retry_count = 0, next_retry_at = NULL, conflict_kind = 0, conflict_reason = NULL WHERE id = $1",
+        "UPDATE sync_folders SET scrape_state = 'pending', match_tier = CASE WHEN work_id IS NULL THEN 0 ELSE match_tier END, is_locked = FALSE, retry_count = 0, next_retry_at = NULL, conflict_kind = 0, conflict_reason = NULL WHERE id = $1",
     )
     .bind(folder_id)
     .execute(&state.db)
@@ -1773,14 +1815,89 @@ pub(super) async fn toggle_ignore_staging_folder(
     Json(payload): Json<ToggleIgnoreReq>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let mut tx = state.db.begin().await.map_err(db_error)?;
-    let linked_work: Option<i64> = sqlx::query_scalar(
-        "UPDATE sync_folders SET is_ignored = $1, updated_at = NOW() WHERE id = $2 RETURNING work_id"
-    ).bind(payload.ignore).bind(folder_id).fetch_optional(&mut *tx).await.map_err(db_error)?.flatten();
+    let row: Option<(Option<i64>, i16, String, i32)> = sqlx::query_as(
+        "SELECT work_id, match_tier, root_dir, file_count FROM sync_folders WHERE id = $1 FOR UPDATE",
+    )
+    .bind(folder_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    let Some((linked_work, match_tier, root_dir, file_count)) = row else {
+        tx.rollback().await.ok();
+        return Err((StatusCode::NOT_FOUND, "目录不存在".into()));
+    };
+
+    let mut browse_changed = false;
+    let mut requeue_folder = false;
+    if payload.ignore {
+        sqlx::query(
+            "UPDATE sync_folders
+             SET is_ignored = TRUE,
+                 work_id = CASE WHEN match_tier = 4 THEN NULL ELSE work_id END,
+                 scrape_state = CASE WHEN match_tier = 4 THEN 'pending' ELSE scrape_state END,
+                 match_tier = CASE WHEN match_tier = 4 THEN 0 ELSE match_tier END,
+                 is_locked = CASE WHEN match_tier = 4 THEN FALSE ELSE is_locked END,
+                 updated_at = NOW()
+             WHERE id = $1",
+        )
+        .bind(folder_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        browse_changed |= crate::scraper::browse_tree::remove_browse_leaf(&mut tx, folder_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    } else if linked_work.is_none() {
+        sqlx::query(
+            "UPDATE sync_folders
+             SET is_ignored = FALSE,
+                 scrape_state = 'pending',
+                 match_tier = 0,
+                 retry_count = 0,
+                 next_retry_at = NULL,
+                 conflict_kind = 0,
+                 conflict_reason = NULL,
+                 updated_at = NOW()
+             WHERE id = $1",
+        )
+        .bind(folder_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        requeue_folder = true;
+    } else {
+        sqlx::query("UPDATE sync_folders SET is_ignored = FALSE, updated_at = NOW() WHERE id = $1")
+            .bind(folder_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        if match_tier == 4 {
+            if let Some(wid) = linked_work {
+                crate::scraper::browse_tree::upsert_browse_leaf(
+                    &mut tx,
+                    folder_id,
+                    wid,
+                    &root_dir,
+                    file_count,
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                browse_changed = true;
+            }
+        }
+    }
     if let Some(work_id) = linked_work {
         refresh_work_counts(&mut tx, &[work_id]).await.map_err(db_error)?;
     }
     tx.commit().await.map_err(db_error)?;
 
+    if browse_changed {
+        state.caches.browse_node_cache.invalidate_all();
+    }
+    if requeue_folder {
+        let _ = state.scraper.priority_tx.try_send(ScrapeTask::Folder(folder_id));
+        state.scraper.runtime.notify_wake();
+    }
     invalidate_admin_stats(&state);
     if let Some(work_id) = linked_work {
         invalidate_work_image_meta(&state, work_id).await;
@@ -1802,10 +1919,49 @@ pub(super) async fn batch_scrape_staging_folders(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<BatchScrapeReq>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut unique_ids = Vec::with_capacity(payload.folder_ids.len());
+    let mut seen = std::collections::HashSet::with_capacity(payload.folder_ids.len());
+    for fid in payload.folder_ids {
+        if seen.insert(fid) {
+            unique_ids.push(fid);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(Json(json!({
+            "status": "ok",
+            "queued": 0,
+            "rejected": 0,
+            "message": "没有可提交的重刮目录"
+        })));
+    }
+
+    let eligible_ids: Vec<i64> = sqlx::query_scalar(
+        r#"
+        UPDATE sync_folders
+        SET scrape_state = 'pending',
+            match_tier = 0,
+            retry_count = 0,
+            next_retry_at = NULL,
+            conflict_kind = 0,
+            conflict_reason = NULL,
+            updated_at = NOW()
+        WHERE id = ANY($1)
+          AND NOT is_locked
+          AND NOT is_ignored
+          AND work_id IS NULL
+          AND scrape_state IN ('pending', 'no_match', 'conflict', 'failed')
+        RETURNING id
+        "#,
+    )
+    .bind(&unique_ids)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_error)?;
+
     let mut queued = 0;
     let mut rejected = 0;
-    for fid in payload.folder_ids {
-        match state.scraper.priority_tx.try_send(ScrapeTask::Folder(fid)) {
+    for fid in eligible_ids {
+        match state.scraper.priority_tx.try_send(ScrapeTask::RetryFolder(fid)) {
             Ok(()) => queued += 1,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => rejected += 1,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -1821,6 +1977,7 @@ pub(super) async fn batch_scrape_staging_folders(
             .scraper
             .runtime
             .add_batch_items("批量刮削指定目录", queued);
+        invalidate_admin_stats(&state);
     }
     Ok(Json(json!({
         "status": if rejected == 0 { "ok" } else { "partial" },
@@ -1836,7 +1993,12 @@ pub(super) async fn retry_failed_scrapes(
     let res = sqlx::query(
         r#"
         UPDATE sync_folders
-        SET scrape_state = 'pending', retry_count = 0, next_retry_at = NULL, conflict_kind = 0, conflict_reason = NULL
+        SET scrape_state = 'pending',
+            match_tier = CASE WHEN work_id IS NULL THEN 0 ELSE match_tier END,
+            retry_count = 0,
+            next_retry_at = NULL,
+            conflict_kind = 0,
+            conflict_reason = NULL
         WHERE scrape_state IN ('failed', 'conflict') AND is_locked = FALSE AND is_ignored = FALSE
         "#,
     )
@@ -2403,11 +2565,11 @@ mod tests {
     fn year_sort_prefers_premiered_at_with_year_fallback() {
         assert_eq!(
             build_admin_media_order_clause(Some("year"), false),
-            "COALESCE(NULLIF(w.premiered_at, ''), CASE WHEN w.year IS NOT NULL THEN w.year::text || '-01-01' ELSE NULL END) DESC NULLS LAST, w.id DESC"
+            "COALESCE(NULLIF(m.premiered_at, ''), CASE WHEN m.year IS NOT NULL THEN m.year::text || '-01-01' ELSE NULL END) DESC NULLS LAST, m.id DESC"
         );
         assert_eq!(
             build_admin_media_order_clause(Some("year"), true),
-            "COALESCE(NULLIF(w.premiered_at, ''), CASE WHEN w.year IS NOT NULL THEN w.year::text || '-01-01' ELSE NULL END) ASC NULLS LAST, w.id ASC"
+            "COALESCE(NULLIF(m.premiered_at, ''), CASE WHEN m.year IS NOT NULL THEN m.year::text || '-01-01' ELSE NULL END) ASC NULLS LAST, m.id ASC"
         );
     }
 }

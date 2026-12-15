@@ -845,4 +845,115 @@ fn tech_prefix_and_multiple_segment_ids_preserve_conflict_review() {
     assert_eq!(same_dup.tmdb_id, Some(123));
     assert_eq!(same_dup.imdb_id.as_deref(), Some("tt1234567"));
     assert_eq!(same_review, None);
+    assert!(!same_dup.external_id_conflict);
+}
+
+#[test]
+fn ancestor_and_left_multi_segment_id_conflicts_are_preserved_independently() {
+    let parse = |line: &str| {
+        super::Recognizer::new(&RecognizerOptions::default())
+            .parse_with_review(line, &mut vec![])
+            .unwrap()
+    };
+
+    // P1-02 右侧：即使命中首个有效作品目录，仍须向上扫描剩余父级目录的外部 ID 冲突。
+    let (ancestor_conflict, review) =
+        parse("/电视剧/同名作品 {tmdb-123}/同名作品 {tmdb-456}/S01E01.mkv");
+    assert_eq!(ancestor_conflict.tmdb_id, None);
+    assert!(ancestor_conflict.external_id_conflict);
+    assert_eq!(review, Some("目录与文件的外部 ID 冲突"));
+
+    // 反例：父子目录携带相同 TMDB ID 不误判冲突。
+    let (ancestor_same, same_review) =
+        parse("/电视剧/同名作品 {tmdb-123}/同名作品 {tmdb-123}/S01E01.mkv");
+    assert_eq!(ancestor_same.tmdb_id, Some(123));
+    assert!(!ancestor_same.external_id_conflict);
+    assert_eq!(same_review, None);
+
+    // P1-02 左侧：跨段互斥 ID 即使在不同段或无片名段也必须检出并保留冲突标记。
+    let (left_cross_tmdb, left_tmdb_review) = parse(
+        "同名作品 (2020) {tmdb-111}/{tmdb-222}/01.strm#/电影/同名作品 (2020)/同名作品.mkv",
+    );
+    assert_eq!(left_cross_tmdb.tmdb_id, None);
+    assert!(left_cross_tmdb.external_id_conflict);
+    assert_eq!(left_tmdb_review, Some("索引路径与物理路径的年份或 ID 冲突"));
+
+    let (left_cross_imdb, left_imdb_review) = parse(
+        "同名作品 (2020) tt1111111/独立段 tt2222222/01.strm#/电影/同名作品 (2020)/同名作品.mkv",
+    );
+    assert_eq!(left_cross_imdb.imdb_id, None);
+    assert!(left_cross_imdb.external_id_conflict);
+    assert_eq!(left_imdb_review, Some("索引路径与物理路径的年份或 ID 冲突"));
+
+    // 反例：仅年份冲突但外部 ID 一致时，不置 external_id_conflict。
+    let (year_only, year_review) = parse(
+        "同名作品 (2010) {tmdb-123}/01.strm#/电影/同名作品 (2020) {tmdb-123}/同名作品.mkv",
+    );
+    assert_eq!(year_only.tmdb_id, Some(123));
+    assert!(!year_only.external_id_conflict);
+    assert_eq!(year_review, Some("索引路径与物理路径的年份或 ID 冲突"));
+
+    // P0-02：物理路径外部 ID 冲突即使随后被索引冲突覆写 review 文案，独立冲突标记仍必须保持 true。
+    let (overwritten, overwritten_review) = parse(
+        "同名作品 (2010) {tmdb-123}/01.strm#/电影/同名作品 (2020) {tmdb-123} {tmdb-456}/同名作品.mkv",
+    );
+    assert_eq!(overwritten.tmdb_id, None);
+    assert!(overwritten.external_id_conflict);
+    assert_eq!(overwritten_review, Some("索引路径与物理路径的年份或 ID 冲突"));
+}
+
+#[test]
+fn movie_disc_part_prefixes_preserve_independent_titles_and_pure_id_dirs_are_kept() {
+    let rec = super::Recognizer::new(&RecognizerOptions::default());
+
+    // P1-03 正例：CD1 / DISC 1 / PART 1 前缀后接独立电影正片名时不得吞掉片名并误绑父目录。
+    for file in ["CD1.星际穿越.mkv", "DISC 1.星际穿越.mkv", "PART 1.星际穿越.mkv"] {
+        let (record, review) = rec
+            .parse_with_review(&format!("/电影/盗梦空间 (2010) {{tmdb-27205}}/{file}"), &mut vec![])
+            .unwrap();
+        assert_eq!(record.clean_title, "星际穿越", "{file}");
+        assert_eq!(review, Some("目录与文件的片名冲突"), "{file}");
+    }
+
+    // P1-03 反例：纯分段/光盘技术文件名与剧集 S01E01 副标题仍保持归属父目录。
+    for file in ["CD1.mkv", "CD1.1080p.mkv", "DISC 2.BluRay.mkv"] {
+        let (record, review) = rec
+            .parse_with_review(&format!("/电影/盗梦空间 (2010) {{tmdb-27205}}/{file}"), &mut vec![])
+            .unwrap();
+        assert_eq!(record.clean_title, "盗梦空间", "{file}");
+        assert_eq!(review, None, "{file}");
+    }
+    let (tv_sub, tv_review) = rec
+        .parse_with_review("/电视剧/盗梦空间/S01E01.分集副标题.mkv", &mut vec![])
+        .unwrap();
+    assert_eq!(tv_sub.clean_title, "盗梦空间");
+    assert_eq!(tv_review, None);
+
+    // P1-04 正例：纯 {tmdb-xxx} / tt... 目录 + 纯技术文件名不得被丢弃，保留占位片名与复核状态。
+    let (pure_tmdb, pure_tmdb_review) = rec
+        .parse_with_review("/电影/{tmdb-27205}/1080p.mkv", &mut vec![])
+        .unwrap();
+    assert_eq!(pure_tmdb.clean_title, "{tmdb-27205}");
+    assert_eq!(pure_tmdb.tmdb_id, Some(27205));
+    assert_eq!(pure_tmdb.root_dir, "电影/{tmdb-27205}");
+    assert!(!pure_tmdb.external_id_conflict);
+    assert_eq!(pure_tmdb_review, Some("路径缺少片名，仅包含外部 ID"));
+
+    let (pure_imdb, pure_imdb_review) = rec
+        .parse_with_review("/电影/tt1375666/1080p.mkv", &mut vec![])
+        .unwrap();
+    assert_eq!(pure_imdb.clean_title, "tt1375666");
+    assert_eq!(pure_imdb.imdb_id.as_deref(), Some("tt1375666"));
+    assert_eq!(pure_imdb.root_dir, "电影/tt1375666");
+    assert_eq!(pure_imdb_review, Some("路径缺少片名，仅包含外部 ID"));
+
+    // P1-04 反例：既无片名又无合法唯一外部 ID（或存在外部 ID 冲突）的裸技术文件仍返回 unrecognized_title。
+    assert_eq!(
+        rec.parse_with_review("/电影/合集/1080p.mkv", &mut vec![]),
+        Err("unrecognized_title")
+    );
+    assert_eq!(
+        rec.parse_with_review("/电影/{tmdb-111} {tmdb-222}/1080p.mkv", &mut vec![]),
+        Err("unrecognized_title")
+    );
 }

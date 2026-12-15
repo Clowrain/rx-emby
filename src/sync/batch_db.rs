@@ -57,16 +57,77 @@ fn record_rank(r: &ParsedStrmRecord) -> (bool, bool, i32) {
     (r.tmdb_id.is_some(), !r.has_noise_prefix, r.priority_score)
 }
 
-pub(super) fn deduplicate_paths(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmRecord> {
+fn merge_duplicate_record(
+    prev: &mut ParsedStrmRecord,
+    incoming: ParsedStrmRecord,
+    mut reviews: Option<&mut HashMap<i64, &'static str>>,
+) {
+    let prev_hash = prev.path_hash;
+    let incoming_hash = incoming.path_hash;
+    let tmdb_conflict = prev
+        .tmdb_id
+        .zip(incoming.tmdb_id)
+        .is_some_and(|(a, b)| a != b);
+    let imdb_conflict = prev
+        .imdb_id
+        .as_deref()
+        .zip(incoming.imdb_id.as_deref())
+        .is_some_and(|(a, b)| a != b);
+    let external_id_conflict =
+        prev.external_id_conflict || incoming.external_id_conflict || tmdb_conflict || imdb_conflict;
+    let merged_tmdb = if tmdb_conflict
+        || (prev.external_id_conflict && prev.tmdb_id.is_none())
+        || (incoming.external_id_conflict && incoming.tmdb_id.is_none())
+    {
+        None
+    } else {
+        prev.tmdb_id.or(incoming.tmdb_id)
+    };
+    let merged_imdb = if imdb_conflict
+        || (prev.external_id_conflict && prev.imdb_id.is_none())
+        || (incoming.external_id_conflict && incoming.imdb_id.is_none())
+    {
+        None
+    } else {
+        prev.imdb_id.clone().or_else(|| incoming.imdb_id.clone())
+    };
+
+    let incoming_wins = (record_rank(&incoming), &incoming) > (record_rank(prev), &*prev);
+    if incoming_wins {
+        *prev = incoming;
+    }
+    prev.tmdb_id = merged_tmdb;
+    prev.imdb_id = merged_imdb;
+    prev.external_id_conflict = external_id_conflict;
+
+    if let Some(reviews) = reviews.as_deref_mut() {
+        let loser_hash = if incoming_wins { prev_hash } else { incoming_hash };
+        let winner_hash = prev.path_hash;
+        if loser_hash != winner_hash {
+            if let Some(reason) = reviews.get(&loser_hash).copied() {
+                reviews.entry(winner_hash).or_insert(reason);
+            }
+        }
+        if tmdb_conflict || imdb_conflict {
+            reviews.insert(winner_hash, "同目录存在多个外部 ID");
+        } else if external_id_conflict {
+            reviews
+                .entry(winner_hash)
+                .or_insert("同目录存在多个外部 ID");
+        }
+    }
+}
+
+pub(super) fn deduplicate_paths_with_reviews(
+    records: Vec<ParsedStrmRecord>,
+    mut reviews: Option<&mut HashMap<i64, &'static str>>,
+) -> Vec<ParsedStrmRecord> {
     let mut slots = HashMap::<i64, usize>::new();
     let mut unique = Vec::with_capacity(records.len());
     for rec in records {
         match slots.entry(rec.path_hash) {
             std::collections::hash_map::Entry::Occupied(slot) => {
-                let prev = &mut unique[*slot.get()];
-                if (record_rank(&rec), &rec) > (record_rank(prev), &*prev) {
-                    *prev = rec;
-                }
+                merge_duplicate_record(&mut unique[*slot.get()], rec, reviews.as_deref_mut());
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(unique.len());
@@ -76,6 +137,11 @@ pub(super) fn deduplicate_paths(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStr
     }
     unique.sort_unstable_by_key(|rec| rec.path_hash);
     unique
+}
+
+#[cfg(test)]
+pub(super) fn deduplicate_paths(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmRecord> {
+    deduplicate_paths_with_reviews(records, None)
 }
 
 fn same_file_hash(rec: &ParsedStrmRecord) -> u64 {
@@ -102,10 +168,13 @@ enum DedupSlot {
 }
 
 /// 内存级去重与同源重复目录收敛：
-/// 1. 相同物理 path_hash 择优保留（优先带 tmdb_id、非 刮削失败/ 前缀、评分更高）
-/// 2. 同逻辑目录同集数下末级文件名一致时保留高权重版本
-pub fn deduplicate_records(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmRecord> {
-    let records = deduplicate_paths(records);
+/// 1. 相同物理 path_hash 聚合冲突外部 ID 并择优保留（优先带 tmdb_id、非 刮削失败/ 前缀、评分更高）
+/// 2. 同逻辑目录同集数下末级文件名一致时聚合冲突外部 ID 并保留高权重版本
+pub(super) fn deduplicate_records_with_reviews(
+    records: Vec<ParsedStrmRecord>,
+    mut reviews: Option<&mut HashMap<i64, &'static str>>,
+) -> Vec<ParsedStrmRecord> {
+    let records = deduplicate_paths_with_reviews(records, reviews.as_deref_mut());
     let mut seen_same_file: HashMap<u64, DedupSlot> = HashMap::with_capacity(records.len());
     let mut result: Vec<ParsedStrmRecord> = Vec::with_capacity(records.len());
 
@@ -120,10 +189,7 @@ pub fn deduplicate_records(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmReco
         });
 
         if let Some(existing_idx) = existing_same {
-            let prev = &result[existing_idx];
-            if (record_rank(&rec), &rec) > (record_rank(prev), prev) {
-                result[existing_idx] = rec;
-            }
+            merge_duplicate_record(&mut result[existing_idx], rec, reviews.as_deref_mut());
             continue;
         }
 
@@ -146,6 +212,10 @@ pub fn deduplicate_records(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmReco
     result
 }
 
+pub fn deduplicate_records(records: Vec<ParsedStrmRecord>) -> Vec<ParsedStrmRecord> {
+    deduplicate_records_with_reviews(records, None)
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct LocalLink {
     path_hash: i64,
@@ -156,6 +226,8 @@ struct LocalLink {
     target_title: Option<String>,
     target_original: Option<String>,
     target_media_type: Option<String>,
+    target_metadata_source: Option<String>,
+    target_category: Option<String>,
     lock_folder: bool,
     season_override: Option<i32>,
     episode_offset: Option<i32>,
@@ -255,6 +327,8 @@ async fn local_links(
                   target.tmdb_id AS target_tmdb_id, target.year AS target_year,
                   target.media_type AS target_media_type, target.title AS target_title,
                   target.original_title AS target_original,
+                  target.metadata_source AS target_metadata_source,
+                  target.category AS target_category,
                   m.work_id IS NOT NULL AS lock_folder,
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.season_override ELSE d.season_override END AS season_override,
                   CASE WHEN m.lookup_key IS NOT NULL THEN m.episode_offset ELSE d.episode_offset END AS episode_offset,
@@ -276,12 +350,14 @@ async fn local_links(
              ORDER BY (rc.media_type = '') DESC, (rc.media_type = COALESCE(f.inferred_media_type, i.media_type)) DESC, rc.updated_at DESC, rc.id DESC LIMIT 1
            ) d ON true
            LEFT JOIN media_works mt ON mt.tmdb_id = i.tmdb_id AND mt.media_type = i.media_type
+               AND mt.metadata_source = 'tmdb' AND mt.tmdb_id IS NOT NULL
                AND mt.category <> '网盘目录'
                AND (i.year IS NULL OR mt.year IS NULL OR abs(mt.year::bigint - i.year) <= 1)
                AND COALESCE(locked.work_id, m.work_id, d.work_id) IS NULL
            LEFT JOIN LATERAL (
              SELECT w.id FROM media_works w
              WHERE w.id IN (i.old_work_id, f.work_id) AND w.media_type = i.media_type
+               AND w.metadata_source = 'tmdb' AND w.tmdb_id IS NOT NULL
                AND w.category <> '网盘目录'
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
@@ -291,6 +367,7 @@ async fn local_links(
              SELECT rc.work_id FROM recognition_cache rc JOIN media_works w ON w.id = rc.work_id
              WHERE rc.cache_kind = 'path_snapshot' AND rc.lookup_key = i.key
                AND w.media_type = i.media_type
+               AND w.metadata_source = 'tmdb' AND w.tmdb_id IS NOT NULL
                AND w.category <> '网盘目录'
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
@@ -300,12 +377,14 @@ async fn local_links(
              SELECT min(candidate.id) AS id FROM (
                SELECT w.id FROM media_works w
                WHERE w.media_type = i.media_type AND w.year = i.year
+                 AND w.metadata_source = 'tmdb' AND w.tmdb_id IS NOT NULL
                  AND w.category <> '网盘目录'
                  AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                  AND lower(w.title) IN (lower(i.title), lower(i.english))
                UNION
                SELECT w.id FROM media_works w
                WHERE w.media_type = i.media_type AND w.year = i.year
+                 AND w.metadata_source = 'tmdb' AND w.tmdb_id IS NOT NULL
                  AND w.category <> '网盘目录'
                  AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                  AND w.original_title IS NOT NULL
@@ -317,6 +396,7 @@ async fn local_links(
              SELECT min(rc.work_id) AS work_id FROM recognition_cache rc
              JOIN media_works w ON w.id = rc.work_id
              WHERE w.media_type = i.media_type
+               AND w.metadata_source = 'tmdb' AND w.tmdb_id IS NOT NULL
                AND w.category <> '网盘目录'
                AND (i.tmdb_id IS NULL OR w.tmdb_id = i.tmdb_id)
                AND (i.year IS NULL OR w.year IS NULL OR abs(w.year::bigint - i.year) <= 1)
@@ -347,6 +427,7 @@ pub(crate) struct FolderMatch {
     tmdb_id: Option<i32>,
     imdb_id: Option<String>,
     pub(crate) reason: Option<&'static str>,
+    pub(crate) external_id_conflict: bool,
 }
 
 impl FolderMatch {
@@ -368,6 +449,9 @@ fn group_links<'a>(
         years: HashSet<i32>,
         titles: HashSet<&'a str>,
         reason: Option<&'static str>,
+        external_id_conflict: bool,
+        tmdb_conflict_cleared: bool,
+        imdb_conflict_cleared: bool,
     }
 
     let mut evidence = HashMap::<&str, Evidence<'_>>::new();
@@ -379,13 +463,18 @@ fn group_links<'a>(
         folder.years.extend(rec.year);
         folder.titles.insert(&rec.clean_title);
         folder.reason = folder.reason.or_else(|| reviews.get(&rec.path_hash).copied());
+        folder.external_id_conflict |= rec.external_id_conflict;
+        folder.tmdb_conflict_cleared |= rec.external_id_conflict && rec.tmdb_id.is_none();
+        folder.imdb_conflict_cleared |= rec.external_id_conflict && rec.imdb_id.is_none();
     }
     let mut groups = HashMap::new();
     for rec in records {
         let folder = &evidence[rec.root_dir.as_str()];
         let group = groups.entry(rec.root_dir.as_str()).or_insert_with(|| {
+            let has_multi_external_id = folder.tmdb_ids.len() > 1 || folder.imdb_ids.len() > 1;
+            let external_id_conflict = folder.external_id_conflict || has_multi_external_id;
             let reason = folder.reason.or_else(|| {
-                if folder.tmdb_ids.len() > 1 || folder.imdb_ids.len() > 1 {
+                if external_id_conflict {
                     Some("同目录存在多个外部 ID")
                 } else if folder.media_types.len() > 1 || folder.titles.len() > 1 {
                     Some("同目录的片名或类型不一致")
@@ -397,9 +486,11 @@ fn group_links<'a>(
                 }
             });
             FolderMatch {
-                rank: 8, work_id: None, confidence: 3, reason,
-                tmdb_id: (folder.tmdb_ids.len() == 1).then(|| folder.tmdb_ids.iter().next().copied()).flatten(),
-                imdb_id: (folder.imdb_ids.len() == 1)
+                rank: 8, work_id: None, confidence: 3, reason, external_id_conflict,
+                tmdb_id: (!folder.tmdb_conflict_cleared && folder.tmdb_ids.len() == 1)
+                    .then(|| folder.tmdb_ids.iter().next().copied())
+                    .flatten(),
+                imdb_id: (!folder.imdb_conflict_cleared && folder.imdb_ids.len() == 1)
                     .then(|| folder.imdb_ids.iter().next().map(|id| (*id).to_owned()))
                     .flatten(),
             }
@@ -416,8 +507,12 @@ fn group_links<'a>(
         let Some(link) = links.get(&rec.path_hash) else { continue; };
         let Some(work) = link.work_id else { continue; };
         if link.rank > 2 {
-            // 旧路径和标题缓存不能替代本次解析的作品证据。
-            if !folder.imdb_ids.is_empty() || folder.media_types.iter().any(|kind| Some(*kind) != link.target_media_type.as_deref())
+            // 自动复用仅允许命中经 TMDB 严格核验且非网盘目录的作品，且旧路径/标题缓存不能替代本次解析证据。
+            if link.target_metadata_source.as_deref() != Some("tmdb")
+                || link.target_tmdb_id.is_none()
+                || link.target_category.as_deref() == Some("网盘目录")
+                || !folder.imdb_ids.is_empty()
+                || folder.media_types.iter().any(|kind| Some(*kind) != link.target_media_type.as_deref())
                 || folder.tmdb_ids.iter().any(|id| Some(*id) != link.target_tmdb_id)
                 || folder.years.iter().any(|year| link.target_year.is_none_or(|y| y.abs_diff(*year) > 1))
                 || (link.rank != 3 && (rec.year.is_none() || rec.year != link.target_year))
@@ -443,7 +538,7 @@ fn group_links<'a>(
         }
     }
     for group in groups.values_mut() {
-        if group.reason.is_some() {
+        if group.reason.is_some() || group.external_id_conflict {
             group.confidence = 1;
         }
         if group.rank > 2 && group.confidence < 3 {
@@ -531,6 +626,8 @@ pub(crate) async fn remembered_episode_numbers(
                     target_title: None,
                     target_original: None,
                     target_media_type: None,
+                    target_metadata_source: None,
+                    target_category: None,
                     lock_folder: false,
                     season_override: rule.season,
                     episode_offset: rule.offset,
@@ -839,13 +936,17 @@ pub(crate) async fn sandbox_matches(
     samples: &[super::recognizer::RecognizeDebugResult],
 ) -> Result<HashMap<String, FolderMatch>> {
     let mut reviews = HashMap::new();
-    let records = deduplicate_paths(samples.iter().filter_map(|sample| {
-        let record = sample.record.as_ref()?;
-        if let Some(reason) = sample.parse_reason {
-            reviews.insert(record.path_hash, reason);
-        }
-        Some(record.clone())
-    }).collect());
+    let raw_records: Vec<_> = samples
+        .iter()
+        .filter_map(|sample| {
+            let record = sample.record.as_ref()?;
+            if let Some(reason) = sample.parse_reason {
+                reviews.entry(record.path_hash).or_insert(reason);
+            }
+            Some(record.clone())
+        })
+        .collect();
+    let records = deduplicate_paths_with_reviews(raw_records, Some(&mut reviews));
     let (_, links) = preview_links(conn, &records).await?;
     Ok(group_links(&records, &links, &reviews).into_iter()
         .map(|(root, group)| (root.to_owned(), group)).collect())
@@ -924,7 +1025,7 @@ pub(super) async fn dry_run_diff(
                 && (old.clean_title != folder.clean_title
                     || old.en_title != folder.en_title
                     || old.year != folder.year
-                    || old.parsed_tmdb_id != folder.tmdb_id
+                    || old.parsed_tmdb_id != groups[rec.root_dir.as_str()].tmdb_id
                     || old.parsed_imdb_id != groups[rec.root_dir.as_str()].imdb_id
                     || old.inferred_media_type != folder.inferred_media_type))
                 || old.root_dir != rec.root_dir
@@ -1044,7 +1145,11 @@ fn record_digest(record: &ParsedStrmRecord) -> u64 {
         hash.update(&value.to_le_bytes());
     }
     hash.update(&record.path_hash.to_le_bytes());
-    hash.update(&[u8::from(record.is_special), u8::from(record.has_noise_prefix)]);
+    hash.update(&[
+        u8::from(record.is_special),
+        u8::from(record.has_noise_prefix),
+        u8::from(record.external_id_conflict),
+    ]);
     hash.update(&(record.subtitles.len() as u64).to_le_bytes());
     for subtitle in &record.subtitles {
         string(&mut hash, subtitle);
@@ -1111,6 +1216,11 @@ impl<'a> SyncStreamSession<'a> {
         if existing_count > 0 && !reparse {
             sqlx::query(
                 "CREATE TEMP TABLE sync_inserted_hashes (path_hash BIGINT PRIMARY KEY) ON COMMIT DROP",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "CREATE TEMP TABLE sync_deleted_episodes (work_id BIGINT NOT NULL, season_number INT NOT NULL, episode_number INT NOT NULL, PRIMARY KEY (work_id, season_number, episode_number)) ON COMMIT DROP",
             )
             .execute(&mut *tx)
             .await?;
@@ -1244,6 +1354,7 @@ impl<'a> SyncStreamSession<'a> {
                     "year": r.year, "media_type": r.inferred_media_type, "category": r.inferred_category,
                     "tmdb_id": group.tmdb_id, "en_title": r.en_title, "imdb_id": group.imdb_id,
                     "parse_confidence": group.confidence, "parse_reason": group.reason,
+                    "external_id_conflict": group.external_id_conflict,
                     "work_id": group.work_id,
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })
@@ -1270,16 +1381,16 @@ impl<'a> SyncStreamSession<'a> {
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
                     r#"INSERT INTO sync_folders (dir_key, content_hash, file_count, root_dir, raw_folder_name, clean_title, year,
                            inferred_media_type, category, parsed_tmdb_id, en_title, parsed_imdb_id,
-                           parse_version, parse_confidence, parse_reason, work_id, match_tier, scrape_state, is_locked, conflict_kind)
+                           parse_version, parse_confidence, parse_reason, external_id_conflict, work_id, match_tier, scrape_state, is_locked, conflict_kind)
                        SELECT x.dir_key, x.content_hash, x.file_count, x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
-                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 2, x.parse_confidence, x.parse_reason, x.work_id,
+                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 2, x.parse_confidence, x.parse_reason, x.external_id_conflict, x.work_id,
                            CASE WHEN x.work_id IS NULL OR x.manual_lock THEN 0 ELSE 1 END,
                            CASE WHEN x.work_id IS NULL THEN 'pending'
                                 WHEN w.metadata_source = 'local' THEN 'local_verified'
                                 ELSE 'verified' END, x.manual_lock, 0::smallint
                        FROM jsonb_to_recordset($1::jsonb) AS x(dir_key bigint, content_hash bigint, file_count int, root_dir text, raw_folder_name text,
                            clean_title text, year smallint, media_type text, category text, tmdb_id int,
-                           en_title text, imdb_id text, parse_confidence smallint, parse_reason text, work_id bigint, manual_lock boolean)
+                           en_title text, imdb_id text, parse_confidence smallint, parse_reason text, external_id_conflict boolean, work_id bigint, manual_lock boolean)
                        LEFT JOIN media_works w ON w.id = x.work_id
                        ON CONFLICT (dir_key) DO UPDATE SET
                            content_hash = EXCLUDED.content_hash,
@@ -1293,6 +1404,7 @@ impl<'a> SyncStreamSession<'a> {
                            parsed_imdb_id = CASE WHEN sync_folders.is_locked THEN sync_folders.parsed_imdb_id ELSE EXCLUDED.parsed_imdb_id END,
                            parse_version = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_version ELSE EXCLUDED.parse_version END,
                            parse_reason = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_reason ELSE EXCLUDED.parse_reason END,
+                           external_id_conflict = CASE WHEN sync_folders.is_locked THEN sync_folders.external_id_conflict ELSE EXCLUDED.external_id_conflict END,
                            parse_confidence = CASE WHEN sync_folders.is_locked THEN sync_folders.parse_confidence ELSE EXCLUDED.parse_confidence END,
                            match_tier = CASE WHEN sync_folders.is_locked THEN sync_folders.match_tier
                                WHEN EXCLUDED.work_id IS NULL THEN 0
@@ -1315,19 +1427,19 @@ impl<'a> SyncStreamSession<'a> {
                                    OR (sync_folders.scrape_state IN ('conflict', 'failed') AND
                                        (sync_folders.parsed_tmdb_id, sync_folders.parsed_imdb_id, sync_folders.parse_confidence,
                                         sync_folders.clean_title, sync_folders.en_title, sync_folders.year,
-                                        sync_folders.inferred_media_type, sync_folders.parse_reason)
+                                        sync_folders.inferred_media_type, sync_folders.parse_reason, sync_folders.external_id_conflict)
                                        IS DISTINCT FROM
                                        (EXCLUDED.parsed_tmdb_id, EXCLUDED.parsed_imdb_id, EXCLUDED.parse_confidence,
                                         EXCLUDED.clean_title, EXCLUDED.en_title, EXCLUDED.year,
-                                        EXCLUDED.inferred_media_type, EXCLUDED.parse_reason))
+                                        EXCLUDED.inferred_media_type, EXCLUDED.parse_reason, EXCLUDED.external_id_conflict))
                                    OR (sync_folders.scrape_state = 'no_match' AND NOT sync_folders.is_ignored AND
                                        (sync_folders.parsed_tmdb_id, sync_folders.parsed_imdb_id, sync_folders.parse_confidence,
                                         sync_folders.clean_title, sync_folders.en_title, sync_folders.year, sync_folders.inferred_media_type,
-                                        sync_folders.parse_reason, sync_folders.conflict_reason)
+                                        sync_folders.parse_reason, sync_folders.external_id_conflict, sync_folders.conflict_reason)
                                        IS DISTINCT FROM
                                        (EXCLUDED.parsed_tmdb_id, EXCLUDED.parsed_imdb_id, EXCLUDED.parse_confidence,
                                         EXCLUDED.clean_title, EXCLUDED.en_title, EXCLUDED.year, EXCLUDED.inferred_media_type,
-                                        EXCLUDED.parse_reason, EXCLUDED.conflict_reason))
+                                        EXCLUDED.parse_reason, EXCLUDED.external_id_conflict, EXCLUDED.conflict_reason))
                                ) AS reset) flags
                            ),
                            updated_at = NOW()
@@ -1471,9 +1583,9 @@ impl<'a> SyncStreamSession<'a> {
     pub(super) async fn finish(mut self, total_lines: i32) -> Result<SyncDiffStats> {
         let root_level = std::mem::take(&mut self.root_level_records);
         let root_level = if self.reparse {
-            deduplicate_paths(root_level)
+            deduplicate_paths_with_reviews(root_level, Some(&mut self.reviews))
         } else {
-            deduplicate_records(root_level)
+            deduplicate_records_with_reviews(root_level, Some(&mut self.reviews))
         };
         self.process_records(root_level).await?;
         if self.truncated {
@@ -1568,6 +1680,24 @@ impl<'a> SyncStreamSession<'a> {
         let deleted_work_ids: Vec<i64> = deleted_work_set.into_iter().collect();
 
         if !to_delete.is_empty() {
+            if self.existing_count > 0 && !self.reparse {
+                // 策略 A：在删除失效旧文件前快照受影响作品原有的 (season, episode)，防止洗版误判为新增分集而置顶。
+                for chunk in to_delete.chunks(10_000) {
+                    sqlx::query(
+                        r#"INSERT INTO sync_deleted_episodes (work_id, season_number, episode_number)
+                           SELECT DISTINCT f.work_id, sf.season_number::int, sf.episode_number::int
+                           FROM sync_files sf
+                           JOIN sync_folders f ON f.id = sf.folder_id
+                           WHERE sf.path_hash = ANY($1)
+                             AND f.work_id IS NOT NULL
+                             AND f.is_ignored = FALSE
+                           ON CONFLICT DO NOTHING"#,
+                    )
+                    .bind(chunk)
+                    .execute(&mut *self.tx)
+                    .await?;
+                }
+            }
             for chunk in to_delete.chunks(10_000) {
                 sqlx::query(
                     r#"INSERT INTO recognition_cache (cache_kind, lookup_key, media_type, work_id)
@@ -1740,6 +1870,13 @@ impl<'a> SyncStreamSession<'a> {
                                 AND NOT EXISTS (
                                     SELECT 1 FROM sync_inserted_hashes i WHERE i.path_hash = sf_old.path_hash
                                 )
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM sync_deleted_episodes d_old
+                              WHERE d_old.work_id = f.work_id
+                                AND d_old.season_number = sf_new.season_number
+                                AND d_old.episode_number = sf_new.episode_number
                           )
                     )
                     "#,
@@ -1920,6 +2057,7 @@ use crate::sync::parser::ParsedStrmRecord;
             version_tag: "1080P".to_string(),
             priority_score,
             has_noise_prefix: false,
+            external_id_conflict: false,
             subtitles: vec![],
         }
     }
@@ -1931,7 +2069,8 @@ use crate::sync::parser::ParsedStrmRecord;
         let link = super::LocalLink {
             path_hash: 1, work_id: Some(7), rank: 3, target_tmdb_id: Some(11),
             target_year: Some(2024), target_title: Some("Test".into()), target_original: None,
-            target_media_type: Some("tv".into()), lock_folder: false,
+            target_media_type: Some("tv".into()), target_metadata_source: Some("tmdb".into()),
+            target_category: Some("电视剧".into()), lock_folder: false,
             season_override: None, episode_offset: None, manual: false,
         };
         let links = std::collections::HashMap::from([(1, link)]);
@@ -1965,8 +2104,133 @@ use crate::sync::parser::ParsedStrmRecord;
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0].path_hash, 2);
         assert_eq!(deduped[0].tmdb_id, Some(999));
+        assert!(!deduped[0].external_id_conflict);
         assert_eq!(deduped[0].priority_score, 50);
         assert_eq!(deduped[1].path_hash, 3);
+    }
+
+    #[test]
+    fn deduplicate_paths_and_records_preserve_conflicting_external_ids() {
+        let mut reviews = std::collections::HashMap::new();
+        let a = sample_record(42, "电影/作品A", "movie.mkv", 10, Some(111));
+        let b = sample_record(42, "电影/作品A", "movie.mkv", 50, Some(222));
+        let c = sample_record(42, "电影/作品A", "movie.mkv", 80, Some(333));
+
+        // P1-01：同一 path_hash 出现互斥 TMDB ID 时，必须清空冲突 ID 并标记 external_id_conflict，且 3 条冲突行也不能覆盖回非冲突。
+        let deduped = super::deduplicate_paths_with_reviews(vec![a, b, c], Some(&mut reviews));
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].tmdb_id, None);
+        assert!(deduped[0].external_id_conflict);
+        assert_eq!(reviews.get(&42).copied(), Some("同目录存在多个外部 ID"));
+
+        let groups = super::group_links(&deduped, &Default::default(), &reviews);
+        assert_eq!(groups["电影/作品A"].confidence, 1);
+        assert!(groups["电影/作品A"].external_id_conflict);
+        assert_eq!(groups["电影/作品A"].tmdb_id, None);
+
+        // P1-01：同逻辑文件（不同 path_hash）互斥 IMDb ID 同样不得丢失冲突。
+        let mut l1 = sample_record(101, "剧集/作品B", "E01.mkv", 10, None);
+        l1.imdb_id = Some("tt1111111".into());
+        let mut l2 = sample_record(102, "剧集/作品B", "E01.mkv", 30, None);
+        l2.imdb_id = Some("tt2222222".into());
+        let mut logical_reviews = std::collections::HashMap::new();
+        let deduped_logical =
+            super::deduplicate_records_with_reviews(vec![l1, l2], Some(&mut logical_reviews));
+        assert_eq!(deduped_logical.len(), 1);
+        assert_eq!(deduped_logical[0].imdb_id, None);
+        assert!(deduped_logical[0].external_id_conflict);
+        assert_eq!(
+            logical_reviews.get(&deduped_logical[0].path_hash).copied(),
+            Some("同目录存在多个外部 ID")
+        );
+
+        // 反例：同一 path_hash 仅一条带有效 ID、另一条无 ID 时，正常保留有效 ID 且不误报冲突。
+        let ok_a = sample_record(77, "电影/作品C", "movie.mkv", 50, None);
+        let ok_b = sample_record(77, "电影/作品C", "movie.mkv", 10, Some(555));
+        let ok_deduped = super::deduplicate_paths(vec![ok_a, ok_b]);
+        assert_eq!(ok_deduped.len(), 1);
+        assert_eq!(ok_deduped[0].tmdb_id, Some(555));
+        assert!(!ok_deduped[0].external_id_conflict);
+    }
+
+    #[test]
+    fn group_links_blocks_non_tmdb_auto_reuse_but_preserves_manual_and_conflict_flag() {
+        let mut rec = sample_record(1, "作品", "E01.mkv", 50, Some(11));
+        // P0-01 正例：非 TMDB / 无 tmdb_id / 网盘目录 严禁通过自动复用分支（rank > 2）命中。
+        for (source, tmdb_id, category) in [
+            ("local", None, "电影"),
+            ("douban", None, "电视剧"),
+            ("bangumi", None, "动漫"),
+            ("tmdb", None, "电视剧"),
+            ("tmdb", Some(11), "网盘目录"),
+        ] {
+            let link = super::LocalLink {
+                path_hash: 1,
+                work_id: Some(9),
+                rank: 4,
+                target_tmdb_id: tmdb_id,
+                target_year: Some(2024),
+                target_title: Some("Test".into()),
+                target_original: None,
+                target_media_type: Some("tv".into()),
+                target_metadata_source: Some(source.into()),
+                target_category: Some(category.into()),
+                lock_folder: false,
+                season_override: None,
+                episode_offset: None,
+                manual: false,
+            };
+            let links = std::collections::HashMap::from([(1, link)]);
+            let groups = super::group_links(std::slice::from_ref(&rec), &links, &Default::default());
+            assert_eq!(groups["作品"].work_id, None, "{source}/{tmdb_id:?}/{category}");
+        }
+
+        // P0-01 反例：人工锁定 / manual_override（rank <= 2）允许绑定豆瓣/本地等非 TMDB 作品。
+        let manual_link = super::LocalLink {
+            path_hash: 1,
+            work_id: Some(99),
+            rank: 1,
+            target_tmdb_id: None,
+            target_year: Some(2024),
+            target_title: Some("Test".into()),
+            target_original: None,
+            target_media_type: Some("tv".into()),
+            target_metadata_source: Some("douban".into()),
+            target_category: Some("电视剧".into()),
+            lock_folder: true,
+            season_override: None,
+            episode_offset: None,
+            manual: true,
+        };
+        let manual_groups = super::group_links(
+            std::slice::from_ref(&rec),
+            &std::collections::HashMap::from([(1, manual_link)]),
+            &Default::default(),
+        );
+        assert_eq!(manual_groups["作品"].work_id, Some(99));
+
+        // P0-02：存在其他 review 文案时，external_id_conflict 仍必须独立保留。
+        rec.external_id_conflict = true;
+        let reviews = std::collections::HashMap::from([(1, "索引路径与物理路径的年份或 ID 冲突")]);
+        let conflict_groups =
+            super::group_links(std::slice::from_ref(&rec), &Default::default(), &reviews);
+        assert!(conflict_groups["作品"].external_id_conflict);
+        assert_eq!(conflict_groups["作品"].confidence, 1);
+        assert_eq!(
+            conflict_groups["作品"].reason,
+            Some("索引路径与物理路径的年份或 ID 冲突")
+        );
+
+        // P2-01：若同目录下另一文件因外部 ID 冲突已清零，不得继续保留其余兄弟文件的单个 tmdb_id。
+        let ok_sibling = sample_record(1, "作品", "E01.mkv", 50, Some(111));
+        let mut cleared_sibling = sample_record(2, "作品", "E02.mkv", 10, None);
+        cleared_sibling.external_id_conflict = true;
+        let mixed_records = [ok_sibling, cleared_sibling];
+        let mixed_groups =
+            super::group_links(&mixed_records, &Default::default(), &Default::default());
+        assert!(mixed_groups["作品"].external_id_conflict);
+        assert_eq!(mixed_groups["作品"].tmdb_id, None);
+        assert_eq!(mixed_groups["作品"].confidence, 1);
     }
 
     #[test]

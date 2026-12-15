@@ -190,7 +190,8 @@ SELECT
     category,
     clean_title,
     year,
-    LEFT(COALESCE(conflict_reason, ''), 60) AS reason,
+    LEFT(COALESCE(conflict_reason, parse_reason, ''), 60) AS reason,
+    external_id_conflict,
     LEFT(root_dir, 70) AS root_dir
 FROM sync_folders
 WHERE scrape_state IN ('failed', 'conflict')

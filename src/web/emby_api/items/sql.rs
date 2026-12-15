@@ -526,7 +526,8 @@ mod tests {
             rule: None,
         };
         push_media_filters(&mut sql, &filters).unwrap();
-        assert!(sql.sql.contains("sf2.is_ignored = FALSE"));
+        assert!(sql.sql.contains("NOT f.is_ignored"));
+        assert!(sql.sql.contains("m.category <> '网盘目录'"));
         assert_eq!(
             sql.n, 1,
             "user_id is not bound when user-state filters are off"
@@ -582,7 +583,8 @@ mod tests {
         let query = sql.sql;
         assert!(query.contains("m.category = ANY($1)"), "{query}");
         assert!(query.contains(" OR (m.rating >="), "{query}");
-        assert!(query.contains("f.work_id = m.id"), "{query}");
+        assert!(query.contains("m.active_folder_count > 0"), "{query}");
+        assert!(query.contains("m.category <> '网盘目录'"), "{query}");
     }
 }
 

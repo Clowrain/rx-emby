@@ -225,6 +225,7 @@ impl Default for SyncControl {
 #[derive(Debug, Clone, Copy)]
 pub enum ScrapeTask {
     Folder(i64),
+    RetryFolder(i64),
     WorkSeasons(i64),
 }
 

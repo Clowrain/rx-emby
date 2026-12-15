@@ -583,18 +583,17 @@ mod tests {
             ..Default::default()
         };
         let sql = rule.sql_predicate("$1");
-        assert!(sql.contains("EXISTS (SELECT 1 FROM sync_folders sf_kw"));
-        assert!(sql.contains("sf_kw.work_id=m.id"));
+        assert!(sql.contains("SELECT f.work_id FROM sync_folders f WHERE NOT f.is_ignored"));
         assert!(sql.contains("m.title ILIKE"));
         assert!(sql.contains("m.original_title ILIKE"));
-        assert!(!sql.contains("m.overview"));
+        assert!(!sql.contains("d.overview"));
 
         let with_overview = VirtualLibraryRule {
             search_overview: true,
             ..rule
         }
         .sql_predicate("$1");
-        assert!(with_overview.contains("m.overview ILIKE"));
+        assert!(with_overview.contains("d.overview ILIKE"));
     }
 
     #[test]

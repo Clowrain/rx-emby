@@ -129,6 +129,7 @@ struct PendingFolderRow {
     parsed_tmdb_id: Option<i32>,
     parsed_imdb_id: Option<String>,
     parse_reason: Option<String>,
+    external_id_conflict: bool,
     en_title: Option<String>,
     clean_title: String,
     year: Option<i32>,
@@ -175,6 +176,7 @@ pub struct ScrapeRuntime {
     paused: AtomicBool,
     auto_suppressed: AtomicBool,
     control_epoch: AtomicU64,
+    control_lock: std::sync::Mutex<()>,
     last_finished_unix: AtomicI64,
     batch_total: AtomicUsize,
     batch_done: AtomicUsize,
@@ -233,8 +235,9 @@ impl ScrapeRuntime {
     }
 
     pub fn request_sweep(&self) {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.auto_suppressed.store(false, Ordering::SeqCst);
-        self.manual_sweep.store(true, Ordering::Relaxed);
+        self.manual_sweep.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }
 
@@ -318,10 +321,12 @@ impl ScrapeRuntime {
     }
 
     pub(super) fn control_epoch(&self) -> u64 {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.control_epoch.load(Ordering::SeqCst)
     }
 
     pub fn start_batch(&self, name: impl Into<String>, total: usize) {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         let name_str = name.into();
         self.control_epoch.fetch_add(1, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
@@ -345,14 +350,49 @@ impl ScrapeRuntime {
         if count == 0 {
             return;
         }
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.paused.store(false, Ordering::SeqCst);
         self.auto_suppressed.store(false, Ordering::SeqCst);
         self.manual_sweep.store(true, Ordering::SeqCst);
-        self.add_background_items(name, count);
+        self.add_background_items_locked(name, count);
+    }
+
+    /// 原子校验 `control_epoch` 与暂停/取消状态：未发生控制面切换时以手动批次唤醒，
+    /// 否则保持当前暂停/取消控制状态并按后台增量登记，消除检查与写入之间的临界区窗口。
+    pub(super) fn add_batch_items_if_epoch(
+        &self,
+        expected_epoch: u64,
+        name: impl Into<String>,
+        count: usize,
+    ) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.control_epoch.load(Ordering::SeqCst) != expected_epoch
+            || self.paused.load(Ordering::SeqCst)
+            || self.auto_suppressed.load(Ordering::SeqCst)
+        {
+            self.add_background_items_locked(name, count);
+            return false;
+        }
+        self.paused.store(false, Ordering::SeqCst);
+        self.auto_suppressed.store(false, Ordering::SeqCst);
+        self.manual_sweep.store(true, Ordering::SeqCst);
+        self.add_background_items_locked(name, count);
+        true
     }
 
     fn add_background_items(&self, name: impl Into<String>, count: usize) {
-        if count == 0 || self.is_auto_suppressed() {
+        if count == 0 {
+            return;
+        }
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.add_background_items_locked(name, count);
+    }
+
+    fn add_background_items_locked(&self, name: impl Into<String>, count: usize) {
+        if count == 0 || self.auto_suppressed.load(Ordering::SeqCst) {
             return;
         }
         let name_str = name.into();
@@ -367,12 +407,16 @@ impl ScrapeRuntime {
                 *guard = Some(name_str.clone());
             }
             self.push_history_record(&name_str, count);
-            if self.is_paused() {
+            if self.paused.load(Ordering::SeqCst) {
                 self.sync_front_history(Some("paused"));
             }
         } else {
             self.batch_total.fetch_add(count, Ordering::SeqCst);
-            self.sync_front_history(Some(if self.is_paused() { "paused" } else { "running" }));
+            self.sync_front_history(Some(if self.paused.load(Ordering::SeqCst) {
+                "paused"
+            } else {
+                "running"
+            }));
         }
         self.wake.notify_one();
     }
@@ -408,6 +452,7 @@ impl ScrapeRuntime {
     }
 
     pub fn pause(&self) {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.control_epoch.fetch_add(1, Ordering::SeqCst);
         self.paused.store(true, Ordering::SeqCst);
         self.sync_front_history(Some("paused"));
@@ -415,6 +460,7 @@ impl ScrapeRuntime {
     }
 
     pub fn resume(&self) {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.control_epoch.fetch_add(1, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.auto_suppressed.store(false, Ordering::SeqCst);
@@ -424,6 +470,7 @@ impl ScrapeRuntime {
     }
 
     pub fn cancel(&self) {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.control_epoch.fetch_add(1, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.manual_sweep.store(false, Ordering::SeqCst);
@@ -660,8 +707,12 @@ pub fn spawn_scrape_worker(
             };
             let result = match task {
                 ScrapeTask::Folder(fid) => {
-                    // 同步和管理端批量匹配共用队列，目录入队只提高匹配优先级。
+                    // 同步和管理端队列复用，常规目录入队复用 no_match 缓存。
                     scrape_single_folder_with_mode(&state, fid, false).await
+                }
+                ScrapeTask::RetryFolder(fid) => {
+                    // 管理端显式批量重刮：跳过旧 no_match 缓存重新校验。
+                    scrape_single_folder_inner(&state, fid, false, false).await
                 }
                 ScrapeTask::WorkSeasons(wid) => {
                     let fetch_seasons = priority || state.scraper.runtime.manual_sweep.load(Ordering::Relaxed);
@@ -1025,7 +1076,11 @@ async fn upsert_media_work(
         invalidate_reusable_titles(state, &meta.media_type, year, &title, original_title.as_deref()).await;
     }
     invalidate_reusable_titles(state, &meta.media_type, work.year, &work.title, work.original_title.as_deref()).await;
-    state.scraper.runtime.reusable_works.by_tmdb.insert((meta.media_type.clone(), meta.tmdb_id), work).await;
+    if work.is_auto_reusable() {
+        state.scraper.runtime.reusable_works.by_tmdb.insert((meta.media_type.clone(), meta.tmdb_id), work).await;
+    } else {
+        state.scraper.runtime.reusable_works.by_tmdb.invalidate(&(meta.media_type.clone(), meta.tmdb_id)).await;
+    }
 
     if image_metadata_changed {
         invalidate_work_image_meta(&state.caches.image_meta_cache, wid).await;
@@ -1055,7 +1110,7 @@ async fn scrape_single_folder_inner(
 ) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
     let row: Option<PendingFolderRow> = sqlx::query_as(
-        "SELECT id, content_hash, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, parse_reason, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
+        "SELECT id, content_hash, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, parse_reason, external_id_conflict, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
     )
     .bind(folder_id)
     .fetch_optional(&state.db)
@@ -1100,6 +1155,7 @@ async fn scrape_single_folder_inner(
     .fetch_one(&state.db)
     .await?;
 
+    let effective_hash = llm::effective_llm_content_hash(&state.db, folder.id, folder.content_hash).await?;
     let is_tv = folder.inferred_media_type == "tv" || ep_count > 1 || max_season > 0;
 
     // 同步阶段已结合目录和文件清洗过片名，旧库仅补全占位值。
@@ -1133,32 +1189,49 @@ async fn scrape_single_folder_inner(
                         crate::sync::recognizer::compute_parse_confidence(&folder.clean_title, folder.year, folder.en_title.as_deref())
                     );
                 }
-                let repaired = sqlx::query(
+                let mut tx = state.db.begin().await?;
+                let current_hash: Option<i64> = sqlx::query_scalar(
+                    "SELECT content_hash FROM sync_folders
+                     WHERE id = $1 AND NOT is_locked AND NOT is_ignored
+                     FOR UPDATE",
+                )
+                .bind(folder.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(current_hash) = current_hash else {
+                    tx.rollback().await?;
+                    return Ok(());
+                };
+                let live_hash = llm::effective_folder_fingerprint(&mut *tx, folder.id, current_hash).await?;
+                if live_hash != effective_hash {
+                    tx.rollback().await?;
+                    return Ok(());
+                }
+                sqlx::query(
                     "UPDATE sync_folders SET clean_title = $1, year = $2, parse_confidence = $4
-                     WHERE id = $3 AND content_hash = $5 AND NOT is_locked AND NOT is_ignored",
+                     WHERE id = $3",
                 )
                 .bind(&folder.clean_title)
                 .bind(folder.year.map(i16::try_from).transpose()?)
                 .bind(folder.id)
                 .bind(folder.parse_confidence)
-                .bind(folder.content_hash)
-                .execute(&state.db)
+                .execute(&mut *tx)
                 .await?;
-                if repaired.rows_affected() == 0 {
-                    return Ok(());
-                }
+                tx.commit().await?;
             }
         }
     }
 
     let effective_type = if is_tv { "tv" } else { "movie" };
     // 缓存按同步推断的类型写入。多集结构可能把本次校验的类型从电影改为剧集。
-    let effective_hash = llm::effective_llm_content_hash(&state.db, folder.id, folder.content_hash).await?;
     let parsed = llm::load_llm_cache(
         &state.db, &folder.root_dir, &folder.raw_folder_name, &folder.inferred_media_type, effective_hash,
     ).await?;
     let has_llm_result = parsed.is_some();
-    let resolution = if folder.parse_confidence <= 1 || (has_llm_result && folder.parse_confidence == 2) {
+    let resolution = if folder.external_id_conflict
+        || folder.parse_confidence <= 1
+        || (has_llm_result && folder.parse_confidence == 2)
+    {
         Ok(ResolvedFolder::NoMatch)
     } else {
         let generic = crate::sync::parser::is_generic_non_title(&folder.clean_title);
@@ -1166,7 +1239,7 @@ async fn scrape_single_folder_inner(
             sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM recognition_cache
                  WHERE cache_kind='no_match' AND lookup_key=$1 AND media_type=$2)",
-            ).bind(no_match_key(&folder)).bind(effective_type).fetch_one(&state.db).await?
+            ).bind(no_match_key(&folder, effective_hash)).bind(effective_type).fetch_one(&state.db).await?
         } else {
             false
         };
@@ -1184,17 +1257,17 @@ async fn scrape_single_folder_inner(
     match resolution {
         Ok(ResolvedFolder::Work { id: work_id, source, category, is_tv, match_tier }) => {
             let mut tx = state.db.begin().await?;
-            if !resolver::attach_with_checked_hash(
+            let (attached, browse_removed) = resolver::attach_with_checked_hash(
                 &mut tx,
                 folder.id,
                 work_id,
                 if source == "local" { "local_verified" } else { "verified" },
                 None,
-                folder.content_hash,
+                effective_hash,
                 match_tier,
             )
-            .await?
-            {
+            .await?;
+            if !attached {
                 tx.rollback().await?;
                 return Ok(());
             }
@@ -1228,6 +1301,9 @@ async fn scrape_single_folder_inner(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            if browse_removed {
+                state.caches.browse_node_cache.invalidate_all();
+            }
             invalidate_admin_stats(state);
             broadcast_verified_work(state, work_id, &category);
             if is_p0 && is_tv && source == "tmdb" {
@@ -1239,35 +1315,59 @@ async fn scrape_single_folder_inner(
         Ok(ResolvedFolder::LlmIneligible) => {
             let cfg = state.config.load();
             if browse_unmatched(&cfg.scraper_no_match_policy, 1) {
-                let _ = resolver::convert_browse_folder_checked(&state, folder.id, Some(folder.content_hash)).await?;
+                let _ = resolver::convert_browse_folder_checked(state, folder.id, Some(effective_hash)).await?;
             } else {
                 let mut tx = state.db.begin().await?;
-                let previous_work = resolver::lock_folder(&mut tx, folder.id).await?;
-                let updated = sqlx::query(
-                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',match_tier=4,conflict_reason=NULL,conflict_kind=0,
-                     retry_count=0,next_retry_at=NULL,updated_at=NOW()
-                     WHERE id=$1 AND content_hash=$2 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
-                ).bind(folder.id).bind(folder.content_hash).execute(&mut *tx).await?;
-                if updated.rows_affected() == 0 {
+                let locked: Option<(Option<i64>, i64)> = sqlx::query_as(
+                    "SELECT work_id, content_hash FROM sync_folders
+                     WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed','conflict')
+                     FOR UPDATE",
+                )
+                .bind(folder.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((previous_work, current_hash)) = locked else {
+                    tx.rollback().await?;
+                    return Ok(());
+                };
+                let live_hash = llm::effective_folder_fingerprint(&mut *tx, folder.id, current_hash).await?;
+                if live_hash != effective_hash {
                     tx.rollback().await?;
                     return Ok(());
                 }
+                sqlx::query(
+                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',match_tier=0,conflict_reason=NULL,conflict_kind=0,
+                     retry_count=0,next_retry_at=NULL,updated_at=NOW()
+                     WHERE id=$1",
+                )
+                .bind(folder.id)
+                .execute(&mut *tx)
+                .await?;
+                let browse_removed = browse_tree::remove_browse_leaf(&mut tx, folder.id).await?;
                 resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
                 tx.commit().await?;
+                if browse_removed {
+                    state.caches.browse_node_cache.invalidate_all();
+                }
                 invalidate_admin_stats(state);
             }
         }
         Ok(ResolvedFolder::NoMatch) => {
             let mut tx = state.db.begin().await?;
-            let still_current: Option<i64> = sqlx::query_scalar(
-                "SELECT content_hash FROM sync_folders
-                 WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')
+            let locked: Option<(Option<i64>, i64)> = sqlx::query_as(
+                "SELECT work_id, content_hash FROM sync_folders
+                 WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed','conflict')
                  FOR UPDATE",
             )
             .bind(folder.id)
             .fetch_optional(&mut *tx)
             .await?;
-            if still_current != Some(folder.content_hash) {
+            let Some((previous_work, current_hash)) = locked else {
+                tx.rollback().await?;
+                return Ok(());
+            };
+            let live_hash = llm::effective_folder_fingerprint(&mut *tx, folder.id, current_hash).await?;
+            if live_hash != effective_hash {
                 tx.rollback().await?;
                 return Ok(());
             }
@@ -1275,32 +1375,26 @@ async fn scrape_single_folder_inner(
                 "INSERT INTO recognition_cache (cache_kind,lookup_key,media_type,year)
                  VALUES ('no_match',$1,$2,$3)
                  ON CONFLICT (cache_kind,lookup_key,media_type) DO UPDATE SET updated_at=NOW()",
-            ).bind(no_match_key(&folder)).bind(effective_type).bind(folder.year).execute(&mut *tx).await?;
+            ).bind(no_match_key(&folder, effective_hash)).bind(effective_type).bind(folder.year).execute(&mut *tx).await?;
             let cfg = state.config.load();
             let waiting_for_llm = cfg.scraper_llm_enabled && !has_llm_result;
             let browse_folder = !waiting_for_llm
                 && browse_unmatched(&cfg.scraper_no_match_policy, if has_llm_result { 1 } else { folder.parse_confidence });
-            let auto_local = !waiting_for_llm && !has_llm_result && !browse_folder && folder.parse_confidence > 1
-                && (cfg.scraper_no_match_policy == "auto_local"
-                    || cfg
-                        .scraper_auto_local_categories
-                        .split(',')
-                        .any(|cat| cat.trim() == folder.category.as_str()));
             if browse_folder {
                 tx.commit().await?;
-                let _ = resolver::convert_browse_folder_checked(state, folder.id, Some(folder.content_hash)).await?;
-            } else if auto_local {
-                tx.commit().await?;
-                let _ = resolver::convert_local_checked(state, folder.id, false, Some(folder.content_hash)).await?;
+                let _ = resolver::convert_browse_folder_checked(state, folder.id, Some(effective_hash)).await?;
             } else {
-                let previous_work = resolver::lock_folder(&mut tx, folder.id).await?;
                 sqlx::query(
-                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',conflict_reason=NULL,conflict_kind=0,
+                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',match_tier=0,conflict_reason=NULL,conflict_kind=0,
                      retry_count=0,next_retry_at=NULL,updated_at=NOW()
-                     WHERE id=$1 AND content_hash=$2 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
-                ).bind(folder.id).bind(folder.content_hash).execute(&mut *tx).await?;
+                     WHERE id=$1",
+                ).bind(folder.id).execute(&mut *tx).await?;
+                let browse_removed = browse_tree::remove_browse_leaf(&mut tx, folder.id).await?;
                 resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
                 tx.commit().await?;
+                if browse_removed {
+                    state.caches.browse_node_cache.invalidate_all();
+                }
                 invalidate_admin_stats(state);
             }
         }
@@ -1314,15 +1408,34 @@ async fn scrape_single_folder_inner(
             let next_at = Utc::now() + ChronoDuration::hours(backoff_hours);
             let fail_reason: String = format!("{:#}", e).chars().take(500).collect();
 
+            let mut tx = state.db.begin().await?;
+            let locked: Option<i64> = sqlx::query_scalar(
+                "SELECT content_hash FROM sync_folders
+                 WHERE id = $1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed','conflict')
+                 FOR UPDATE",
+            )
+            .bind(folder.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(current_hash) = locked else {
+                tx.rollback().await?;
+                return Ok(());
+            };
+            let live_hash = llm::effective_folder_fingerprint(&mut *tx, folder.id, current_hash).await?;
+            if live_hash != effective_hash {
+                tx.rollback().await?;
+                return Ok(());
+            }
             sqlx::query(
-                "UPDATE sync_folders SET scrape_state = 'failed', conflict_reason = $1, conflict_kind = 0, retry_count = $2, next_retry_at = $3, updated_at = NOW() WHERE id = $4 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed')",
+                "UPDATE sync_folders SET scrape_state = 'failed', conflict_reason = $1, conflict_kind = 0, retry_count = $2, next_retry_at = $3, updated_at = NOW() WHERE id = $4",
             )
             .bind(&fail_reason)
             .bind(next_retry)
             .bind(next_at)
             .bind(folder.id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             invalidate_admin_stats(state);
             return Err(e);
         }
@@ -1331,9 +1444,9 @@ async fn scrape_single_folder_inner(
     Ok(())
 }
 
-// 低置信度目录不能通过自动转本地作品绕过复核。显式归档仍保留在待处理列表。
-pub(crate) fn browse_unmatched(policy: &str, confidence: i16) -> bool {
-    policy == "browse_folder" || (confidence <= 1 && policy == "auto_local")
+// 未经 TMDB 核验的自动未命中不得直接升入正式海报墙：browse_folder 与历史 auto_local 均归入 Tier 4 网盘目录，archive 保留待处理。
+pub(crate) fn browse_unmatched(policy: &str, _confidence: i16) -> bool {
+    matches!(policy, "browse_folder" | "auto_local")
 }
 
 fn tmdb_configured(state: &AppState) -> bool {
@@ -1341,10 +1454,10 @@ fn tmdb_configured(state: &AppState) -> bool {
     !cfg.tmdb_api_key.is_empty() && cfg.tmdb_api_key != "your_tmdb_api_key"
 }
 
-fn no_match_key(folder: &PendingFolderRow) -> String {
+fn no_match_key(folder: &PendingFolderRow, effective_hash: i64) -> String {
     serde_json::json!([llm::llm_cache_key(&folder.root_dir, &folder.raw_folder_name), folder.parse_confidence, normalize_for_match(&folder.clean_title),
         folder.en_title.as_deref().map(normalize_for_match), folder.year,
-        folder.parsed_tmdb_id, folder.parsed_imdb_id, folder.category, folder.content_hash]).to_string()
+        folder.parsed_tmdb_id, folder.parsed_imdb_id, folder.category, effective_hash]).to_string()
 }
 
 enum ResolvedFolder {
@@ -1377,6 +1490,12 @@ struct IndexedWork {
 }
 
 impl IndexedWork {
+    fn is_auto_reusable(&self) -> bool {
+        self.metadata_source == "tmdb"
+            && self.tmdb_id.is_some()
+            && self.category != browse_tree::BROWSE_CATEGORY
+    }
+
     fn into_resolution(self, media_type: &str) -> ResolvedFolder {
         ResolvedFolder::Work {
             id: self.id,
@@ -1410,6 +1529,26 @@ fn reusable_title_key(kind: &str, year: Option<i32>, title: &str) -> TitleKey {
     (kind.to_owned(), year, title.to_lowercase())
 }
 
+pub(crate) async fn invalidate_reusable_work(
+    state: &AppState,
+    media_type: &str,
+    tmdb_id: Option<i32>,
+    year: Option<i32>,
+    title: &str,
+    original_title: Option<&str>,
+) {
+    if let Some(tid) = tmdb_id {
+        state
+            .scraper
+            .runtime
+            .reusable_works
+            .by_tmdb
+            .invalidate(&(media_type.to_owned(), tid))
+            .await;
+    }
+    invalidate_reusable_titles(state, media_type, year, title, original_title).await;
+}
+
 async fn invalidate_reusable_titles(
     state: &AppState, kind: &str, year: Option<i32>, title: &str, original_title: Option<&str>,
 ) {
@@ -1423,13 +1562,19 @@ async fn reusable_by_tmdb(state: &AppState, kind: &str, tmdb_id: i32) -> Result<
     let cache = &state.scraper.runtime.reusable_works.by_tmdb;
     let key = (kind.to_owned(), tmdb_id);
     if let Some(work) = cache.get(&key).await {
-        return Ok(Some(work));
+        return Ok(work.is_auto_reusable().then_some(work));
     }
 
     let work = sqlx::query_as::<_, IndexedWork>(
         "SELECT id, tmdb_id, metadata_source, category, title, original_title, year FROM media_works
-         WHERE tmdb_id = $1 AND media_type = $2",
-    ).bind(tmdb_id).bind(kind).fetch_optional(&state.db).await?;
+         WHERE tmdb_id = $1 AND media_type = $2
+           AND metadata_source = 'tmdb' AND tmdb_id IS NOT NULL AND category <> '网盘目录'",
+    )
+    .bind(tmdb_id)
+    .bind(kind)
+    .fetch_optional(&state.db)
+    .await?
+    .filter(IndexedWork::is_auto_reusable);
     if let Some(work) = &work {
         cache.insert(key, work.clone()).await;
     }
@@ -1441,22 +1586,27 @@ async fn reusable_by_title(state: &AppState, kind: &str, year: Option<i32>, titl
     let Some(year) = year else { return Ok(Vec::new()); };
     let cache = &state.scraper.runtime.reusable_works.by_title;
     let key = reusable_title_key(kind, Some(year), title);
-    if let Some(works) = cache.get(&key).await {
+    if let Some(mut works) = cache.get(&key).await {
+        works.retain(IndexedWork::is_auto_reusable);
         return Ok(works);
     }
 
-    // 两个分支分别使用 title 和 original_title 的表达式索引。
+    // 两个分支分别使用 title 和 original_title 的表达式索引；仅允许复用经 TMDB 核验且非网盘目录的作品。
     let sql = "(SELECT id, tmdb_id, metadata_source, category, title, original_title, year FROM media_works
-          WHERE media_type = $1 AND year = $3 AND metadata_source <> 'local' AND lower(title) = lower($2)
+          WHERE media_type = $1 AND year = $3
+            AND metadata_source = 'tmdb' AND tmdb_id IS NOT NULL AND category <> '网盘目录'
+            AND lower(title) = lower($2)
           LIMIT 2)
          UNION
          (SELECT id, tmdb_id, metadata_source, category, title, original_title, year FROM media_works
-          WHERE media_type = $1 AND year = $3 AND metadata_source <> 'local'
+          WHERE media_type = $1 AND year = $3
+            AND metadata_source = 'tmdb' AND tmdb_id IS NOT NULL AND category <> '网盘目录'
             AND original_title IS NOT NULL AND lower(original_title) = lower($2)
           LIMIT 2)
          LIMIT 2";
-    let works = sqlx::query_as::<_, IndexedWork>(sql)
+    let mut works = sqlx::query_as::<_, IndexedWork>(sql)
         .bind(kind).bind(title).bind(year).fetch_all(&state.db).await?;
+    works.retain(IndexedWork::is_auto_reusable);
     if !works.is_empty() {
         cache.insert(key, works.clone()).await;
     }
@@ -1467,6 +1617,9 @@ async fn resolve_folder(
     state: &AppState, folder: &PendingFolderRow, kind: &str, generic: bool,
     ep_count: i64, max_season: i32,
 ) -> Result<ResolvedFolder> {
+    if folder.external_id_conflict {
+        return Ok(ResolvedFolder::NoMatch);
+    }
     let mut titles = vec![folder.clean_title.as_str()];
     if let Some(en) = folder.en_title.as_deref().filter(|t| !t.is_empty() && *t != folder.clean_title.as_str()) {
         titles.push(en);
@@ -1507,6 +1660,7 @@ async fn resolve_folder(
         let mut matched: Option<IndexedWork> = None;
         for title in &titles {
             for work in reusable_by_title(state, kind, folder.year, title).await? {
+                if !work.is_auto_reusable() { continue; }
                 if matched.as_ref().is_some_and(|previous| previous.id != work.id) {
                     return Ok(ResolvedFolder::NoMatch);
                 }
@@ -1567,7 +1721,11 @@ async fn resolve_folder(
     } else {
         return Ok(ResolvedFolder::NoMatch);
     };
-    let hits = search_candidates(state, source, &titles, folder.year, kind, folder.parse_confidence == 2).await?;
+    let CandidateSearchOutcome::Hits(hits) =
+        search_candidates(state, source, &titles, folder.year, kind, folder.parse_confidence == 2).await?
+    else {
+        return Ok(ResolvedFolder::NoMatch);
+    };
     let [best] = hits.as_slice() else { return Ok(ResolvedFolder::NoMatch); };
     let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
     if detail.candidate.media_type != kind || !year_matches(folder.year, detail.candidate.year) {
@@ -1623,10 +1781,12 @@ async fn resolve_llm_result(
     if !parsed.eligible {
         return Ok(ResolvedFolder::LlmIneligible);
     }
-    if matches!(
-        folder.parse_reason.as_deref(),
-        Some("同目录存在多个外部 ID" | "目录与文件的外部 ID 冲突")
-    ) {
+    if folder.external_id_conflict
+        || matches!(
+            folder.parse_reason.as_deref(),
+            Some("同目录存在多个外部 ID" | "目录与文件的外部 ID 冲突")
+        )
+    {
         return Ok(ResolvedFolder::NoMatch);
     }
     let kind = parsed.media_type.as_str();
@@ -1650,7 +1810,7 @@ async fn resolve_llm_result(
     let mut matched: Option<IndexedWork> = None;
     for title in &titles {
         for work in reusable_by_title(state, kind, year, title).await? {
-            if work.metadata_source != "tmdb" { continue; }
+            if !work.is_auto_reusable() { continue; }
             if matched.as_ref().is_some_and(|other| other.id != work.id) {
                 return Ok(ResolvedFolder::NoMatch);
             }
@@ -1757,59 +1917,189 @@ fn collect_exact_matches(
     }
 }
 
-async fn search_yearless_titles(
-    state: &AppState, source: &str, titles: &[&str], kind: &str,
-) -> Result<Vec<resolver::ExternalSearchCandidate>> {
+const MAX_TMDB_DISAMBIGUATION_PAGES: u32 = 3;
+
+#[derive(Debug)]
+enum CandidateSearchOutcome {
+    Hits(Vec<resolver::ExternalSearchCandidate>),
+    Ambiguous,
+}
+
+async fn search_yearless_with_fetcher<'a, F, Fut>(
+    source: &str,
+    titles: &[&'a str],
+    mut fetch_page: F,
+) -> Result<CandidateSearchOutcome>
+where
+    F: FnMut(&'a str, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<resolver::ExternalSearchPage>>,
+{
     let mut matches = Vec::new();
+    let mut unverified_overflow = false;
     for &title in titles.iter().filter(|t| eligible_yearless_title(t)) {
-        let hits = resolver::search_external_candidates(state, source, title, None, Some(kind)).await?;
-        collect_exact_matches(&mut matches, title, hits);
-        if matches.len() == 2 { break; }
+        let first = fetch_page(title, 1).await?;
+        let first_len = first.candidates.len();
+        collect_exact_matches(&mut matches, title, first.candidates);
+        if matches.len() >= 2 {
+            return Ok(CandidateSearchOutcome::Ambiguous);
+        }
+        if source == "tmdb" && first.total_pages > 1 {
+            let scan_limit = first.total_pages.min(MAX_TMDB_DISAMBIGUATION_PAGES);
+            for page in 2..=scan_limit {
+                let next = fetch_page(title, page).await?;
+                collect_exact_matches(&mut matches, title, next.candidates);
+                if matches.len() >= 2 {
+                    return Ok(CandidateSearchOutcome::Ambiguous);
+                }
+            }
+            if first.total_pages > scan_limit {
+                unverified_overflow = true;
+            }
+        } else if source == "tmdb" && first.total_results as usize > first_len {
+            unverified_overflow = true;
+        }
     }
-    Ok(matches)
+    if matches.len() >= 2 || (matches.len() == 1 && unverified_overflow) {
+        return Ok(CandidateSearchOutcome::Ambiguous);
+    }
+    Ok(CandidateSearchOutcome::Hits(matches))
+}
+
+async fn search_year_candidates_with_fetcher<'a, F, Fut>(
+    source: &str,
+    titles: &[&'a str],
+    year: i32,
+    kind: &str,
+    exact: bool,
+    mut fetch_page: F,
+) -> Result<CandidateSearchOutcome>
+where
+    F: FnMut(&'a str, Option<i32>, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<resolver::ExternalSearchPage>>,
+{
+    let mut best_score = 0;
+    let mut best: Vec<resolver::ExternalSearchCandidate> = Vec::new();
+    let mut overflow_exact_year = false;
+    let mut overflow_adjacent_year = false;
+
+    let query_years: Vec<Option<i32>> = if source == "tmdb" {
+        let mut years = vec![Some(year)];
+        if let Some(prev) = year.checked_sub(1) {
+            years.push(Some(prev));
+        }
+        if let Some(next) = year.checked_add(1) {
+            years.push(Some(next));
+        }
+        years
+    } else {
+        vec![Some(year)]
+    };
+
+    let absorb = |best: &mut Vec<resolver::ExternalSearchCandidate>,
+                  best_score: &mut i32,
+                  title: &str,
+                  hits: Vec<resolver::ExternalSearchCandidate>| {
+        let require_exact = exact || !eligible_yearless_title(title);
+        for hit in hits {
+            if !year_matches(Some(year), hit.year) {
+                continue;
+            }
+            let accepted = if require_exact {
+                resolver::similarity(title, &hit.title) == 100
+                    || hit
+                        .original_title
+                        .as_deref()
+                        .is_some_and(|name| resolver::similarity(title, name) == 100)
+            } else {
+                titles_similar(title, &hit.title, hit.original_title.as_deref())
+            };
+            if !accepted {
+                continue;
+            }
+            let score = resolver::score(&hit, title, Some(year), Some(kind));
+            if score > *best_score {
+                best.clear();
+                *best_score = score;
+            }
+            if score == *best_score && !best.iter().any(|other| other.external_id == hit.external_id)
+            {
+                best.push(hit);
+            }
+        }
+    };
+
+    // 年份差覆盖 y / y-1 / y+1；当 y 年已取得 > 225 分（相邻年理论上限）或溢出且已有候选时早停，避免多余 TMDB 请求。
+    for query_year in query_years {
+        for &title in titles {
+            let first = fetch_page(title, query_year, 1).await?;
+            let first_len = first.candidates.len();
+            absorb(&mut best, &mut best_score, title, first.candidates);
+            if source == "tmdb" && first.total_pages > 1 {
+                let scan_limit = first.total_pages.min(MAX_TMDB_DISAMBIGUATION_PAGES);
+                for page in 2..=scan_limit {
+                    let next = fetch_page(title, query_year, page).await?;
+                    absorb(&mut best, &mut best_score, title, next.candidates);
+                }
+                if first.total_pages > scan_limit {
+                    if query_year == Some(year) {
+                        overflow_exact_year = true;
+                    } else {
+                        overflow_adjacent_year = true;
+                    }
+                }
+            } else if source == "tmdb" && first.total_results as usize > first_len {
+                if query_year == Some(year) {
+                    overflow_exact_year = true;
+                } else {
+                    overflow_adjacent_year = true;
+                }
+            }
+        }
+        if query_year == Some(year) && (best_score > 225 || (overflow_exact_year && !best.is_empty())) {
+            break;
+        }
+    }
+
+    if best.len() > 1 {
+        return Ok(CandidateSearchOutcome::Ambiguous);
+    }
+    if best.len() == 1 && (overflow_exact_year || (overflow_adjacent_year && best_score <= 225)) {
+        return Ok(CandidateSearchOutcome::Ambiguous);
+    }
+    Ok(CandidateSearchOutcome::Hits(best))
 }
 
 async fn search_candidates(
     state: &AppState, source: &str, titles: &[&str], year: Option<i32>, kind: &str, exact: bool,
-) -> Result<Vec<resolver::ExternalSearchCandidate>> {
+) -> Result<CandidateSearchOutcome> {
     let Some(y) = year else {
-        return search_yearless_titles(state, source, titles, kind).await;
+        return search_yearless_with_fetcher(source, titles, |title, page| async move {
+            resolver::search_external_candidates_page(state, source, title, None, Some(kind), page)
+                .await
+        })
+        .await;
     };
-    let mut best_score = 0;
-    let mut best: Vec<resolver::ExternalSearchCandidate> = Vec::new();
-    // 合并中英文查询的证据，避免第一个可用译名掩盖另一个同分作品。
-    for query_year in [None, year, y.checked_sub(1), y.checked_add(1)] {
-        for &title in titles {
-            let hits = resolver::search_external_candidates(state, source, title, query_year, Some(kind)).await?;
-            for hit in hits {
-                if !year_matches(year, hit.year) { continue; }
-                let require_exact = exact || !eligible_yearless_title(title);
-                let accepted = if require_exact {
-                    resolver::similarity(title, &hit.title) == 100
-                        || hit.original_title.as_deref().is_some_and(|name| resolver::similarity(title, name) == 100)
-                } else {
-                    titles_similar(title, &hit.title, hit.original_title.as_deref())
-                };
-                if !accepted { continue; }
-                let score = resolver::score(&hit, title, year, Some(kind));
-                if score > best_score {
-                    best.clear();
-                    best_score = score;
-                }
-                if score == best_score && !best.iter().any(|other| other.external_id == hit.external_id) {
-                    best.push(hit);
-                }
-            }
-        }
-        if source != "tmdb" || best.iter().any(|hit| hit.year == year) { break; }
-    }
-    Ok(best)
+    search_year_candidates_with_fetcher(source, titles, y, kind, exact, |title, query_year, page| async move {
+        resolver::search_external_candidates_page(
+            state,
+            source,
+            title,
+            query_year,
+            Some(kind),
+            page,
+        )
+        .await
+    })
+    .await
 }
 
 async fn search_tmdb_titles(
     state: &AppState, titles: &[&str], year: Option<i32>, kind: &str, exact: bool, expected_id: Option<i32>,
 ) -> Result<TitleSearch> {
-    let hits = search_candidates(state, "tmdb", titles, year, kind, exact).await?;
+    let hits = match search_candidates(state, "tmdb", titles, year, kind, exact).await? {
+        CandidateSearchOutcome::Ambiguous => return Ok(TitleSearch::Ambiguous),
+        CandidateSearchOutcome::Hits(hits) => hits,
+    };
     Ok(match hits.as_slice() {
         [] => TitleSearch::NoMatch,
         [hit] if matches_external_id(expected_id, hit.tmdb_id) => resolve_tmdb_candidate(state, hit, year).await?.map_or(TitleSearch::NoMatch, TitleSearch::Matched),
@@ -2434,12 +2724,59 @@ mod title_search_tests {
         assert!(!runtime.is_auto_suppressed());
         assert!(runtime.manual_sweep.load(Ordering::Relaxed));
 
-        let epoch0 = runtime.control_epoch();
-        runtime.pause();
-        assert!(runtime.control_epoch() > epoch0);
-        let epoch1 = runtime.control_epoch();
-        runtime.cancel();
-        assert!(runtime.control_epoch() > epoch1);
+        // P3-03：epoch 已变化或已暂停/取消时，add_batch_items_if_epoch 不得覆盖暂停/取消状态或开启 manual_sweep。
+        let runtime2 = ScrapeRuntime::default();
+        let epoch0 = runtime2.control_epoch();
+        runtime2.pause();
+        assert!(runtime2.control_epoch() > epoch0);
+        assert!(!runtime2.add_batch_items_if_epoch(epoch0, "LLM", 2));
+        assert!(runtime2.is_paused());
+        assert!(!runtime2.manual_sweep.load(Ordering::Relaxed));
+
+        let epoch1 = runtime2.control_epoch();
+        runtime2.cancel();
+        assert!(runtime2.control_epoch() > epoch1);
+        assert!(!runtime2.add_batch_items_if_epoch(epoch1, "LLM", 2));
+        assert!(runtime2.is_auto_suppressed());
+        assert!(!runtime2.manual_sweep.load(Ordering::Relaxed));
+
+        let epoch2 = runtime2.control_epoch();
+        runtime2.resume();
+        let epoch3 = runtime2.control_epoch();
+        assert!(epoch3 > epoch2);
+        assert!(runtime2.add_batch_items_if_epoch(epoch3, "LLM", 2));
+        assert!(!runtime2.is_paused());
+        assert!(!runtime2.is_auto_suppressed());
+        assert!(runtime2.manual_sweep.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn indexed_work_auto_reuse_requires_tmdb_and_excludes_browse_category() {
+        let base = IndexedWork {
+            id: 1,
+            tmdb_id: Some(100),
+            metadata_source: "tmdb".into(),
+            category: "电影".into(),
+            title: "作品".into(),
+            original_title: None,
+            year: Some(2020),
+        };
+        assert!(base.is_auto_reusable());
+        assert!(!IndexedWork { metadata_source: "douban".into(), ..base.clone() }.is_auto_reusable());
+        assert!(!IndexedWork { metadata_source: "bangumi".into(), ..base.clone() }.is_auto_reusable());
+        assert!(!IndexedWork { metadata_source: "local".into(), ..base.clone() }.is_auto_reusable());
+        assert!(!IndexedWork { tmdb_id: None, ..base.clone() }.is_auto_reusable());
+        assert!(!IndexedWork { category: browse_tree::BROWSE_CATEGORY.into(), ..base }.is_auto_reusable());
+    }
+
+    #[test]
+    fn browse_unmatched_disables_automatic_formal_local_promotion() {
+        assert!(browse_unmatched("browse_folder", 3));
+        assert!(browse_unmatched("browse_folder", 1));
+        assert!(browse_unmatched("auto_local", 3));
+        assert!(browse_unmatched("auto_local", 1));
+        assert!(!browse_unmatched("archive", 3));
+        assert!(!browse_unmatched("archive", 1));
     }
 
     #[tokio::test]
@@ -2451,6 +2788,7 @@ mod title_search_tests {
             .unwrap();
         let (tx, _rx) = mpsc::channel(4);
         let state = AppState::new(cfg, db, tx).unwrap();
+        // P0-02：即使 parse_reason 被其他复核原因覆写，独立 external_id_conflict 仍必须阻断 LLM 自动绑定。
         let folder = PendingFolderRow {
             id: 1,
             content_hash: 1,
@@ -2460,7 +2798,8 @@ mod title_search_tests {
             category: "电影".into(),
             parsed_tmdb_id: None,
             parsed_imdb_id: None,
-            parse_reason: Some("同目录存在多个外部 ID".into()),
+            parse_reason: Some("索引路径与物理路径的年份或 ID 冲突".into()),
+            external_id_conflict: true,
             en_title: None,
             clean_title: "合集".into(),
             year: Some(2020),
@@ -2486,6 +2825,122 @@ mod title_search_tests {
             resolve_llm_result(&state, &folder, ineligible, 1, 0).await.unwrap(),
             ResolvedFolder::LlmIneligible
         ));
+    }
+
+    #[tokio::test]
+    async fn tmdb_paged_disambiguation_checks_subsequent_pages_overflow_and_adjacent_years() {
+        let page = |candidates: Vec<resolver::ExternalSearchCandidate>, total_pages: u32| {
+            let total_results = candidates.len() as u32;
+            resolver::ExternalSearchPage {
+                candidates,
+                total_pages,
+                total_results,
+            }
+        };
+
+        // 1. 无年份搜索：单页唯一精确命中放行。
+        let unique = search_yearless_with_fetcher("tmdb", &["大块头玛泽"], |_t, _p| {
+            let resp = page(vec![candidate("10", "大块头玛泽", "Big Muzzy", 1986)], 1);
+            async move { Ok(resp) }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(unique, CandidateSearchOutcome::Hits(ref h) if h.len() == 1));
+
+        // 2. 无年份搜索：第 2 页存在同名翻拍 -> 必须检出歧义。
+        let page2_dup = search_yearless_with_fetcher("tmdb", &["大块头玛泽"], |_t, p| {
+            let resp = if p == 1 {
+                page(vec![candidate("10", "大块头玛泽", "Big Muzzy", 1986)], 2)
+            } else {
+                page(vec![candidate("20", "大块头玛泽", "Big Muzzy", 2013)], 2)
+            };
+            async move { Ok(resp) }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(page2_dup, CandidateSearchOutcome::Ambiguous));
+
+        // 3. 无年份搜索：总页数超出扫描上限且无法证明全局唯一 -> 保守返回 Ambiguous。
+        let overflow = search_yearless_with_fetcher("tmdb", &["大块头玛泽"], |_t, p| {
+            let resp = if p == 1 {
+                page(vec![candidate("10", "大块头玛泽", "Big Muzzy", 1986)], 5)
+            } else {
+                page(vec![], 5)
+            };
+            async move { Ok(resp) }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(overflow, CandidateSearchOutcome::Ambiguous));
+
+        // 4. 有年份搜索：y 年有 92% 近似候选（分值 224），不得提前跳过 y-1 年的 100% 精确候选（分值 225）。
+        let adjacent_wins = search_year_candidates_with_fetcher(
+            "tmdb",
+            &["星际迷航发现号"],
+            2020,
+            "tv",
+            false,
+            |_t, qy, _p| {
+                let resp = match qy {
+                    Some(2020) => page(vec![candidate("10", "星际迷航发现号S", "Other", 2020)], 1),
+                    Some(2019) => page(vec![candidate("20", "星际迷航发现号", "Star Trek", 2019)], 1),
+                    _ => page(vec![], 1),
+                };
+                async move { Ok(resp) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            adjacent_wins,
+            CandidateSearchOutcome::Hits(ref h) if h.len() == 1 && h[0].external_id == "20"
+        ));
+
+        // 5. 有年份搜索：同年分页第 2 页有同名冲突 -> 返回 Ambiguous。
+        let year_page2 = search_year_candidates_with_fetcher(
+            "tmdb",
+            &["大块头玛泽"],
+            2020,
+            "tv",
+            false,
+            |_t, qy, p| {
+                let resp = match (qy, p) {
+                    (Some(2020), 1) => page(vec![candidate("10", "大块头玛泽", "Big Muzzy", 2020)], 2),
+                    (Some(2020), 2) => page(vec![candidate("20", "大块头玛泽", "Big Muzzy", 2020)], 2),
+                    _ => page(vec![], 1),
+                };
+                async move { Ok(resp) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(year_page2, CandidateSearchOutcome::Ambiguous));
+
+        // 6. 有年份搜索：同年单页唯一精确命中（分值 > 225）直接早停，不再发送冗余的 y-1 / y+1 查询。
+        let mut queried_years = Vec::new();
+        let year_unique = search_year_candidates_with_fetcher(
+            "tmdb",
+            &["大块头玛泽"],
+            2020,
+            "tv",
+            false,
+            |_t, qy, _p| {
+                queried_years.push(qy);
+                let resp = if qy == Some(2020) {
+                    page(vec![candidate("10", "大块头玛泽", "Big Muzzy", 2020)], 1)
+                } else {
+                    page(vec![], 1)
+                };
+                async move { Ok(resp) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            year_unique,
+            CandidateSearchOutcome::Hits(ref h) if h.len() == 1 && h[0].external_id == "10"
+        ));
+        assert_eq!(queried_years, vec![Some(2020)]);
     }
 
     #[test]
@@ -2849,6 +3304,7 @@ mod scheduled_task_tests {
             version_tag: "1080P".into(),
             priority_score: 10,
             has_noise_prefix: false,
+            external_id_conflict: false,
             subtitles: vec![],
         };
         let new_version_rec = crate::sync::parser::ParsedStrmRecord {

@@ -307,9 +307,13 @@ pub struct TmdbEpisodeDetailResp {
 }
 
 impl AppState {
-    pub async fn search_tmdb_candidates(
-        &self, query: &str, year: Option<i32>, media_type: Option<&str>,
-    ) -> Result<Vec<super::resolver::ExternalSearchCandidate>> {
+    pub async fn search_tmdb_candidates_page(
+        &self,
+        query: &str,
+        year: Option<i32>,
+        media_type: Option<&str>,
+        page: u32,
+    ) -> Result<super::resolver::ExternalSearchPage> {
         self.scraper.limiter.load().until_ready().await;
         let cfg = self.config.load();
         let endpoint = match media_type {
@@ -318,8 +322,15 @@ impl AppState {
             _ => "multi",
         };
         let url = format!("{}/search/{endpoint}", cfg.tmdb_api_base);
-        let mut req = self.tmdb_client.load().get(url)
-            .query(&[("api_key", cfg.tmdb_api_key.as_str()), ("language", "zh-CN"), ("query", query)]);
+        let page = page.max(1);
+        let mut req = self.tmdb_client.load().get(url).query(&[
+            ("api_key", cfg.tmdb_api_key.as_str()),
+            ("language", "zh-CN"),
+            ("query", query),
+        ]);
+        if page > 1 {
+            req = req.query(&[("page", page)]);
+        }
         if let Some(year) = year {
             match endpoint {
                 "movie" => req = req.query(&[("primary_release_year", year)]),
@@ -328,10 +339,28 @@ impl AppState {
             }
         }
         let response: serde_json::Value = read_json_bounded(
-            req.send().await.map_err(reqwest::Error::without_url)?
-                .error_for_status().map_err(reqwest::Error::without_url)?
-        ).await?;
-        Ok(tmdb_candidates(&response["results"], endpoint))
+            req.send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)?,
+        )
+        .await?;
+        let candidates = tmdb_candidates(&response["results"], endpoint);
+        let total_pages = response["total_pages"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1)
+            .max(1);
+        let total_results = response["total_results"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(candidates.len() as u32);
+        Ok(super::resolver::ExternalSearchPage {
+            candidates,
+            total_pages,
+            total_results,
+        })
     }
 
     pub async fn find_tmdb_by_imdb_id(

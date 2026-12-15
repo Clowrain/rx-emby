@@ -106,7 +106,7 @@ impl Default for ScraperSection {
             douban_cookie: String::new(),
             douban_min_interval_ms: 2000,
             no_match_policy: "browse_folder".to_string(),
-            auto_local_categories: "纪录片,综艺".to_string(),
+            auto_local_categories: String::new(),
             enable_catalog_reverse_match: true,
             catalog_auto_sync: true,
             catalog_download_url: "https://github.com/Clowrain/rx-emby/releases/download/catalog-latest/catalog_titles.tsv.gz".to_string(),
@@ -585,14 +585,14 @@ impl DynamicConfig {
             "scraper.no_match_policy",
             self.scraper_no_match_policy,
             "string",
-            "无匹配策略：archive、auto_local 或 browse_folder",
+            "无匹配策略：browse_folder（网盘目录）或 archive（保留待处理）；历史 auto_local 自动按 browse_folder 处理",
             |s: &str| Ok::<_, ()>(s.to_string())
         );
         merge_field!(
             "scraper.auto_local_categories",
             self.scraper_auto_local_categories,
             "string",
-            "允许自动创建本地作品的分类",
+            "（已停用自动转正，仅保留配置兼容）",
             |s: &str| Ok::<_, ()>(s.to_string())
         );
         merge_field!(

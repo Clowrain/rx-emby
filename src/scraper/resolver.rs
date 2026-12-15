@@ -25,6 +25,12 @@ pub struct ExternalDetail {
     pub genres: Vec<String>,
 }
 
+pub struct ExternalSearchPage {
+    pub candidates: Vec<ExternalSearchCandidate>,
+    pub total_pages: u32,
+    pub total_results: u32,
+}
+
 pub async fn search_external_candidates(
     state: &AppState,
     source: &str,
@@ -32,26 +38,63 @@ pub async fn search_external_candidates(
     year: Option<i32>,
     media_type: Option<&str>,
 ) -> Result<Vec<ExternalSearchCandidate>> {
+    Ok(search_external_candidates_page(state, source, query, year, media_type, 1)
+        .await?
+        .candidates)
+}
+
+pub async fn search_external_candidates_page(
+    state: &AppState,
+    source: &str,
+    query: &str,
+    year: Option<i32>,
+    media_type: Option<&str>,
+    page: u32,
+) -> Result<ExternalSearchPage> {
     if query.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(ExternalSearchPage {
+            candidates: Vec::new(),
+            total_pages: 1,
+            total_results: 0,
+        });
     }
     ensure!(
         media_type.is_none_or(|t| matches!(t, "tv" | "movie")),
         "影视类型无效"
     );
-    let mut hits = match source {
+    let mut page_res = match source {
         "tmdb" => {
             state
-                .search_tmdb_candidates(query, year, media_type)
+                .search_tmdb_candidates_page(query, year, media_type, page)
                 .await?
         }
-        "bangumi" => bangumi::search_bangumi_candidates(state, query).await?,
-        "douban" => douban::search_douban_candidates(state, query, media_type).await?,
+        "bangumi" => {
+            let candidates = bangumi::search_bangumi_candidates(state, query).await?;
+            let total_results = candidates.len() as u32;
+            ExternalSearchPage {
+                candidates,
+                total_pages: 1,
+                total_results,
+            }
+        }
+        "douban" => {
+            let candidates = douban::search_douban_candidates(state, query, media_type).await?;
+            let total_results = candidates.len() as u32;
+            ExternalSearchPage {
+                candidates,
+                total_pages: 1,
+                total_results,
+            }
+        }
         _ => anyhow::bail!("不支持的影视元数据来源：{source}"),
     };
-    hits.retain(|c| media_type.is_none_or(|kind| c.media_type == kind));
-    hits.sort_by_key(|c| std::cmp::Reverse(score(c, query, year, media_type)));
-    Ok(hits)
+    page_res
+        .candidates
+        .retain(|c| media_type.is_none_or(|kind| c.media_type == kind));
+    page_res
+        .candidates
+        .sort_by_key(|c| std::cmp::Reverse(score(c, query, year, media_type)));
+    Ok(page_res)
 }
 
 // Normalized edit similarity, on a 0–100 scale, preserving character order.
@@ -136,15 +179,71 @@ pub async fn bind_folder_to_external(
     media_type: Option<&str>,
     remember_rule: bool,
 ) -> Result<i64> {
+    bind_folder_to_external_inner(state, folder_id, source, external_id, media_type, remember_rule, false).await
+}
+
+pub async fn promote_browse_folder_to_external(
+    state: &AppState,
+    folder_id: i64,
+    source: &str,
+    external_id: &str,
+    media_type: Option<&str>,
+    remember_rule: bool,
+) -> Result<i64> {
+    bind_folder_to_external_inner(state, folder_id, source, external_id, media_type, remember_rule, true).await
+}
+
+async fn lock_tier4_browse_leaf(
+    tx: &mut Transaction<'_, Postgres>,
+    folder_id: i64,
+) -> Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT f.work_id
+         FROM sync_folders f
+         JOIN media_works w ON w.id = f.work_id
+         JOIN browse_nodes b ON b.folder_id = f.id AND b.work_id = w.id AND b.node_kind = 1
+         WHERE f.id = $1 AND f.match_tier = 4 AND w.metadata_source = 'local' AND w.category = $2
+         FOR UPDATE OF f, w",
+    )
+    .bind(folder_id)
+    .bind(browse_tree::BROWSE_CATEGORY)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
+async fn bind_folder_to_external_inner(
+    state: &AppState,
+    folder_id: i64,
+    source: &str,
+    external_id: &str,
+    media_type: Option<&str>,
+    remember_rule: bool,
+    require_tier4_browse_leaf: bool,
+) -> Result<i64> {
     ensure!(
         media_type.is_none_or(|t| matches!(t, "tv" | "movie")),
         "影视类型无效"
     );
-    let (inferred, category): (String, String) =
+    let (inferred, category): (String, String) = if require_tier4_browse_leaf {
+        sqlx::query_as(
+            "SELECT f.inferred_media_type, f.category
+             FROM sync_folders f
+             JOIN media_works w ON w.id = f.work_id
+             JOIN browse_nodes b ON b.folder_id = f.id AND b.work_id = w.id AND b.node_kind = 1
+             WHERE f.id = $1 AND f.match_tier = 4 AND w.metadata_source = 'local' AND w.category = $2",
+        )
+        .bind(folder_id)
+        .bind(browse_tree::BROWSE_CATEGORY)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("网盘目录叶节点不存在"))?
+    } else {
         sqlx::query_as("SELECT inferred_media_type, category FROM sync_folders WHERE id = $1")
             .bind(folder_id)
             .fetch_one(&state.db)
-            .await?;
+            .await?
+    };
     let kind = media_type.unwrap_or(&inferred);
     let id = if source == "tmdb" {
         let tmdb_id: i32 = external_id
@@ -162,6 +261,10 @@ pub async fn bind_folder_to_external(
             upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?
         };
         let mut tx = state.db.begin().await?;
+        if require_tier4_browse_leaf && lock_tier4_browse_leaf(&mut tx, folder_id).await?.is_none() {
+            tx.rollback().await?;
+            anyhow::bail!("网盘目录叶节点不存在");
+        }
         attach(&mut tx, folder_id, work_id, "verified", true, Some(tmdb_id)).await?;
         remember(&mut tx, folder_id, work_id, remember_rule).await?;
         tx.commit().await?;
@@ -176,7 +279,16 @@ pub async fn bind_folder_to_external(
         if let Some(media_type) = media_type {
             detail.candidate.media_type = media_type.into();
         }
-        store_detail(state, folder_id, &category, detail, true, remember_rule).await?
+        store_detail(
+            state,
+            folder_id,
+            &category,
+            detail,
+            true,
+            remember_rule,
+            require_tier4_browse_leaf,
+        )
+        .await?
     };
     state.caches.browse_node_cache.invalidate_all();
     super::invalidate_admin_stats(state);
@@ -211,8 +323,10 @@ pub(super) async fn convert_local_checked(
     state: &AppState,
     folder_id: i64,
     manual: bool,
-    expected_content_hash: Option<i64>,
+    expected_effective_hash: Option<i64>,
 ) -> Result<Option<i64>> {
+    // 关闭自动未命中绕过 TMDB 直接创建正式本地作品的通道，仅允许人工转正调用。
+    ensure!(manual, "自动未命中禁止绕过 TMDB 直接创建正式本地作品");
     let mut tx = state.db.begin().await?;
     let (kind, title, year, category, root_dir, current_hash): (
         String,
@@ -224,9 +338,12 @@ pub(super) async fn convert_local_checked(
     ) = sqlx::query_as(
         "SELECT inferred_media_type, clean_title, year::int, category, root_dir, content_hash FROM sync_folders WHERE id=$1 FOR UPDATE",
     ).bind(folder_id).fetch_one(&mut *tx).await?;
-    if expected_content_hash.is_some_and(|expected| current_hash != expected) {
-        tx.rollback().await?;
-        return Ok(None);
+    if let Some(expected) = expected_effective_hash {
+        let live_hash = super::llm::effective_folder_fingerprint(&mut *tx, folder_id, current_hash).await?;
+        if live_hash != expected {
+            tx.rollback().await?;
+            return Ok(None);
+        }
     }
     let id = sqlx::query_scalar(
         "INSERT INTO media_works (media_type,title,year,category,metadata_source,external_id,metadata_version,metadata_fetched_at)
@@ -246,11 +363,12 @@ pub(super) async fn convert_local_checked(
         "local_verified",
         manual,
         None,
-        &["pending", "failed"],
-        expected_content_hash,
-        None,
+        &["pending", "failed", "conflict"],
+        expected_effective_hash,
+        Some(0),
     )
     .await?
+    .0
     {
         tx.rollback().await?;
         return Ok(None);
@@ -276,7 +394,7 @@ pub async fn convert_browse_folder(state: &AppState, folder_id: i64) -> Result<i
 pub(super) async fn convert_browse_folder_checked(
     state: &AppState,
     folder_id: i64,
-    expected_content_hash: Option<i64>,
+    expected_effective_hash: Option<i64>,
 ) -> Result<Option<i64>> {
     let mut tx = state.db.begin().await?;
     let (kind, raw_name, clean_title, year, root_dir, file_count, current_hash): (
@@ -293,9 +411,12 @@ pub(super) async fn convert_browse_folder_checked(
     .bind(folder_id)
     .fetch_one(&mut *tx)
     .await?;
-    if expected_content_hash.is_some_and(|expected| current_hash != expected) {
-        tx.rollback().await?;
-        return Ok(None);
+    if let Some(expected) = expected_effective_hash {
+        let live_hash = super::llm::effective_folder_fingerprint(&mut *tx, folder_id, current_hash).await?;
+        if live_hash != expected {
+            tx.rollback().await?;
+            return Ok(None);
+        }
     }
 
     let display_title = if !raw_name.trim().is_empty() {
@@ -337,10 +458,11 @@ pub(super) async fn convert_browse_folder_checked(
         false,
         None,
         &["pending", "failed", "no_match", "conflict"],
-        expected_content_hash,
+        expected_effective_hash,
         Some(4),
     )
     .await?
+    .0
     {
         tx.rollback().await?;
         return Ok(None);
@@ -364,9 +486,17 @@ pub(super) async fn store_detail(
     detail: ExternalDetail,
     manual: bool,
     remember_rule: bool,
+    require_tier4_browse_leaf: bool,
 ) -> Result<i64> {
     let mut tx = state.db.begin().await?;
-    lock_folder(&mut tx, folder_id).await?;
+    if require_tier4_browse_leaf {
+        if lock_tier4_browse_leaf(&mut tx, folder_id).await?.is_none() {
+            tx.rollback().await?;
+            anyhow::bail!("网盘目录叶节点不存在");
+        }
+    } else {
+        lock_folder(&mut tx, folder_id).await?;
+    }
     let c = detail.candidate;
     let (id, kind, year, title, original_title): (i64, String, Option<i32>, String, Option<String>) = sqlx::query_as(
         "INSERT INTO media_works (metadata_source,external_id,media_type,title,original_title,year,poster_path,rating,countries,genres,category,metadata_version,metadata_fetched_at)
@@ -435,9 +565,9 @@ pub(super) async fn attach_with_checked_hash(
     work_id: i64,
     status: &str,
     tmdb_id: Option<i32>,
-    expected_content_hash: i64,
+    expected_effective_hash: i64,
     match_tier: i16,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     attach_with_states(
         tx,
         folder_id,
@@ -445,8 +575,8 @@ pub(super) async fn attach_with_checked_hash(
         status,
         false,
         tmdb_id,
-        &["pending", "failed"],
-        Some(expected_content_hash),
+        &["pending", "failed", "conflict"],
+        Some(expected_effective_hash),
         Some(match_tier),
     )
     .await
@@ -460,16 +590,36 @@ async fn attach_with_states(
     manual: bool,
     tmdb_id: Option<i32>,
     allowed_states: &[&str],
-    expected_content_hash: Option<i64>,
+    expected_effective_hash: Option<i64>,
     match_tier: Option<i16>,
-) -> Result<bool> {
-    let previous_work = lock_folder(tx, folder_id).await?;
+) -> Result<(bool, bool)> {
+    let locked: Option<(Option<i64>, i64)> =
+        sqlx::query_as("SELECT work_id, content_hash FROM sync_folders WHERE id = $1 FOR UPDATE")
+            .bind(folder_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((previous_work, current_hash)) = locked else {
+        if !manual && expected_effective_hash.is_some() {
+            return Ok((false, false));
+        }
+        anyhow::bail!("目录不存在或已由其他操作处理");
+    };
+    if !manual {
+        if let Some(expected) = expected_effective_hash {
+            let live_hash =
+                super::llm::effective_folder_fingerprint(&mut **tx, folder_id, current_hash)
+                    .await?;
+            if live_hash != expected {
+                return Ok((false, false));
+            }
+        }
+    }
     let result = sqlx::query(
         "UPDATE sync_folders SET work_id=$1,scrape_state=$2,is_locked=is_locked OR $3,
            parsed_tmdb_id=CASE WHEN $3 THEN $4 ELSE parsed_tmdb_id END,
-           match_tier=CASE WHEN $3 THEN 0 ELSE COALESCE($8, match_tier) END,
+           match_tier=CASE WHEN $3 THEN 0 ELSE COALESCE($7, match_tier) END,
            conflict_reason=NULL,conflict_kind=0,retry_count=0,next_retry_at=NULL,updated_at=NOW()
-         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state = ANY($6) AND ($7::bigint IS NULL OR content_hash = $7)))",
+         WHERE id=$5 AND ($3 OR (NOT is_locked AND NOT is_ignored AND scrape_state = ANY($6)))",
     )
     .bind(work_id)
     .bind(status)
@@ -477,19 +627,18 @@ async fn attach_with_states(
     .bind(tmdb_id)
     .bind(folder_id)
     .bind(allowed_states)
-    .bind(expected_content_hash)
     .bind(match_tier)
     .execute(&mut **tx)
     .await?;
     if result.rows_affected() == 0 {
-        if !manual && expected_content_hash.is_some() {
-            return Ok(false);
+        if !manual && expected_effective_hash.is_some() {
+            return Ok((false, false));
         }
         anyhow::bail!("目录不存在或已由其他操作处理");
     }
-    browse_tree::remove_browse_leaf(tx, folder_id).await?;
+    let browse_removed = browse_tree::remove_browse_leaf(tx, folder_id).await?;
     refresh_work_counts(tx, &[Some(work_id), previous_work]).await?;
-    Ok(true)
+    Ok((true, browse_removed))
 }
 
 pub(super) async fn lock_folder(

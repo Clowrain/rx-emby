@@ -90,6 +90,7 @@ pub(super) async fn get_search_hints(
         FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
         WHERE $4::boolean
           AND m.active_folder_count > 0
+          AND m.category <> '网盘目录'
           {item_search_predicate}
         "#
     ));
@@ -127,6 +128,7 @@ pub(super) async fn get_search_hints(
         JOIN media_works m ON m.id = we.work_id
         LEFT JOIN media_work_details d ON d.work_id = m.id
         WHERE $3::boolean
+          AND m.category <> '网盘目录'
           AND (we.title ILIKE $1 OR m.title ILIKE $1 OR m.original_title ILIKE $1 OR m.sort_title ILIKE $1)
           AND EXISTS (
                 SELECT 1 FROM sync_files sf
@@ -271,15 +273,21 @@ mod tests {
     #[test]
     fn episode_search_uses_one_exists_and_matches_series_sort_title() {
         let source = include_str!("search.rs");
+        let item_start = source.find("FROM media_works m LEFT JOIN media_work_details").unwrap();
+        let item_rest = &source[item_start..];
+        let item_end = item_rest.find("ORDER BY m.rating").unwrap();
+        let item_query = &item_rest[..item_end];
+        assert!(item_query.contains("m.category <> '网盘目录'"));
+
         let start = source.find("FROM work_episodes we").unwrap();
         let rest = &source[start..];
         let end = rest.find("ORDER BY m.rating").unwrap();
         let query = &rest[..end];
+        assert!(query.contains("m.category <> '网盘目录'"));
         assert!(query.contains("m.sort_title ILIKE $1"));
-        assert!(query.contains("sf.file_name ILIKE $1"));
         assert!(!query.contains("OR sf.file_name ILIKE $1"));
         assert!(query.contains("f.is_ignored = FALSE"));
-        assert_eq!(query.matches("EXISTS (").count(), 2);
+        assert_eq!(query.matches("EXISTS (").count(), 1);
     }
 
     #[test]

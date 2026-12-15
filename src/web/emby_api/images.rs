@@ -750,6 +750,7 @@ pub(super) async fn fetch_virtual_library_top_media_images(
         SELECT m.backdrop_path, m.poster_path
         FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id
         WHERE m.active_folder_count > 0
+          AND m.category <> '网盘目录'
           AND (m.backdrop_path IS NOT NULL OR m.poster_path IS NOT NULL)
           AND $1::jsonb IS NOT NULL AND {}
         ORDER BY {order_by}, m.rating DESC, m.id DESC

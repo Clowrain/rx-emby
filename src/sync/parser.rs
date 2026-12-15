@@ -58,6 +58,8 @@ pub struct ParsedStrmRecord {
     pub priority_score: i32,
     /// 左侧逻辑路径是否带有 刮削失败/ 等噪声前缀（用于同 path_hash 去重择优）
     pub has_noise_prefix: bool,
+    /// 同段、父子、左右或去重聚合时检测到不可自动消解的互斥外部 ID 冲突
+    pub external_id_conflict: bool,
 }
 
 /// 解析单行 strm.txt 文本，返回 None 表示非视频杂项/样片/非法行需拦截过滤
@@ -302,8 +304,20 @@ pub fn is_generic_non_title(title: &str) -> bool {
     let trimmed = title.trim();
     trimmed.is_empty()
         || is_pure_tmdb_segment(trimmed)
+        || is_pure_imdb_segment(trimmed)
         || extract_season_from_dir(trimmed).is_some()
         || is_auxiliary_subdir(trimmed)
+}
+
+pub fn is_pure_imdb_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    let Some(digits) = trimmed
+        .strip_prefix("tt")
+        .or_else(|| trimmed.strip_prefix("TT"))
+    else {
+        return false;
+    };
+    (7..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn extract_season_from_dir(dir_name: &str) -> Option<i32> {
@@ -448,8 +462,13 @@ fn clean_video_stem(file_name: &str) -> Option<String> {
 }
 
 pub(super) fn is_bare_or_tech_filename(stem_clean: &str) -> bool {
+    // 剧集集号前缀（如 S01E01 / EP01 / 第08集）允许后接分集副标题，视作非独立作品名。
     static BARE_EP_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)^(?:S\d{1,3}E\d{1,4}|E\d{1,4}|EP\d{1,4}|第\s*\d+\s*[集话期]|CD\d+|DISC\s*\d+|PART\s*\d+)(?:$|[\s._\-\[\(])").unwrap()
+        Regex::new(r"(?i)^(?:S\d{1,3}E\d{1,4}|E\d{1,4}|EP\d{1,4}|第\s*\d+\s*[集话期])(?:$|[\s._\-\[\(])").unwrap()
+    });
+    // 电影分段/光盘前缀（CD1 / DISC 1 / PART 1）剥离后若仍有独立有效片名，不得判为裸技术文件名。
+    static DISC_PART_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^(?:CD\s*\d+|DISC\s*\d+|PART\s*\d+)(?:$|[\s._\-\[\(]+)").unwrap()
     });
     static BARE_TECH_ONLY_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)^(?:4K|2160P|1080P|720P|480P|REMUX|BDMV|ISO|HEVC|AVC|X264|X265|H264|H265|WEB-DL|BLURAY|HDR|DV|ATMOS|DTS|AAC)$").unwrap()
@@ -461,7 +480,11 @@ pub(super) fn is_bare_or_tech_filename(stem_clean: &str) -> bool {
     {
         return true;
     }
-    let (title, _) = super::recognizer::scan_title_year(trimmed);
+    let remainder = DISC_PART_PREFIX_RE.replace(trimmed, "").trim().to_string();
+    if remainder.is_empty() || remainder.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let (title, _) = super::recognizer::scan_title_year(&remainder);
     let t = title.trim();
     t.is_empty()
         || is_generic_non_title(t)

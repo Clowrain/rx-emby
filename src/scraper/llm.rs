@@ -197,22 +197,35 @@ pub fn llm_cache_key(root_dir: &str, raw_folder_name: &str) -> String {
     format!("llm:{:016x}", xxh3_64(normalized.as_bytes()))
 }
 
+/// 当 `sync_folders.content_hash = 0`（如截断同步或旧库）时，按影响识别的全部关键文件集字段计算实时确定性指纹。
+pub(super) const LIVE_FILES_FINGERPRINT_EXPR: &str =
+    "COALESCE(NULLIF(COALESCE(bit_xor(hashtextextended(sf.path_hash::text || E'\\x1f' || sf.season_number::text || E'\\x1f' || sf.episode_number::text || E'\\x1f' || sf.file_name, 0)), 0) # hashtextextended(COUNT(*)::text, 1), 0), 1)";
+
+pub(super) async fn effective_folder_fingerprint<'e, E>(
+    executor: E,
+    folder_id: i64,
+    content_hash: i64,
+) -> Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    if content_hash != 0 {
+        return Ok(content_hash);
+    }
+    let sql = format!("SELECT {LIVE_FILES_FINGERPRINT_EXPR} FROM sync_files sf WHERE sf.folder_id = $1");
+    let live: i64 = sqlx::query_scalar(&sql)
+        .bind(folder_id)
+        .fetch_one(executor)
+        .await?;
+    Ok(live)
+}
+
 pub(super) async fn effective_llm_content_hash(
     db: &PgPool,
     folder_id: i64,
     content_hash: i64,
 ) -> Result<i64> {
-    if content_hash != 0 {
-        return Ok(content_hash);
-    }
-    let live: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(NULLIF(COALESCE(bit_xor(path_hash), 0) # COUNT(*)::bigint, 0), 1)
-         FROM sync_files WHERE folder_id = $1",
-    )
-    .bind(folder_id)
-    .fetch_one(db)
-    .await?;
-    Ok(live)
+    effective_folder_fingerprint(db, folder_id, content_hash).await
 }
 
 pub async fn load_llm_cache(
@@ -656,6 +669,7 @@ async fn call_llm_batch(
 struct CandidateFolderRow {
     id: i64,
     content_hash: i64,
+    effective_content_hash: i64,
     category: String,
     root_dir: String,
     raw_folder_name: String,
@@ -706,36 +720,40 @@ async fn load_uncached_no_match_folders(db: &PgPool, limit: usize) -> Result<Vec
         cursor = (last.1, last.0);
         let (ids, keys): (Vec<_>, Vec<_>) = page.iter()
             .map(|(id, _, root, raw)| (*id, llm_cache_key(root, raw))).unzip();
-        let rows: Vec<CandidateFolderRow> = sqlx::query_as(
-            r#"WITH candidates AS MATERIALIZED (
-                SELECT f.* FROM unnest($1::bigint[], $2::text[]) k(id, lookup_key)
+        let sql = format!(
+            r#"WITH priced AS (
+                SELECT f.*, k.lookup_key,
+                       CASE
+                           WHEN f.content_hash <> 0 THEN f.content_hash
+                           ELSE COALESCE((SELECT {LIVE_FILES_FINGERPRINT_EXPR} FROM sync_files sf WHERE sf.folder_id = f.id), 1)
+                       END AS effective_content_hash
+                FROM unnest($1::bigint[], $2::text[]) k(id, lookup_key)
                 JOIN sync_folders f ON f.id = k.id
                 WHERE f.scrape_state IN ('no_match','conflict') AND NOT f.is_ignored
                   AND NOT f.is_locked AND f.work_id IS NULL
                   AND (f.next_retry_at IS NULL OR f.next_retry_at <= NOW())
-                  AND NOT EXISTS (
+            ), candidates AS MATERIALIZED (
+                SELECT p.* FROM priced p
+                WHERE NOT EXISTS (
                     SELECT 1 FROM recognition_cache c
-                    WHERE c.cache_kind = 'llm_parse' AND c.lookup_key = k.lookup_key
-                      AND c.media_type = f.inferred_media_type
+                    WHERE c.cache_kind = 'llm_parse' AND c.lookup_key = p.lookup_key
+                      AND c.media_type = p.inferred_media_type
                       AND c.payload @> jsonb_build_object(
                           'schema_version', $4::int,
-                          'content_hash', CASE
-                              WHEN f.content_hash <> 0 THEN f.content_hash
-                              ELSE COALESCE((SELECT NULLIF(COALESCE(bit_xor(sf.path_hash), 0) # COUNT(*)::bigint, 0) FROM sync_files sf WHERE sf.folder_id = f.id), 1)
-                          END
+                          'content_hash', p.effective_content_hash
                       )
                       AND jsonb_typeof(c.payload->'eligible') = 'boolean'
                       AND c.payload->>'media_type' IN ('movie', 'tv')
                   )
-                ORDER BY f.file_count DESC, f.id DESC LIMIT $3
+                ORDER BY p.file_count DESC, p.id DESC LIMIT $3
             )
-            SELECT f.id, f.content_hash, f.category, f.root_dir, f.raw_folder_name, f.clean_title,
+            SELECT f.id, f.content_hash, f.effective_content_hash, f.category, f.root_dir, f.raw_folder_name, f.clean_title,
                    f.year::int AS year, f.inferred_media_type, f.file_count,
                    COALESCE(f.parse_reason, f.conflict_reason,
                      CASE WHEN f.parse_confidence <= 1 THEN '低置信度片名'
                           WHEN f.year IS NULL THEN '缺少年份，无法唯一匹配'
                           ELSE '未找到唯一可信作品' END) AS reason,
-                   COALESCE(files.samples, '{}'::text[]) AS samples,
+                   COALESCE(files.samples, '{{}}'::text[]) AS samples,
                    COALESCE(files.first_sub_dir, '') AS first_sub_dir
             FROM candidates f
             LEFT JOIN LATERAL (
@@ -768,8 +786,15 @@ async fn load_uncached_no_match_folders(db: &PgPool, limit: usize) -> Result<Vec
                     FROM generate_series(0, 9 - dirs) i
                 ))
             ) files ON true
-            ORDER BY f.file_count DESC, f.id DESC"#,
-        ).bind(ids).bind(keys).bind((limit - out.len()) as i64).bind(SCHEMA_VERSION).fetch_all(db).await?;
+            ORDER BY f.file_count DESC, f.id DESC"#
+        );
+        let rows: Vec<CandidateFolderRow> = sqlx::query_as(&sql)
+            .bind(ids)
+            .bind(keys)
+            .bind((limit - out.len()) as i64)
+            .bind(SCHEMA_VERSION)
+            .fetch_all(db)
+            .await?;
         out.extend(rows);
         if page.len() < 512 { break; }
     }
@@ -893,30 +918,75 @@ pub async fn run_llm_batch_once(
 
     for (idx, row) in rows.iter().enumerate() {
         let Some(parsed) = parsed_map.get(&(idx + 1)) else {
-            // 缺行只延迟重试，不把无效响应当成永久的不可识别结论。
-            sqlx::query(
-                "UPDATE sync_folders SET next_retry_at=NOW() + INTERVAL '1 hour'
-                 WHERE id=$1 AND content_hash=$2 AND work_id IS NULL AND NOT is_locked AND NOT is_ignored
-                   AND scrape_state IN ('no_match','conflict')",
-            ).bind(row.id).bind(row.content_hash).execute(&state.db).await?;
+            // 缺行只延迟重试，不把无效响应当成永久的不可识别结论；同样校验实时有效指纹防覆盖新同步内容。
+            let mut tx = state.db.begin().await?;
+            let current_hash: Option<i64> = sqlx::query_scalar(
+                "SELECT content_hash FROM sync_folders
+                 WHERE id=$1 AND work_id IS NULL AND NOT is_locked AND NOT is_ignored
+                   AND scrape_state IN ('no_match','conflict')
+                 FOR UPDATE",
+            )
+            .bind(row.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(current_hash) = current_hash else {
+                tx.rollback().await?;
+                continue;
+            };
+            let live_hash = effective_folder_fingerprint(&mut *tx, row.id, current_hash).await?;
+            if current_hash != row.content_hash || live_hash != row.effective_content_hash {
+                tx.rollback().await?;
+                continue;
+            }
+            sqlx::query("UPDATE sync_folders SET next_retry_at=NOW() + INTERVAL '1 hour' WHERE id=$1")
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
             continue;
         };
-        let effective_hash = effective_llm_content_hash(&state.db, row.id, row.content_hash).await?;
-        // 请求期间目录可能被人工绑定或重新同步。仅提交仍对应同一次解析的结果。
+        // 请求期间目录可能被人工绑定或重新同步（包括 content_hash = 0 时的文件集变更）。锁行后复核有效指纹，仅提交仍对应同一次解析的结果。
         let mut tx = state.db.begin().await?;
-        let updated = sqlx::query(
-            "UPDATE sync_folders SET scrape_state='pending', conflict_reason=NULL, conflict_kind=0,
-                retry_count=0, next_retry_at=NULL, updated_at=NOW()
-             WHERE id=$1 AND root_dir=$2 AND raw_folder_name=$3 AND inferred_media_type=$4 AND content_hash=$5
-               AND NOT is_locked AND NOT is_ignored AND work_id IS NULL
-               AND scrape_state IN ('no_match','conflict')",
-        ).bind(row.id).bind(&row.root_dir).bind(&row.raw_folder_name).bind(&row.inferred_media_type).bind(row.content_hash)
-            .execute(&mut *tx).await?;
-        if updated.rows_affected() == 0 {
+        let locked: Option<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT content_hash, root_dir, raw_folder_name, inferred_media_type FROM sync_folders
+             WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND work_id IS NULL
+               AND scrape_state IN ('no_match','conflict')
+             FOR UPDATE",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current_hash, current_root, current_raw, current_type)) = locked else {
+            tx.rollback().await?;
+            continue;
+        };
+        let live_hash = effective_folder_fingerprint(&mut *tx, row.id, current_hash).await?;
+        if current_hash != row.content_hash
+            || live_hash != row.effective_content_hash
+            || current_root != row.root_dir
+            || current_raw != row.raw_folder_name
+            || current_type != row.inferred_media_type
+        {
             tx.rollback().await?;
             continue;
         }
-        save_llm_cache(&mut tx, &row.root_dir, &row.raw_folder_name, &row.inferred_media_type, effective_hash, parsed).await?;
+        sqlx::query(
+            "UPDATE sync_folders SET scrape_state='pending', match_tier=0, conflict_reason=NULL, conflict_kind=0,
+                retry_count=0, next_retry_at=NULL, updated_at=NOW()
+             WHERE id=$1",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await?;
+        save_llm_cache(
+            &mut tx,
+            &row.root_dir,
+            &row.raw_folder_name,
+            &row.inferred_media_type,
+            row.effective_content_hash,
+            parsed,
+        )
+        .await?;
         tx.commit().await?;
         if parsed.eligible {
             eligible_requeued += 1;
@@ -926,14 +996,14 @@ pub async fn run_llm_batch_once(
     }
 
     let count = eligible_requeued + ineligible_routed;
-    if enforce_throttle
-        || state.scraper.runtime.control_epoch() != control_epoch_before
-        || state.scraper.runtime.is_paused()
-        || state.scraper.runtime.is_auto_suppressed()
-    {
+    if enforce_throttle {
         state.scraper.runtime.add_background_items("LLM 长尾语义二次验证", count);
     } else {
-        state.scraper.runtime.add_batch_items("LLM 长尾语义二次验证", count);
+        let _ = state.scraper.runtime.add_batch_items_if_epoch(
+            control_epoch_before,
+            "LLM 长尾语义二次验证",
+            count,
+        );
     }
     super::invalidate_admin_stats(state);
     info!(
@@ -1016,7 +1086,7 @@ mod tests {
     #[test]
     fn physical_input_keeps_context_and_bounds_long_paths_and_samples() {
         let mut row = CandidateFolderRow {
-            id: 1, content_hash: -1, category: "电视剧".into(),
+            id: 1, content_hash: -1, effective_content_hash: -1, category: "电视剧".into(),
             root_dir: "http://host/d/来源/分区/作品%20名称?sign=private".into(),
             first_sub_dir: "S01".into(), raw_folder_name: "作品".into(), clean_title: "作品".into(),
             year: None, inferred_media_type: "tv".into(), file_count: 1200, reason: String::new(),

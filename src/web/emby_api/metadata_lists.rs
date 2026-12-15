@@ -86,7 +86,7 @@ pub(super) async fn get_item_counts(
     let scope = user_access_scope(&state, &uid).await?;
 
     let mut sql = DynSql::new(
-        "SELECT COUNT(*) FILTER (WHERE m.media_type = 'movie'), COUNT(*) FILTER (WHERE m.media_type = 'tv') FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0",
+        "SELECT COUNT(*) FILTER (WHERE m.media_type = 'movie'), COUNT(*) FILTER (WHERE m.media_type = 'tv') FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0 AND m.category <> '网盘目录'",
     );
     if let Some(favorite) = q.is_favorite {
         let user_param = sql.bind(uid.clone())?;
@@ -99,7 +99,7 @@ pub(super) async fn get_item_counts(
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let mut sql = DynSql::new(
-        "SELECT COUNT(DISTINCT (f.work_id, sf.season_number, sf.episode_number)) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id JOIN media_works m ON m.id = f.work_id LEFT JOIN media_work_details d ON d.work_id = m.id WHERE f.is_ignored = FALSE AND m.media_type = 'tv'",
+        "SELECT COUNT(DISTINCT (f.work_id, sf.season_number, sf.episode_number)) FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id JOIN media_works m ON m.id = f.work_id LEFT JOIN media_work_details d ON d.work_id = m.id WHERE f.is_ignored = FALSE AND m.media_type = 'tv' AND m.category <> '网盘目录'",
     );
     if let Some(favorite) = q.is_favorite {
         let user_param = sql.bind(uid.clone())?;
@@ -144,7 +144,7 @@ async fn recommendation_rows(
     let scope = user_access_scope(state, user_id).await?;
     let build = |select: &str| -> Result<DynSql, (StatusCode, String)> {
         let mut sql = DynSql::new(&format!(
-            "{select} FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0"
+            "{select} FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0 AND m.category <> '网盘目录'"
         ));
         scope.push_sql_predicate(&mut sql)?;
         if let Some((id, media_type, category)) = similar {
@@ -263,7 +263,7 @@ async fn cached_tag_lookup_map(
     let key = format!("{prefix}:{col_expr}");
     let db = state.db.clone();
     let sql = format!(
-        "SELECT DISTINCT val FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({col_expr}) AS val WHERE val IS NOT NULL AND val <> '' AND m.active_folder_count > 0"
+        "SELECT DISTINCT val FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({col_expr}) AS val WHERE val IS NOT NULL AND val <> '' AND m.active_folder_count > 0 AND m.category <> '网盘目录'"
     );
     let prefix_owned = prefix.to_string();
     state
@@ -376,7 +376,7 @@ async fn query_distinct_array_column(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let scope = user_access_scope(state, user_id).await?;
     let mut sql = DynSql::new(&format!(
-        "SELECT val, COUNT(*) OVER() AS total FROM (SELECT DISTINCT val FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({col_expr}) AS val WHERE val IS NOT NULL AND val <> '' AND m.active_folder_count > 0"
+        "SELECT val, COUNT(*) OVER() AS total FROM (SELECT DISTINCT val FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({col_expr}) AS val WHERE val IS NOT NULL AND val <> '' AND m.active_folder_count > 0 AND m.category <> '网盘目录'"
     ));
     scope.push_sql_predicate(&mut sql)?;
     if let Some(term) = q
@@ -422,7 +422,7 @@ async fn metadata_by_name(
         "SELECT EXISTS(SELECT 1 FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({col_expr}) AS val WHERE val = "
     ));
     let name_param = exact.bind(name.to_string())?;
-    exact.push(&format!("{name_param} AND m.active_folder_count > 0"));
+    exact.push(&format!("{name_param} AND m.active_folder_count > 0 AND m.category <> '网盘目录'"));
     scope.push_sql_predicate(&mut exact)?;
     exact.push(")");
     let exists: bool = sqlx::query_scalar_with(&exact.sql, exact.args)
@@ -438,7 +438,7 @@ async fn metadata_by_name(
             .cloned()
             .ok_or((StatusCode::NOT_FOUND, "元数据条目不存在".to_string()))?;
         let mut sql = DynSql::new(
-            "SELECT EXISTS(SELECT 1 FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0 AND ",
+            "SELECT EXISTS(SELECT 1 FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.active_folder_count > 0 AND m.category <> '网盘目录' AND ",
         );
         let param = sql.bind(resolved.clone())?;
         sql.push(&format!("{param} = ANY({col_expr})"));
@@ -586,7 +586,7 @@ pub(super) async fn get_years(
     .await?;
     let scope = user_access_scope(&state, &uid).await?;
     let mut sql = DynSql::new(
-        "SELECT year, COUNT(*) OVER() AS total FROM (SELECT DISTINCT m.year AS year FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.year IS NOT NULL AND m.active_folder_count > 0",
+        "SELECT year, COUNT(*) OVER() AS total FROM (SELECT DISTINCT m.year AS year FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.year IS NOT NULL AND m.active_folder_count > 0 AND m.category <> '网盘目录'",
     );
     scope.push_sql_predicate(&mut sql)?;
     if let Some(term) = q
@@ -657,7 +657,7 @@ pub(super) async fn get_official_ratings(
     .await?;
     let scope = user_access_scope(&state, &uid).await?;
     let mut sql = DynSql::new(&format!(
-        "SELECT val, COUNT(*) OVER() AS total FROM (SELECT DISTINCT val FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({RATING_NAMES}) AS val WHERE val IS NOT NULL AND val <> '' AND m.active_folder_count > 0"
+        "SELECT val, COUNT(*) OVER() AS total FROM (SELECT DISTINCT val FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id, unnest({RATING_NAMES}) AS val WHERE val IS NOT NULL AND val <> '' AND m.active_folder_count > 0 AND m.category <> '网盘目录'"
     ));
     scope.push_sql_predicate(&mut sql)?;
     if let Some(term) = q
@@ -777,7 +777,7 @@ pub(super) async fn get_movie_recommendations(
     let cfg = state.config.load();
 
     let mut sql = DynSql::new(
-        "SELECT m.id, m.title, m.year, m.rating, m.poster_path FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.media_type = 'movie' AND m.active_folder_count > 0",
+        "SELECT m.id, m.title, m.year, m.rating, m.poster_path FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE m.media_type = 'movie' AND m.active_folder_count > 0 AND m.category <> '网盘目录'",
     );
     scope.push_sql_predicate(&mut sql)?;
     sql.push(" ORDER BY m.rating DESC, m.year DESC NULLS LAST, m.id DESC LIMIT 12");

@@ -7,7 +7,9 @@ pub mod scanner;
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
 pub use batch_db::SyncDryRunReport;
-use batch_db::{deduplicate_paths, deduplicate_records, SyncStreamSession};
+use batch_db::{
+    deduplicate_paths_with_reviews, deduplicate_records_with_reviews, SyncStreamSession,
+};
 use chrono::Utc;
 use recognizer::{Recognizer, RecognizerOptions};
 use reqwest::{Client, Proxy, StatusCode};
@@ -991,7 +993,7 @@ pub async fn run_sync_dry_run(
         match recognizer.parse_with_review(&line, &mut Vec::new()) {
             Ok((rec, reason)) => {
                 if let Some(reason) = reason {
-                    reviews.insert(rec.path_hash, reason);
+                    reviews.entry(rec.path_hash).or_insert(reason);
                 }
                 records.push(rec);
             }
@@ -1001,7 +1003,8 @@ pub async fn run_sync_dry_run(
     }
     drop(lines);
     recognizer.refine_with_reviews(&mut records, &mut reviews);
-    batch_db::dry_run_diff(&state.db, &deduplicate_paths(records), &reviews, report).await
+    let deduped = deduplicate_paths_with_reviews(records, Some(&mut reviews));
+    batch_db::dry_run_diff(&state.db, &deduped, &reviews, report).await
 }
 
 async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> Result<()> {
@@ -1221,7 +1224,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
                 subtitle_index.add_line(&line);
                 if let Ok((rec, reason)) = recognizer.parse_with_review(&line, &mut scratch) {
                     if let Some(reason) = reason {
-                        session.reviews.insert(rec.path_hash, reason);
+                        session.reviews.entry(rec.path_hash).or_insert(reason);
                     }
                     parsed_records.push(rec);
                 }
@@ -1233,9 +1236,9 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
             drop(subtitle_index);
             recognizer.refine_with_reviews(&mut parsed_records, &mut session.reviews);
             let deduped = if reparse {
-                deduplicate_paths(parsed_records)
+                deduplicate_paths_with_reviews(parsed_records, Some(&mut session.reviews))
             } else {
-                deduplicate_records(parsed_records)
+                deduplicate_records_with_reviews(parsed_records, Some(&mut session.reviews))
             };
             total_valid_records += deduped.len() as i32;
 

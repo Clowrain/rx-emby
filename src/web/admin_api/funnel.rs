@@ -339,7 +339,7 @@ pub(super) async fn promote_browse_folder(
         return Err((StatusCode::BAD_REQUEST, "请提供 tmdb_id 或 external_id".into()));
     };
 
-    let work_id = crate::scraper::resolver::bind_folder_to_external(
+    let work_id = crate::scraper::resolver::promote_browse_folder_to_external(
         &state,
         folder_id,
         source,
@@ -348,7 +348,14 @@ pub(super) async fn promote_browse_folder(
         payload.remember_rule.unwrap_or(true),
     )
     .await
-    .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    .map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("网盘目录叶节点不存在") {
+            (StatusCode::NOT_FOUND, msg)
+        } else {
+            (StatusCode::BAD_REQUEST, msg)
+        }
+    })?;
 
     // 清理被替换掉的孤儿 local 作品
     let _ = crate::scraper::resolver::cleanup_orphan_media_works(&state.db).await;
@@ -474,15 +481,36 @@ pub(super) async fn ignore_browse_folder(
         .begin()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let prev_work: Option<i64> =
-        sqlx::query_scalar("SELECT work_id FROM sync_folders WHERE id = $1 FOR UPDATE")
-            .bind(folder_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .flatten();
+    let prev_work: Option<i64> = sqlx::query_scalar(
+        "SELECT f.work_id
+         FROM sync_folders f
+         JOIN media_works w ON w.id = f.work_id
+         JOIN browse_nodes b ON b.folder_id = f.id AND b.work_id = w.id AND b.node_kind = 1
+         WHERE f.id = $1 AND f.match_tier = 4 AND w.metadata_source = 'local' AND w.category = $2
+         FOR UPDATE OF f, w",
+    )
+    .bind(folder_id)
+    .bind(crate::scraper::browse_tree::BROWSE_CATEGORY)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(prev_work) = prev_work else {
+        tx.rollback().await.ok();
+        return Err((StatusCode::NOT_FOUND, "网盘目录叶节点不存在".into()));
+    };
     sqlx::query(
-        "UPDATE sync_folders SET is_ignored = TRUE, work_id = NULL, updated_at = NOW() WHERE id = $1",
+        "UPDATE sync_folders
+         SET is_ignored = TRUE,
+             work_id = NULL,
+             scrape_state = 'pending',
+             match_tier = 0,
+             is_locked = FALSE,
+             conflict_reason = NULL,
+             conflict_kind = 0,
+             retry_count = 0,
+             next_retry_at = NULL,
+             updated_at = NOW()
+         WHERE id = $1",
     )
     .bind(folder_id)
     .execute(&mut *tx)
@@ -492,15 +520,9 @@ pub(super) async fn ignore_browse_folder(
     crate::scraper::browse_tree::remove_browse_leaf(&mut tx, folder_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some(wid) = prev_work {
-        sqlx::query(
-            "UPDATE media_works SET active_folder_count = (SELECT COUNT(*)::int FROM sync_folders WHERE work_id = $1 AND NOT is_ignored), active_file_count = (SELECT COALESCE(SUM(file_count), 0)::int FROM sync_folders WHERE work_id = $1 AND NOT is_ignored) WHERE id = $1",
-        )
-        .bind(wid)
-        .execute(&mut *tx)
+    crate::sync::batch_db::refresh_work_counts(&mut tx, &[prev_work])
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    }
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
