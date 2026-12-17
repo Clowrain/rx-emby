@@ -471,7 +471,7 @@ pub(super) async fn bind_tmdb_id(
     let mut target_work_id = work_id;
     for fid in folder_ids {
         target_work_id =
-            promote_folder_manually(&state, fid, Some(tmdb_id), payload.media_type.as_deref())
+            promote_folder_manually(&state, fid, Some(tmdb_id), payload.media_type.as_deref(), false)
                 .await
                 .map_err(|e| (StatusCode::BAD_GATEWAY, format!("改绑 TMDB 失败: {:#}", e)))?;
     }
@@ -1538,6 +1538,8 @@ struct StagingFolderRow {
     parse_reason: Option<String>,
     conflict_kind: i16,
     external_id_conflict: bool,
+    episodes_unresolved: bool,
+    is_browse_folder: bool,
     retry_count: i32,
     next_retry_at: Option<chrono::DateTime<chrono::Utc>>,
     is_locked: bool,
@@ -1588,7 +1590,8 @@ pub(super) async fn list_staging_folders(
                   f.year::int4 AS parsed_year, f.parsed_tmdb_id AS hint_tmdb_id,
                   f.inferred_media_type AS media_type, f.category, f.scrape_state,
                   COALESCE(f.conflict_reason, f.parse_reason) AS conflict_reason,
-                  f.parse_reason, f.conflict_kind, f.external_id_conflict,
+                  f.parse_reason, f.conflict_kind, f.external_id_conflict, f.episodes_unresolved,
+                  (f.match_tier = 4 AND w.category IS NOT DISTINCT FROM '网盘目录') AS is_browse_folder,
                   f.retry_count::int4, f.next_retry_at, f.is_locked, f.is_ignored, f.priority_boost,
                   f.work_id, w.title AS work_title, f.file_count::bigint, f.updated_at,
                   COUNT(*) OVER() AS total_count,
@@ -1745,13 +1748,43 @@ pub(super) async fn scrape_staging_folder(
     State(state): State<Arc<AppState>>,
     Path(folder_id): Path<i64>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    let (needs_classify, blocked): (bool, bool) = sqlx::query_as(
+        "SELECT scrape_state = 'pending_classify' OR
+                (work_id IS NULL AND NOT episodes_unresolved AND parse_reason IS NOT DISTINCT FROM '目录形态待定性'),
+                is_ignored OR is_locked OR work_id IS NOT NULL
+         FROM sync_folders WHERE id = $1 FOR UPDATE",
+    ).bind(folder_id).fetch_optional(&mut *tx).await.map_err(db_error)?
+        .ok_or((StatusCode::NOT_FOUND, "目录不存在".into()))?;
+    if needs_classify {
+        let cfg = state.config.load();
+        if !cfg.scraper_llm_enabled {
+            return Err((StatusCode::BAD_REQUEST, "该目录待定性，请先在设置中开启 LLM 辅助识别".into()));
+        }
+        if blocked {
+            return Err((StatusCode::CONFLICT, "目录已忽略、锁定或绑定，无法提交定性".into()));
+        }
+        if cfg.scraper_llm_api_base_url.trim().is_empty() || cfg.scraper_llm_model.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "请先在设置中配置 LLM API 地址和模型".into()));
+        }
+        sqlx::query("UPDATE sync_folders SET scrape_state = 'pending_classify', next_retry_at = NULL WHERE id = $1")
+            .bind(folder_id).execute(&mut *tx).await.map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        state.scraper.runtime.request_classification(folder_id);
+        clear_admin_caches(&state);
+        return Ok(Json(json!({
+            "status": "queued", "scrape_state": "pending_classify",
+            "message": "已加入后台目录定性队列"
+        })));
+    }
     sqlx::query(
         "UPDATE sync_folders SET scrape_state = 'pending', match_tier = CASE WHEN work_id IS NULL THEN 0 ELSE match_tier END, is_locked = FALSE, retry_count = 0, next_retry_at = NULL, conflict_kind = 0, conflict_reason = NULL WHERE id = $1",
     )
     .bind(folder_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
 
     scrape_single_folder(&state, folder_id)
         .await
@@ -1788,11 +1821,15 @@ pub(super) async fn promote_staging_folder(
     Path(folder_id): Path<i64>,
     Json(payload): Json<BindTmdbReq>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    crate::scraper::resolver::ensure_quick_publish_allowed(
+        &mut *state.db.acquire().await.map_err(db_error)?, folder_id,
+    ).await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let work_id = promote_folder_manually(
         &state,
         folder_id,
         payload.tmdb_id,
         payload.media_type.as_deref(),
+        true,
     )
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, format!("手动发布失败: {:#}", e)))?;
@@ -1953,6 +1990,7 @@ pub(super) async fn batch_scrape_staging_folders(
           AND NOT is_ignored
           AND work_id IS NULL
           AND scrape_state IN ('pending', 'no_match', 'conflict', 'failed')
+          AND (episodes_unresolved OR parse_reason IS DISTINCT FROM '目录形态待定性')
         RETURNING id
         "#,
     )
@@ -1961,6 +1999,7 @@ pub(super) async fn batch_scrape_staging_folders(
     .await
     .map_err(db_error)?;
 
+    let skipped = unique_ids.len() - eligible_ids.len();
     let mut queued = 0;
     let mut rejected = 0;
     for fid in eligible_ids {
@@ -1983,10 +2022,11 @@ pub(super) async fn batch_scrape_staging_folders(
         invalidate_admin_stats(&state);
     }
     Ok(Json(json!({
-        "status": if rejected == 0 { "ok" } else { "partial" },
+        "status": if rejected == 0 && skipped == 0 { "ok" } else { "partial" },
         "queued": queued,
+        "skipped": skipped,
         "rejected": rejected,
-        "message": format!("已将 {} 个目录加入高优先级刮削队列，{} 个因队列已满未提交", queued, rejected)
+        "message": format!("刮削入队 {queued} 个，跳过待定性等不符合条件的目录 {skipped} 个，队列已满未提交 {rejected} 个")
     })))
 }
 
@@ -2027,21 +2067,25 @@ pub(super) async fn retry_failed_scrapes(
 
 async fn build_scrape_status_json(state: &AppState) -> Result<Value, (StatusCode, String)> {
     let counts = state.caches.admin_stats_cache.try_get_with("scrape_task_counts".to_string(), async {
-        let (pending, refresh): (i64, i64) = sqlx::query_as(
-            "SELECT pending_folders, (SELECT COUNT(*) FROM media_works WHERE NOT is_locked
-               AND tmdb_id IS NOT NULL AND metadata_refresh_requested AND metadata_retry_count < 3)
-             FROM stats_snapshot WHERE id = 1"
+        let (pending, classify, refresh): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM sync_folders WHERE scrape_state = 'pending' AND NOT is_ignored AND NOT is_locked),
+                    (SELECT COUNT(*) FROM sync_folders WHERE scrape_state = 'pending_classify'
+                       AND NOT is_ignored AND NOT is_locked AND work_id IS NULL),
+                    (SELECT COUNT(*) FROM media_works WHERE NOT is_locked
+                       AND tmdb_id IS NOT NULL AND metadata_refresh_requested AND metadata_retry_count < 3)"
         ).fetch_one(&state.db).await?;
-        Ok::<_, sqlx::Error>(json!([pending, refresh]))
+        Ok::<_, sqlx::Error>(json!([pending, classify, refresh]))
     }).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let pending_db = counts[0].as_i64().unwrap_or_default();
-    let refresh_db = counts[1].as_i64().unwrap_or_default();
-
-    let auto_bg = state.config.load().scraper_auto_background;
-    Ok(state
-        .scraper
-        .runtime
-        .status_json(pending_db, refresh_db, auto_bg))
+    let pending_executable = counts[0].as_i64().unwrap_or_default();
+    let pending_classify_count = counts[1].as_i64().unwrap_or_default();
+    let refresh = counts[2].as_i64().unwrap_or_default();
+    let cfg = state.config.load();
+    let pending = pending_executable + if cfg.scraper_llm_enabled { pending_classify_count } else { 0 };
+    let mut status = state.scraper.runtime.status_json(pending, refresh, cfg.scraper_auto_background);
+    status["pending_executable"] = json!(pending_executable);
+    status["pending_classify_count"] = json!(pending_classify_count);
+    status["llm_enabled"] = json!(cfg.scraper_llm_enabled);
+    Ok(status)
 }
 
 pub(super) async fn get_scrape_task_status(
@@ -2319,6 +2363,7 @@ pub(super) async fn batch_convert_folders_local(
     }
     let mut converted_count = 0i64;
     let mut failed_ids = Vec::new();
+    let mut errors = Vec::new();
     for folder_id in payload.folder_ids {
         match crate::scraper::resolver::convert_folder_to_local_work(&state, folder_id).await {
             Ok(work_id) => {
@@ -2328,6 +2373,7 @@ pub(super) async fn batch_convert_folders_local(
             Err(e) => {
                 tracing::warn!("目录 {folder_id} 转换为本地作品失败: {e:#}");
                 failed_ids.push(folder_id);
+                errors.push(format!("目录 {folder_id}：{e:#}"));
             }
         }
     }
@@ -2336,7 +2382,8 @@ pub(super) async fn batch_convert_folders_local(
     Ok(Json(json!({
         "status": "ok",
         "converted_count": converted_count,
-        "failed_ids": failed_ids
+        "failed_ids": failed_ids,
+        "errors": errors
     })))
 }
 

@@ -365,11 +365,12 @@ function requestConvertLocal() {
           <div v-if="isStaging" class="pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
             <span class="text-[11px] text-slate-400 flex items-start gap-1.5">
               <AlertTriangle class="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>若确属未收录内容，可跳过外部 API 直接转为本地作品入库。</span>
+              <span>{{ modal.publishReason || '若确属未收录内容，可跳过外部 API 直接转为本地作品入库。' }}</span>
             </span>
             <button
               type="button"
-              :disabled="binding"
+              :disabled="binding || !!modal.publishReason"
+              :title="modal.publishReason"
               @click="requestConvertLocal"
               class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5"
             >

@@ -29,7 +29,6 @@ const SOURCE_AND_FALLBACK_KEYS = [
   'scraper.douban_cookie',
   'scraper.douban_min_interval_ms',
   'scraper.no_match_policy',
-  'scraper.auto_local_categories',
   'scraper.enable_catalog_reverse_match',
   'scraper.catalog_auto_sync',
   'scraper.catalog_download_url',
@@ -47,7 +46,7 @@ const sections = [
   { key: 'directories', label: '资源透视', icon: FolderTree },
   { key: 'funnel', label: '漏斗与网盘目录', icon: Layers },
   { key: 'rules', label: '识别词与过滤', icon: SlidersHorizontal },
-  { key: 'fallback', label: '同步源与兜底', icon: Sparkles },
+  { key: 'fallback', label: '同步与刮削设置', icon: Sparkles },
   { key: 'sandbox', label: '沙盒与预演', icon: FlaskConical }
 ]
 
@@ -95,7 +94,7 @@ const currentMeta = computed(
       key="rules"
       :keys="RULE_KEYS"
       title="识别词与路径过滤"
-      description="配置 MoviePilot 语法识别词、右侧路径黑白名单、末级文件名杂项过滤与特别篇处理策略，保存后立即生效。"
+      description="默认按 # 右侧的物理播放路径识别。保存识别词和过滤规则后，可在「沙盒与预演」查看对已有目录的影响。"
       :icon="currentMeta.icon"
       @saved="$emit('saved')"
     />
@@ -104,8 +103,8 @@ const currentMeta = computed(
       v-else-if="activeSection === 'fallback'"
       key="fallback"
       :keys="SOURCE_AND_FALLBACK_KEYS"
-      title="索引源与多源兜底策略"
-      description="配置 strm.txt 索引源、同步周期、Bangumi / 豆瓣兜底开关，以及 TMDB 无收录时的归档或自动本地入库策略。"
+      title="同步与刮削设置"
+      description="设置索引源、同步周期、后备数据源和 LLM 处理规则。未命中的目录可转入网盘目录或保留待处理。"
       :icon="currentMeta.icon"
       @saved="$emit('saved')"
     />

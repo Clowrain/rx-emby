@@ -177,9 +177,12 @@ async fn get_playback_info_inner(
 
         match src_meta {
             Some((wid, snum, epnum)) => {
-                ensure_media_accessible(&state, &user_id, wid).await?;
-                build_media_sources_for_episode(&state, &token, &session_id, wid, snum, epnum)
-                    .await?
+                let (_, _, category) = ensure_media_accessible(&state, &user_id, wid).await?;
+                if category == crate::scraper::browse_tree::BROWSE_CATEGORY {
+                    build_media_sources_for_browse_file(&state, &token, &session_id, wid, sid).await?
+                } else {
+                    build_media_sources_for_episode(&state, &token, &session_id, wid, snum, epnum).await?
+                }
             }
             None => return Err((StatusCode::NOT_FOUND, "播放源不存在或已屏蔽".to_string())),
         }
@@ -346,6 +349,30 @@ pub(super) async fn build_media_sources_for_movies(
         result.insert(work_id, sources);
     }
     Ok(result)
+}
+
+pub(super) async fn build_media_sources_for_browse_file(
+    state: &AppState,
+    token: &str,
+    session_id: &str,
+    work_id: i64,
+    source_id: i64,
+) -> Result<Vec<Value>, (StatusCode, String)> {
+    let rows: Vec<SourceRecord> = sqlx::query_as(
+        r#"
+        SELECT sf.id, sf.version_tag, sf.container, regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path, sf.file_size_bytes, sf.subtitles
+        FROM sync_files sf
+        JOIN sync_folders f ON f.id = sf.folder_id
+        WHERE f.work_id = $1 AND NOT f.is_ignored AND sf.id = $2
+        "#,
+    )
+    .bind(work_id)
+    .bind(source_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    serialize_media_sources(state, token, session_id, format!("src_{source_id}"), rows).await
 }
 
 pub(super) async fn build_media_sources_for_episode(

@@ -37,7 +37,7 @@ import { adminApi } from '../api/admin'
 import { useToast } from '../composables/useToast'
 import PosterCard from './poster-wall/PosterCard.vue'
 import BindTmdbModal from './poster-wall/BindTmdbModal.vue'
-import StagingInspectorDrawer from './poster-wall/StagingInspectorDrawer.vue'
+import StagingInspectorDrawer, { stagingState, episodeNotice, folderTypeLabel, quickPublishReason } from './poster-wall/StagingInspectorDrawer.vue'
 
 const props = defineProps({
   initialCategory: { type: String, default: '' },
@@ -72,11 +72,11 @@ const categoryTabs = [
 ]
 
 const stagingStateTabs = [
-  { key: 'pending', label: '待刮削', icon: Clock, isIgnored: 'false', state: 'pending' },
-  { key: 'paused', label: '暂停刮削', icon: PauseCircle, isIgnored: 'false', state: 'paused' },
-  { key: 'conflict', label: '校验存疑', icon: ShieldAlert, isIgnored: 'false', state: 'conflict' },
-  { key: 'failed', label: '刮削失败', icon: AlertTriangle, isIgnored: 'false', state: 'failed' },
-  { key: 'no_match', label: '未命中', icon: XCircle, isIgnored: 'false', state: 'no_match' },
+  { key: 'pending', label: '待刮削及待定性', icon: Clock, isIgnored: 'false', state: 'pending' },
+  { key: 'paused', label: stagingState('paused').label, icon: PauseCircle, isIgnored: 'false', state: 'paused' },
+  { key: 'conflict', label: stagingState('conflict').label, icon: ShieldAlert, isIgnored: 'false', state: 'conflict' },
+  { key: 'failed', label: stagingState('failed').label, icon: AlertTriangle, isIgnored: 'false', state: 'failed' },
+  { key: 'no_match', label: stagingState('no_match').label, icon: XCircle, isIgnored: 'false', state: 'no_match' },
   { key: 'ignored', label: '已屏蔽', icon: Trash2, isIgnored: 'true', state: 'all' },
   { key: 'all', label: '全部目录', icon: FolderGit2, isIgnored: 'false', state: 'all' }
 ]
@@ -169,6 +169,10 @@ async function loadVirtualLibraries() {
   } catch {
     // 忽略智能视图列表加载失败
   }
+}
+
+function isActiveStagingTab(st) {
+  return filters.isIgnored === st.isIgnored && (st.isIgnored === 'true' || filters.stagingState === st.state)
 }
 
 function selectStagingTab(st) {
@@ -335,7 +339,10 @@ async function handleScrapeStagingFolder(folder) {
   scrapingId.value = folder.id
   try {
     const res = await adminApi.scrapeStagingFolder(folder.id)
-    if (res.scrape_state === 'verified') {
+    if (res.status === 'queued') {
+      toast.success(res.message)
+      window.dispatchEvent(new CustomEvent('rx-scrape-task-started'))
+    } else if (res.scrape_state === 'verified') {
       toast.success(res.message)
     } else {
       toast.warn(res.message)
@@ -382,9 +389,9 @@ async function handleBatchConvertLocal(folderIds) {
   if (!folderIds?.length) return
   try {
     const res = await adminApi.batchConvertFoldersLocal(folderIds)
-    toast.success(`已转换 ${res.converted_count ?? 0} 个目录为本地作品`)
+    if (res.converted_count > 0) toast.success(`已转换 ${res.converted_count} 个目录为本地作品`)
     if (res.failed_ids?.length) {
-      toast.warn(`${res.failed_ids.length} 个目录转换失败：${res.failed_ids.join(', ')}`)
+      toast.warn(`${res.failed_ids.length} 个目录转换失败：${res.errors[0]}`)
     }
     inspectDrawer.folder = null
     await loadData({ silent: true })
@@ -403,7 +410,7 @@ function toggleStagingSelection(id, checked) {
 function handleInspectFilterState(stateKey) {
   filters.viewMode = 'staging'
   filters.isIgnored = 'false'
-  filters.stagingState = stateKey === 'all' ? 'all' : stateKey
+  filters.stagingState = stateKey
   inspectDrawer.folder = null
   resetAndLoad()
 }
@@ -465,7 +472,9 @@ async function handleBatchScrapeCurrentPage() {
   if (ids.length === 0) return toast.warn('当前页没有可刮削目录')
   try {
     const res = await adminApi.batchScrapeStagingFolders(ids)
-    toast.success(res.message)
+    if (!res.queued) return toast.warn(res.message)
+    if (res.skipped || res.rejected) toast.warn(res.message)
+    else toast.success(res.message)
     window.dispatchEvent(new CustomEvent('rx-scrape-task-started'))
   } catch (err) {
     toast.error('批量入队失败：' + err.message)
@@ -498,6 +507,7 @@ function openBindWorkModal(item) {
 function openBindStagingModal(folder) {
   bindModal.mode = 'staging'
   bindModal.targetId = folder.id
+  bindModal.publishReason = quickPublishReason(folder)
   bindModal.rootDir = folder.folder_path
   bindModal.parsedTitle = folder.parsed_title || ''
   bindModal.parsedYear = folder.parsed_year || null
@@ -560,7 +570,7 @@ async function submitBindTmdb(payload) {
       })
     } else {
       if (source !== 'tmdb') {
-        throw new Error('正式作品换绑暂仅支持 TMDB；豆瓣 / Bangumi 请先解绑回收至中间表后再绑定')
+        throw new Error('正式作品换绑暂仅支持 TMDB；豆瓣 / Bangumi 请先解绑并移回待处理目录')
       }
       const tmdbId = parseInt(externalId, 10)
       if (!tmdbId) throw new Error('TMDB ID 必须为数字')
@@ -641,6 +651,7 @@ onMounted(() => {
       <div class="w-full sm:w-auto grid grid-cols-2 sm:inline-flex items-center gap-1.5 bg-slate-950/90 p-1.5 rounded-2xl border border-slate-800">
         <button
           type="button"
+          :aria-pressed="filters.viewMode === 'works'"
           @click="switchViewMode('works')"
           class="cursor-pointer min-h-[40px] lg:min-h-0 px-3 sm:px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center justify-center gap-2"
           :class="
@@ -654,6 +665,7 @@ onMounted(() => {
         </button>
         <button
           type="button"
+          :aria-pressed="filters.viewMode === 'staging'"
           @click="switchViewMode('staging')"
           class="cursor-pointer min-h-[40px] lg:min-h-0 px-3 sm:px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center justify-center gap-2"
           :class="
@@ -663,7 +675,7 @@ onMounted(() => {
           "
         >
           <FolderGit2 class="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span class="truncate">待处理中间表</span>
+          <span class="truncate">待处理目录</span>
         </button>
       </div>
     </div>
@@ -772,11 +784,11 @@ onMounted(() => {
             v-for="st in stagingStateTabs"
             :key="st.key"
             type="button"
+            :aria-pressed="isActiveStagingTab(st)"
             @click="selectStagingTab(st)"
             class="cursor-pointer px-3 py-1 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5"
             :class="
-              (st.isIgnored === 'true' && filters.isIgnored === 'true') ||
-              (st.isIgnored === 'false' && filters.isIgnored === 'false' && filters.stagingState === st.state)
+              isActiveStagingTab(st)
                 ? 'bg-slate-800 border-indigo-500/50 text-indigo-300'
                 : 'bg-slate-950/50 border-slate-800 text-slate-400 hover:text-slate-200'
             "
@@ -812,6 +824,7 @@ onMounted(() => {
           <button
             type="button"
             :disabled="stagingSelection.length === 0"
+            title="待定性或集号未定的目录不能批量转为本地作品"
             @click="handleBatchConvertLocal(stagingSelection)"
             class="cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1 rounded-lg text-xs font-medium bg-emerald-600/15 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 transition-colors flex items-center gap-1.5"
           >
@@ -1014,7 +1027,7 @@ onMounted(() => {
           <Film class="w-6 h-6" :stroke-width="1.75" aria-hidden="true" />
         </div>
         <div class="text-sm font-medium text-slate-200">未找到已入库的正式作品</div>
-        <div class="text-xs text-slate-400">可切换到「待处理中间表」查看待刮削、校验存疑或未匹配的目录</div>
+        <div class="text-xs text-slate-400">可在「待处理目录」查看待定性、待刮削或未命中的目录。</div>
       </div>
       <div v-else class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
         <PosterCard
@@ -1039,7 +1052,7 @@ onMounted(() => {
         <div class="w-12 h-12 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mx-auto text-slate-400">
           <FolderGit2 class="w-6 h-6" :stroke-width="1.75" aria-hidden="true" />
         </div>
-        <div class="text-sm font-medium text-slate-200">当前筛选条件下无中间表目录</div>
+        <div class="text-sm font-medium text-slate-200">没有符合条件的目录，请调整筛选条件。</div>
       </div>
       <div v-else class="space-y-3">
         <div
@@ -1052,16 +1065,18 @@ onMounted(() => {
               :id="`staging-select-${f.id}`"
               type="checkbox"
               :checked="stagingSelection.includes(f.id)"
+              :disabled="!!quickPublishReason(f)"
+              :title="quickPublishReason(f)"
               :aria-label="`选择目录 ${f.parsed_title}`"
               class="mt-1 rounded border-slate-600 bg-slate-900 text-emerald-500 shrink-0"
               @change="toggleStagingSelection(f.id, $event.target.checked)"
             />
             <div class="space-y-1.5 min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="font-semibold text-sm text-white">{{ f.parsed_title }}</span>
+              <span class="font-semibold text-sm text-white [overflow-wrap:anywhere]">{{ f.parsed_title }}</span>
               <span v-if="f.parsed_year" class="text-xs font-mono text-slate-400">({{ f.parsed_year }})</span>
               <span class="px-2 py-0.5 rounded-md text-[11px] bg-slate-800 text-slate-300 border border-slate-700/60">
-                {{ f.category }} · {{ f.media_type === 'movie' ? '电影' : '剧集' }}
+                {{ f.category }} · {{ folderTypeLabel(f) }}
               </span>
               <span class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-emerald-950/80 text-emerald-300 border border-emerald-500/30">
                 {{ f.file_count }} 个视频
@@ -1083,34 +1098,18 @@ onMounted(() => {
                 <button
                   type="button"
                   @click="handleAcceptHintTmdb(f)"
-                  :disabled="scrapingId === f.id"
+                  :disabled="scrapingId === f.id || !!quickPublishReason(f)"
                   class="cursor-pointer px-2 py-0.5 bg-sky-600/30 hover:bg-sky-600/50 text-sky-200 border-l border-sky-500/30 font-sans font-medium disabled:opacity-50"
-                  title="直接按该提示 TMDB ID 绑定发布"
+                  :title="quickPublishReason(f) || '直接按该提示 TMDB ID 绑定发布'"
                 >
                   采纳
                 </button>
               </span>
-              <span
-                class="px-2 py-0.5 rounded-md text-[11px] font-medium"
-                :class="{
-                  'bg-slate-800 text-slate-300': f.scrape_state === 'pending',
-                  'bg-slate-800/90 text-amber-200 border border-amber-500/30': f.scrape_state === 'paused',
-                  'bg-amber-950 text-amber-300 border border-amber-500/40': f.scrape_state === 'conflict',
-                  'bg-rose-950 text-rose-300 border border-rose-500/40':
-                    f.scrape_state === 'failed' || f.scrape_state === 'no_match',
-                  'bg-emerald-950 text-emerald-300 border border-emerald-500/40':
-                    f.scrape_state === 'verified' || f.scrape_state === 'local_verified'
-                }"
-              >
-                {{
-                  f.scrape_state === 'paused'
-                    ? '暂停刮削'
-                    : f.scrape_state === 'no_match'
-                      ? '未命中'
-                      : f.scrape_state === 'local_verified'
-                        ? '本地作品'
-                        : f.scrape_state
-                }}
+              <span class="px-2 py-0.5 rounded-md text-[11px] font-medium border" :class="stagingState(f.scrape_state).tone">
+                {{ stagingState(f.scrape_state).label }}
+              </span>
+              <span v-if="f.episodes_unresolved" class="px-2 py-0.5 rounded-md text-[11px] font-medium border bg-amber-950 text-amber-200 border-amber-500/40">
+                {{ episodeNotice(f).label }}
               </span>
               <span v-if="f.scrape_state === 'failed' && f.retry_count > 0" class="text-[11px] font-mono text-slate-400">
                 已重试 {{ f.retry_count }} 次
@@ -1119,26 +1118,26 @@ onMounted(() => {
 
             <div class="text-xs font-mono text-slate-400 break-all">{{ f.folder_path }}</div>
 
+            <p v-if="f.episodes_unresolved" class="text-xs text-amber-200 leading-relaxed">{{ episodeNotice(f).text }}</p>
             <div
-              v-if="f.conflict_reason || f.scrape_state === 'failed'"
-              role="alert"
-              class="text-xs rounded-xl px-3 py-1.5 border"
+              v-else-if="f.conflict_reason || f.scrape_state === 'failed'"
+              class="text-xs rounded-xl px-3 py-1.5 border [overflow-wrap:anywhere]"
               :class="
                 f.scrape_state === 'failed'
                   ? 'text-rose-200 bg-rose-950/50 border-rose-500/30'
                   : 'text-amber-300 bg-amber-950/50 border-amber-500/30'
               "
             >
-              {{ f.scrape_state === 'failed' ? '失败原因：' : '校验冲突原因：' }}
+              {{ f.scrape_state === 'failed' ? '失败原因：' : '识别说明：' }}
               {{
                 f.conflict_reason ||
-                  '历史未匹配记录（暂无详细报错，可点击「立即刮削」或「排查文件」定位原因）'
+                  '未记录具体原因。可选择「立即刮削」获取最新结果。'
               }}
             </div>
           </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <div class="flex flex-wrap items-center gap-2 lg:max-w-[55%]">
             <button
               type="button"
               @click="openInspectDrawer(f)"
@@ -1154,7 +1153,7 @@ onMounted(() => {
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <Sparkles class="w-3.5 h-3.5" :class="{ 'animate-spin': scrapingId === f.id }" aria-hidden="true" />
-              <span>{{ scrapingId === f.id ? '刮削中…' : '立即刮削' }}</span>
+              <span>{{ scrapingId === f.id ? '提交中…' : f.scrape_state === 'pending_classify' ? '重新触发定性' : '立即刮削' }}</span>
             </button>
 
             <button
@@ -1169,7 +1168,8 @@ onMounted(() => {
             <button
               type="button"
               @click="handlePublishWithoutTmdb(f)"
-              :disabled="scrapingId === f.id"
+              :disabled="scrapingId === f.id || !!quickPublishReason(f)"
+              :title="quickPublishReason(f)"
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <Send class="w-3.5 h-3.5" aria-hidden="true" />
@@ -1179,7 +1179,8 @@ onMounted(() => {
             <button
               type="button"
               @click="handleConvertLocalFolder(f)"
-              :disabled="scrapingId === f.id"
+              :disabled="scrapingId === f.id || !!quickPublishReason(f)"
+              :title="quickPublishReason(f)"
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/30 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <Inbox class="w-3.5 h-3.5" aria-hidden="true" />
@@ -1192,7 +1193,7 @@ onMounted(() => {
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/60 text-rose-300 text-xs font-medium flex items-center gap-1.5"
             >
               <Ban class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>排除目录</span>
+              <span>排除上级目录</span>
             </button>
 
             <button

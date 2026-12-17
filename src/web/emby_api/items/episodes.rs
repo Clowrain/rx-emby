@@ -165,6 +165,57 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
     }))
 }
 
+pub(super) async fn browse_file_items(
+    state: &AppState,
+    work_id: i64,
+    season_number: Option<i32>,
+    search_term: Option<&str>,
+    source_id: Option<i64>,
+    start_index: i64,
+    limit: i64,
+) -> Result<(Vec<Value>, i64), (StatusCode, String)> {
+    // 网盘目录中的季集号可能全部相同，展示序号只用于排序，播放始终按文件 ID 寻址。
+    let mut sql = DynSql::new(
+        "SELECT id, file_name, season, title, file_index FROM (
+            SELECT sf.id, sf.file_name, sf.season_number::int4 AS season, m.title,
+                   row_number() OVER (ORDER BY sf.file_name, sf.id) AS file_index
+            FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
+            JOIN media_works m ON m.id = f.work_id
+            WHERE f.work_id = $1 AND NOT f.is_ignored AND m.category = '网盘目录'
+        ) files WHERE TRUE",
+    );
+    sql.bind(work_id)?;
+    if let Some(season) = season_number {
+        sql.push_bind_push(" AND season = ", season, "")?;
+    }
+    if let Some(pattern) = build_search_pattern(search_term) {
+        sql.push_bind_push(" AND file_name ILIKE ", pattern, "")?;
+    }
+    if let Some(id) = source_id {
+        sql.push_bind_push(" AND id = ", id, "")?;
+    }
+    let total = if source_id.is_some() {
+        1
+    } else {
+        let total_sql = format!("SELECT COUNT(*) FROM ({}) matched", sql.sql);
+        sqlx::query_scalar_with::<Postgres, i64, _>(&total_sql, sql.args.clone())
+            .fetch_one(&state.db).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    sql.push(" ORDER BY file_index");
+    sql.push_pagination(limit.clamp(1, 200), start_index.max(0))?;
+    let rows: Vec<(i64, String, i32, String, i64)> = sqlx::query_as_with(&sql.sql, sql.args)
+        .fetch_all(&state.db).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cfg = state.config.load();
+    let items: Vec<_> = rows.into_iter().map(|(id, name, season, title, file_index)| json!({
+        "Id": format!("src_{id}"), "Name": name, "ServerId": cfg.server_id,
+        "SeriesId": format!("work_{work_id}"), "SeriesName": title,
+        "SeasonId": format!("season_{work_id}_{season}"), "ParentId": format!("season_{work_id}_{season}"),
+        "Type": "Episode", "MediaType": "Video", "LocationType": "FileSystem", "IsFolder": false,
+        "ParentIndexNumber": season, "IndexNumber": file_index
+    })).collect();
+    Ok((items, total))
+}
+
 /// 某部剧/某季的分集列表；`season_number=None` 返回全剧，`Some(n)` 仅返回该季；
 /// `search_term` 按 TMDB 分集标题与本地文件名过滤
 pub(in crate::web::emby_api) async fn get_episodes_for_media(
@@ -177,16 +228,21 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     limit: i64,
 ) -> Result<Value, (StatusCode, String)> {
     let cfg = state.config.load();
-    state.try_enqueue_work_seasons(work_id).await;
-
-    let media_meta: Option<(Option<i32>, String, String)> =
-        sqlx::query_as("SELECT tmdb_id, media_type, title FROM media_works WHERE id = $1")
+    let media_meta: Option<(Option<i32>, String, String, String)> =
+        sqlx::query_as("SELECT tmdb_id, media_type, title, category FROM media_works WHERE id = $1")
             .bind(work_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (tmdb_id, _mtype, series_title) =
-        media_meta.unwrap_or((None, "tv".to_string(), String::new()));
+    let (tmdb_id, _mtype, series_title, category) =
+        media_meta.unwrap_or((None, "tv".to_string(), String::new(), String::new()));
+    if category == crate::scraper::browse_tree::BROWSE_CATEGORY {
+        let (items, total) = browse_file_items(
+            state, work_id, season_number, search_term, None, start_index, limit,
+        ).await?;
+        return Ok(json!({ "Items": items, "StartIndex": start_index.max(0), "TotalRecordCount": total }));
+    }
+    state.try_enqueue_work_seasons(work_id).await;
     let history_map = crate::web::emby_api::sessions::load_media_episode_user_data(
         state, user_id, work_id, tmdb_id, &_mtype,
     )

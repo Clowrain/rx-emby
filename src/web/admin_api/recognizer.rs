@@ -86,10 +86,10 @@ pub(super) async fn test_recognizer(
     }
     let cfg = state.config.load();
     let options = merge_options(&cfg, payload.overrides);
-    let results = test_recognize_lines(&payload.lines, &options);
+    let mut results = test_recognize_lines(&payload.lines, &options);
     let mut conn = state.db.acquire().await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let groups = crate::sync::batch_db::sandbox_matches(&mut conn, &results).await
+    let groups = crate::sync::batch_db::sandbox_matches(&mut conn, &mut results, &options).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let ids: Vec<_> = groups.values().filter_map(|group| group.work_id).collect();
     let works: HashMap<_, _> = sqlx::query_as::<_, LocalMatchInfo>(
@@ -103,17 +103,31 @@ pub(super) async fn test_recognizer(
         let group = result.record.as_ref().and_then(|r| groups.get(&r.root_dir));
         let local_match = group.and_then(|g| g.work_id).and_then(|id| works.get(&id));
         let action = group.map(|g| {
+            let unmatched = if crate::scraper::browse_unmatched(&cfg.scraper_no_match_policy, g.confidence) {
+                "browse"
+            } else {
+                "archive"
+            };
             if g.is_manual() { "manual" }
             else if g.work_id.is_some() { "reuse" }
+            else if g.is_non_film || g.episodes_unresolved { unmatched }
+            else if g.needs_dir_classify { "classify" }
             else if g.confidence == 3 { "verify" }
             else if g.confidence == 2 { "exact" }
             else if cfg.scraper_llm_enabled { "llm" }
-            else if crate::scraper::browse_unmatched(&cfg.scraper_no_match_policy, g.confidence) { "browse" }
-            else { "archive" }
+            else { unmatched }
+        });
+        // 解析记录默认跳过内部标记，沙盒需要展示分流依据。
+        let record = result.record.map(|r| {
+            let mut value = json!(r);
+            value["needs_dir_classify"] = json!(group.is_some_and(|g| g.needs_dir_classify));
+            value["episodes_unresolved"] = json!(group.is_some_and(|g| g.episodes_unresolved));
+            value["is_non_film"] = json!(group.is_some_and(|g| g.is_non_film));
+            value
         });
         items.push(json!({
             "line_number": result.line_number,
-            "record": result.record,
+            "record": record,
             "excluded_reason": result.excluded_reason,
             "matched_rules": result.matched_rules,
             "local_match": local_match,

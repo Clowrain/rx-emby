@@ -180,6 +180,7 @@ pub struct ScrapeRuntime {
     library_changes: Arc<std::sync::Mutex<Option<LibraryChanges>>>,
     reusable_works: ReusableWorks,
     manual_sweep: AtomicBool,
+    priority_classifications: std::sync::Mutex<VecDeque<i64>>,
     paused: AtomicBool,
     auto_suppressed: AtomicBool,
     control_epoch: AtomicU64,
@@ -239,6 +240,16 @@ impl ScrapeRuntime {
     fn begin_task(&self) -> ScrapeActivity<'_> {
         self.active.fetch_add(1, Ordering::Relaxed);
         ScrapeActivity(self)
+    }
+
+    pub fn request_classification(&self, folder_id: i64) {
+        let _guard = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.priority_classifications.lock().unwrap_or_else(|e| e.into_inner());
+        if !queue.contains(&folder_id) {
+            queue.push_back(folder_id);
+        }
+        self.auto_suppressed.store(false, Ordering::SeqCst);
+        self.wake.notify_one();
     }
 
     pub fn request_sweep(&self) {
@@ -482,6 +493,7 @@ impl ScrapeRuntime {
         self.paused.store(false, Ordering::SeqCst);
         self.manual_sweep.store(false, Ordering::SeqCst);
         self.auto_suppressed.store(true, Ordering::SeqCst);
+        self.priority_classifications.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.sync_front_history(Some("cancelled"));
         self.batch_total.store(0, Ordering::SeqCst);
         self.batch_done.store(0, Ordering::SeqCst);
@@ -668,6 +680,21 @@ pub fn spawn_scrape_worker(
                 }
                 continue;
             }
+            let cfg = state.config.load();
+            let runtime = &state.scraper.runtime;
+            let priority_classify = cfg.scraper_llm_enabled
+                && !runtime.priority_classifications.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if task.is_none() && priority_classify
+                && !cfg.scraper_llm_api_base_url.trim().is_empty() && !cfg.scraper_llm_model.trim().is_empty()
+                && runtime.llm_throttle.check_budget(cfg.scraper_llm_min_interval_sec, cfg.scraper_llm_daily_limit).is_ok()
+            {
+                let _activity = runtime.begin_task();
+                if let Err(err) = llm::run_llm_batch_once(&state, true).await {
+                    debug!("手动触发目录定性失败: {err:#}");
+                }
+                poll_delay = Duration::from_millis(200);
+                continue;
+            }
             let next_task = match task {
                 Some(task) => Some(task),
                 None => match fetch_next_pending_task(&state).await {
@@ -705,7 +732,7 @@ pub fn spawn_scrape_worker(
                 state.scraper.runtime.set_current_item(None);
                 state.scraper.runtime.clear_idle_counters_if_done();
                 let cooldown = state.scraper.runtime.llm_throttle.cooldown_seconds(cfg_now.scraper_llm_min_interval_sec);
-                poll_delay = Duration::from_secs(if cfg_now.scraper_llm_enabled && cfg_now.scraper_auto_background && cooldown > 0 {
+                poll_delay = Duration::from_secs(if cfg_now.scraper_llm_enabled && (cfg_now.scraper_auto_background || priority_classify) && cooldown > 0 {
                     cooldown
                 } else {
                     600
@@ -2779,6 +2806,7 @@ pub async fn promote_folder_manually(
     folder_id: i64,
     tmdb_id: Option<i32>,
     media_type: Option<&str>,
+    quick_publish: bool,
 ) -> Result<i64> {
     if let Some(tid) = tmdb_id {
         let folder_row: (String, String, Option<i32>) = sqlx::query_as(
@@ -2795,6 +2823,9 @@ pub async fn promote_folder_manually(
         let work_id = upsert_media_work(state, &meta, WorkUpsertMode::ContentChange).await?;
 
         let mut tx = state.db.begin().await?;
+        if quick_publish {
+            resolver::ensure_quick_publish_allowed(&mut tx, folder_id).await?;
+        }
         resolver::attach(&mut tx, folder_id, work_id, "verified", true, Some(tid)).await?;
         tx.commit().await?;
         state.caches.browse_node_cache.invalidate_all();

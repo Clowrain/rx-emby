@@ -423,7 +423,9 @@ async fn local_links(
 
 pub(crate) struct FolderMatch {
     rank: i32,
-    episodes_unresolved: bool,
+    pub(crate) episodes_unresolved: bool,
+    pub(crate) needs_dir_classify: bool,
+    pub(crate) is_non_film: bool,
     pub(crate) work_id: Option<i64>,
     pub(crate) confidence: i16,
     tmdb_id: Option<i32>,
@@ -451,6 +453,8 @@ fn group_links<'a>(
         years: HashSet<i32>,
         air_dates: HashSet<&'a str>,
         episodes_unresolved: bool,
+        needs_dir_classify: bool,
+        is_non_film: bool,
         titles: HashSet<&'a str>,
         reason: Option<&'static str>,
         external_id_conflict: bool,
@@ -470,10 +474,12 @@ fn group_links<'a>(
             folder.air_dates.extend(rec.air_date.as_deref());
         }
         folder.titles.insert(&rec.clean_title);
-        if rec.needs_dir_classify {
-            folder.reason = Some("目录形态待定性");
-        } else if rec.is_non_film {
+        folder.needs_dir_classify |= rec.needs_dir_classify;
+        folder.is_non_film |= rec.is_non_film;
+        if folder.is_non_film {
             folder.reason = Some("非影视合集目录");
+        } else if folder.needs_dir_classify {
+            folder.reason = Some("目录形态待定性");
         } else {
             folder.reason = folder.reason.or_else(|| reviews.get(&rec.path_hash).copied());
         }
@@ -502,6 +508,8 @@ fn group_links<'a>(
             FolderMatch {
                 rank: 8, work_id: None, confidence: 3, reason, external_id_conflict,
                 episodes_unresolved: folder.episodes_unresolved,
+                needs_dir_classify: folder.needs_dir_classify && !folder.episodes_unresolved && !folder.is_non_film,
+                is_non_film: folder.is_non_film,
                 tmdb_id: (!folder.tmdb_conflict_cleared && folder.tmdb_ids.len() == 1)
                     .then(|| folder.tmdb_ids.iter().next().copied())
                     .flatten(),
@@ -521,7 +529,7 @@ fn group_links<'a>(
         }
         let Some(link) = links.get(&rec.path_hash) else { continue; };
         let Some(work) = link.work_id else { continue; };
-        if link.rank > 2 && (rec.needs_dir_classify || rec.is_non_film
+        if link.rank > 2 && (folder.needs_dir_classify || folder.is_non_film
             || folder.episodes_unresolved || folder.air_dates.len() >= 3) {
             continue;
         }
@@ -952,7 +960,8 @@ async fn preview_links(
 
 pub(crate) async fn sandbox_matches(
     conn: &mut sqlx::PgConnection,
-    samples: &[super::recognizer::RecognizeDebugResult],
+    samples: &mut [super::recognizer::RecognizeDebugResult],
+    options: &super::recognizer::RecognizerOptions,
 ) -> Result<HashMap<String, FolderMatch>> {
     let mut reviews = HashMap::new();
     let raw_records: Vec<_> = samples
@@ -965,7 +974,16 @@ pub(crate) async fn sandbox_matches(
             Some(record.clone())
         })
         .collect();
-    let records = deduplicate_paths_with_reviews(raw_records, Some(&mut reviews));
+    let mut records = deduplicate_paths_with_reviews(raw_records, Some(&mut reviews));
+    resolve_dir_shapes(conn, &mut records, &mut reviews, &Recognizer::new(options), false).await?;
+    // 定性会重排记录并拆分电影目录，按路径还原输入行及重复样本。
+    let by_path: HashMap<_, _> = records.iter().map(|r| (r.path_hash, r)).collect();
+    for sample in samples {
+        if let Some(record) = sample.record.as_mut() {
+            *record = by_path[&record.path_hash].clone();
+            sample.parse_reason = reviews.get(&record.path_hash).copied();
+        }
+    }
     let (_, links) = preview_links(conn, &records).await?;
     Ok(group_links(&records, &links, &reviews).into_iter()
         .map(|(root, group)| (root.to_owned(), group)).collect())
@@ -1522,7 +1540,7 @@ impl<'a> SyncStreamSession<'a> {
                     "parse_confidence": group.confidence, "parse_reason": group.reason,
                     "external_id_conflict": group.external_id_conflict,
                     "episodes_unresolved": group.episodes_unresolved,
-                    "needs_dir_classify": r.needs_dir_classify && !group.episodes_unresolved,
+                    "needs_dir_classify": group.needs_dir_classify,
                     "work_id": group.work_id,
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })

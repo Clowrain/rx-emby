@@ -11,17 +11,17 @@
               <span class="truncate">索引同步与重解析</span>
             </h2>
             <span class="shrink-0 px-2 py-0.5 text-[11px] font-mono rounded-full border bg-emerald-950/70 text-emerald-300 border-emerald-500/35">
-              0 外部 API
+              本地解析
             </span>
           </div>
 
           <p class="text-xs text-slate-400 leading-relaxed">
-            仅在本地解析 strm.txt 变更、多版本与季集并自动复挂已有作品，不消耗 TMDB 配额。
+            默认按 # 右侧的物理播放路径识别片名、季集和版本。同步会复用已匹配的作品，不消耗 TMDB 配额。
           </p>
 
           <div v-if="activeProgress" class="space-y-1.5 pt-0.5">
             <div class="flex items-center justify-between text-[11px] text-sky-300 font-mono tabular-nums">
-              <span class="truncate">{{ activeProgress.message }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ activeProgress.message }}</span>
               <span>{{ activeProgress.percent }}%</span>
             </div>
             <div class="rx-progress-track h-1.5 w-full">
@@ -44,7 +44,7 @@
             class="cursor-pointer disabled:opacity-50 bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5"
           >
             <Zap class="w-3.5 h-3.5 shrink-0" :class="{ 'animate-pulse': isSyncActive }" aria-hidden="true" />
-            <span>{{ isSyncActive ? `同步中 (${activeProgress?.percent ?? 5}%)…` : '立即增量同步' }}</span>
+            <span>{{ syncButtonLabel }}</span>
           </button>
           <button
             type="button"
@@ -54,7 +54,7 @@
             class="cursor-pointer disabled:opacity-50 bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-100 px-3.5 py-2 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5"
           >
             <ScanSearch class="w-3.5 h-3.5 text-indigo-400 shrink-0" :class="{ 'animate-pulse': reparsing }" aria-hidden="true" />
-            <span>{{ reparsing ? '重解析已提交…' : '全量原地重解析' }}</span>
+            <span>{{ reparsing ? '正在提交…' : '全量重解析' }}</span>
           </button>
         </div>
       </div>
@@ -83,7 +83,7 @@
           <div class="space-y-1.5 text-xs text-slate-400">
             <div class="flex items-center justify-between gap-2 tabular-nums">
               <span class="truncate text-slate-200 font-medium">
-                {{ scrapeStatus.task_name || (scrapeStatus.pending_remaining > 0 ? '待刮削队列等待中' : '当前无活跃刮削批次') }}
+                {{ scrapeTaskLabel }}
               </span>
               <span v-if="scrapeStatus.batch_total > 0" class="font-mono text-emerald-300 shrink-0">
                 {{ scrapeStatus.batch_done }} / {{ scrapeStatus.batch_total }} ({{ scrapePercent }}%)
@@ -103,12 +103,16 @@
             </div>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
               <span class="text-slate-400">待处理 {{ scrapeStatus.pending_remaining || 0 }}</span>
+              <span class="text-indigo-300">待定性 {{ scrapeStatus.pending_classify_count || 0 }}</span>
               <span class="text-emerald-400">成功 {{ scrapeStatus.batch_succeeded || 0 }}</span>
               <span class="text-amber-400">失败/存疑 {{ scrapeStatus.batch_failed || 0 }}</span>
-              <span v-if="scrapeStatus.current_item" class="text-slate-500 truncate max-w-[220px]" :title="scrapeStatus.current_item">
+              <span v-if="scrapeStatus.current_item" class="min-w-0 text-slate-400 [overflow-wrap:anywhere]" :title="scrapeStatus.current_item">
                 · {{ scrapeStatus.current_item }}
               </span>
             </div>
+            <p v-if="scrapeStatus.pending_classify_count && !scrapeStatus.llm_enabled && !scrapeStatus.pending_remaining && !scrapeStatus.running" class="text-xs text-indigo-200">
+              另有 {{ scrapeStatus.pending_classify_count }} 个待定性目录，开启 LLM 后将自动定性
+            </p>
           </div>
         </div>
 
@@ -141,7 +145,7 @@
             class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
           >
             <X class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>取消</span>
+            <span>取消刮削</span>
           </button>
           <button
             type="button"
@@ -150,7 +154,7 @@
             class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
           >
             <RotateCcw class="w-3.5 h-3.5 text-amber-300" :class="{ 'animate-spin': retrying }" aria-hidden="true" />
-            <span>{{ retrying ? '重排中…' : '重试失败/存疑项' }}</span>
+            <span>{{ retrying ? '正在重新排队…' : '重试失败和存疑目录' }}</span>
           </button>
         </div>
       </div>
@@ -180,11 +184,11 @@
           type="button"
           @click="handleCleanupOrphan"
           :disabled="cleaningOrphan"
-          title="删除无目录、无缓存与无播放记录引用的孤立作品缓存（需二次确认）"
+          title="删除没有目录、缓存或播放记录引用的作品"
           class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
         >
           <Trash2 class="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
-          <span>{{ cleaningOrphan ? '清理中…' : '清理孤立缓存' }}</span>
+          <span>{{ cleaningOrphan ? '清理中…' : '删除孤立作品' }}</span>
         </button>
         <span v-if="orphanResult" class="text-[11px] font-mono text-emerald-300 tabular-nums">
           已清理 {{ orphanResult }} 条
@@ -218,7 +222,7 @@
             "
           >
             <Sparkles class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>TMDB 刮削任务记录 ({{ scrapeHistory.length }})</span>
+            <span>刮削任务记录 ({{ scrapeHistory.length }})</span>
           </button>
           <button
             type="button"
@@ -240,7 +244,7 @@
       </div>
 
       <!-- 刮削任务记录表 -->
-      <div v-if="recordTab === 'scrape'" tabindex="0" role="region" aria-label="TMDB 刮削任务记录" class="table-wrapper">
+      <div v-if="recordTab === 'scrape'" tabindex="0" role="region" aria-label="刮削任务记录" class="table-wrapper">
         <table
           class="w-full text-sm text-left"
           style="--label-2: '任务名称'; --label-3: '开始时间'; --label-4: '结束时间'; --label-5: '进度'; --label-6: '成功'; --label-7: '失败/存疑'; --label-8: '状态'"
@@ -260,7 +264,7 @@
           <tbody class="divide-y divide-slate-800/70">
             <tr v-if="scrapeHistory.length === 0">
               <td colspan="8" class="px-6 py-8 text-center text-xs text-slate-500">
-                暂无本次运行周期内的刮削批次记录，触发批量刮削、重试或深度补齐后将自动记录在此
+                本次运行期间暂无刮削记录。开始刮削、重试或补齐元数据后，批次进度会显示在这里。
               </td>
             </tr>
             <tr v-for="rec in scrapeHistory" :key="rec.id" class="hover:bg-slate-900/40 transition-colors tabular-nums">
@@ -312,7 +316,7 @@
           <tbody class="divide-y divide-slate-800/70">
             <tr v-if="displayedLogs.length === 0">
               <td colspan="8" class="px-6 py-8 text-center text-xs text-slate-500">
-                暂无同步记录，可点击上方「立即同步媒体库」开始首次同步
+                尚无同步记录。选择「立即增量同步」开始首次同步。
               </td>
             </tr>
             <tr v-for="l in displayedLogs" :key="l.id" class="hover:bg-slate-900/40 transition-colors tabular-nums">
@@ -334,13 +338,7 @@
                   <div class="flex items-center gap-2.5 min-w-0">
                     <span
                       class="shrink-0 whitespace-nowrap px-2 py-0.5 rounded-md font-medium font-mono"
-                      :class="
-                        l.status === 'success'
-                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/40'
-                          : l.status === 'running'
-                          ? 'bg-sky-950 text-sky-300 border border-sky-700/40'
-                          : 'bg-rose-950 text-rose-300 border border-rose-700/40'
-                      "
+                      :class="syncStatusClass(l.status)"
                     >
                       {{ l.status === 'running' && activeProgress ? `同步中 · ${activeProgress.percent}%` : syncStatusText(l.status) }}
                     </span>
@@ -353,27 +351,25 @@
                     </span>
                     <span
                       v-if="l.status === 'running' && activeProgress"
-                      class="text-[11px] text-sky-300 truncate"
+                      class="min-w-0 text-[11px] text-sky-300 [overflow-wrap:anywhere]"
                       :title="activeProgress.message"
                     >
                       {{ activeProgress.message }}
                     </span>
                     <div
                       v-if="l.error_message"
-                      tabindex="0"
-                      :title="l.error_message"
-                      class="single-line-reveal max-w-[260px] lg:max-w-[360px] xl:max-w-[460px] text-rose-300/95 bg-rose-950/35 border border-rose-800/40 px-2.5 py-1 rounded-lg font-mono text-[11px]"
+                      class="whitespace-normal [overflow-wrap:anywhere] max-w-[260px] lg:max-w-[360px] xl:max-w-[460px] text-rose-300/95 bg-rose-950/35 border border-rose-800/40 px-2.5 py-1 rounded-lg font-mono text-[11px]"
                     >
                       <span>{{ l.error_message }}</span>
                     </div>
                   </div>
                   <div
-                    v-if="l.status === 'running'"
+                    v-if="l.status === 'running' && activeProgress"
                     class="h-1.5 w-full bg-slate-900 rounded-full overflow-hidden border border-slate-800"
                   >
                     <div
                       class="h-full bg-gradient-to-r from-sky-500 to-emerald-400 rounded-full transition-all duration-300"
-                      :style="{ width: `${activeProgress?.percent ?? 10}%` }"
+                      :style="{ width: `${activeProgress.percent}%` }"
                     ></div>
                   </div>
                 </div>
@@ -434,6 +430,17 @@ let loadPromise = null
 
 const isSyncActive = computed(() => {
   return syncing.value || activeProgress.value !== null || logs.value.some(l => l.status === 'running')
+})
+
+const syncButtonLabel = computed(() => {
+  if (!isSyncActive.value) return '立即增量同步'
+  const percent = activeProgress.value?.percent
+  return percent == null ? '同步中…' : `同步中（${percent}%）`
+})
+
+const scrapeTaskLabel = computed(() => {
+  if (scrapeStatus.task_name) return scrapeStatus.task_name
+  return scrapeStatus.pending_remaining > 0 ? '等待处理' : '暂无刮削任务'
 })
 
 const displayedLogs = computed(() => {
@@ -597,8 +604,8 @@ async function handleCancelScrape() {
   if (busyScrapeAction.value) return
   const ok = await confirmModal({
     title: '取消刮削任务',
-    message: '确定要取消当前刮削任务吗？已完成的条目会保留，未处理的条目将停止拉取。',
-    confirmText: '确认取消',
+    message: '取消后会保留已完成的结果，当前批次不再处理剩余目录。',
+    confirmText: '取消刮削',
     danger: true
   })
   if (!ok) return
@@ -620,11 +627,11 @@ async function handleTriggerSync() {
   syncing.value = true
   try {
     const data = await adminApi.triggerSync()
-    toast.info(data.message || '已触发同步，正在后台对账')
+    toast.info(data.message || '增量同步已启动')
     ensurePolling()
     await loadAll(true)
   } catch (err) {
-    toast.error('触发同步失败：' + err.message)
+    toast.error('启动同步失败：' + err.message)
     syncing.value = false
   }
 }
@@ -670,8 +677,8 @@ async function handleBackfill() {
 async function handleFullReparse() {
   if (reparsing.value) return
   const ok = await confirmModal({
-    title: '全量原地重解析',
-    message: '将按当前识别词与路径规则重算全部已入库条目的季集与版本（离线、零 TMDB 调用），处理期间无法并行同步。确认开始？',
+    title: '全量重解析',
+    message: '将按已保存的路径和识别规则重新解析全部条目的片名、季集与版本。重解析期间无法启动增量同步。',
     confirmText: '开始重解析'
   })
   if (!ok) return
@@ -695,9 +702,9 @@ async function handleFullReparse() {
 async function handleCleanupOrphan() {
   if (cleaningOrphan.value) return
   const ok = await confirmModal({
-    title: '清理孤立 TMDB 缓存',
-    message: '将永久删除无任何目录、缓存与播放记录引用的孤立作品（不可撤销）。确认执行？',
-    confirmText: '确认清理',
+    title: '删除孤立作品',
+    message: '将永久删除没有目录、缓存或播放记录引用的作品。此操作无法撤销。',
+    confirmText: '删除孤立作品',
     danger: true
   })
   if (!ok) return
@@ -714,11 +721,17 @@ async function handleCleanupOrphan() {
   }
 }
 
+function syncStatusClass(status) {
+  if (status === 'success') return 'bg-emerald-950 text-emerald-300 border border-emerald-700/40'
+  if (status === 'running') return 'bg-sky-950 text-sky-300 border border-sky-700/40'
+  return 'bg-rose-950 text-rose-300 border border-rose-700/40'
+}
+
 function syncStatusText(status) {
   if (status === 'success') return '已完成'
   if (status === 'running') return '同步中'
-  if (status === 'failed') return '失败'
-  return status || '未知'
+  if (status === 'failed') return '同步失败'
+  return '未知状态'
 }
 
 function scrapeHistoryLabel(status) {
@@ -726,14 +739,15 @@ function scrapeHistoryLabel(status) {
   if (status === 'paused') return '已暂停'
   if (status === 'completed') return '已完成'
   if (status === 'cancelled') return '已取消'
-  return status || '未知'
+  if (status === 'failed') return '刮削失败'
+  return '未知状态'
 }
 
 function scrapeHistoryClass(status) {
   if (status === 'completed') return 'bg-emerald-950 text-emerald-300 border-emerald-700/40'
   if (status === 'running') return 'bg-sky-950 text-sky-300 border-sky-700/40'
   if (status === 'paused') return 'bg-amber-950 text-amber-300 border-amber-700/40'
-  if (status === 'cancelled') return 'bg-rose-950 text-rose-300 border-rose-700/40'
+  if (status === 'cancelled' || status === 'failed') return 'bg-rose-950 text-rose-300 border-rose-700/40'
   return 'bg-slate-800 text-slate-300 border-slate-700'
 }
 

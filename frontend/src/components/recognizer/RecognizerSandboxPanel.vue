@@ -61,8 +61,8 @@ const dryCards = computed(() => {
     { key: 'total_lines', label: '索引总行数', value: r.total_lines, tone: 'text-slate-100' },
     { key: 'excluded', label: '规则排除', value: r.excluded, tone: 'text-slate-400' },
     { key: 'corrected', label: '季集修正', value: r.corrected, tone: 'text-amber-300' },
-    { key: 'local_relinks', label: '零 API 本地复挂', value: r.local_relinks, tone: 'text-indigo-300' },
-    { key: 'needs_scrape', label: '需新刮削', value: r.needs_scrape, tone: 'text-emerald-300' }
+    { key: 'local_relinks', label: '复用本地作品', value: r.local_relinks, tone: 'text-indigo-300' },
+    { key: 'needs_scrape', label: '需刮削', value: r.needs_scrape, tone: 'text-emerald-300' }
   ]
 })
 
@@ -115,12 +115,23 @@ const actionLabels = {
   reuse: '复用本地作品',
   verify: '校验作品信息',
   exact: '仅精确匹配',
-  llm: 'LLM 复核',
+  classify: '待定目录形态',
+  llm: 'LLM 清洗路径',
   browse: '归入网盘目录',
   archive: '保留待处理'
 }
 
 const confidenceLabels = { 1: '低', 2: '中', 3: '高' }
+
+function mediaTypeLabel(item) {
+  if (item.record.is_non_film) return '非影视'
+  if (item.record.needs_dir_classify || item.parse_confidence === 1) return '类型待确认'
+  return item.record.inferred_media_type === 'movie' ? '电影' : '剧集'
+}
+
+function hasEpisodeNumber(record) {
+  return record?.inferred_media_type === 'tv' && !record.episodes_unresolved && !record.needs_dir_classify && !record.is_non_film
+}
 
 function seasonEpisode(record) {
   const s = String(record.season_number ?? 0).padStart(2, '0')
@@ -144,7 +155,7 @@ function seasonEpisode(record) {
             :class="mode === 'sandbox' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'"
           >
             <FlaskConical class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>单行样本测试</span>
+            <span>样本识别</span>
           </button>
           <button
             type="button"
@@ -159,7 +170,7 @@ function seasonEpisode(record) {
           </button>
         </div>
         <span class="text-xs text-slate-400">
-          {{ mode === 'sandbox' ? '按本次样本和本地库预判处理方式，不调用外部接口。建议一起粘贴同目录文件。' : '只读模拟全量重解析影响，确认无误后再去任务中心执行' }}
+          {{ mode === 'sandbox' ? '默认按 # 右侧的物理播放路径识别。沙盒只查询本地库，预判处理方式，不调用 TMDB 或 LLM。' : '按已保存的规则预览全库变化。要应用变更，请到任务中心执行全量重解析。' }}
         </span>
       </div>
 
@@ -170,7 +181,7 @@ function seasonEpisode(record) {
           class="cursor-pointer px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
         >
           <Wand2 class="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-          <span>填入示例</span>
+          <span>载入示例</span>
         </button>
         <button
           type="button"
@@ -180,7 +191,7 @@ function seasonEpisode(record) {
         >
           <Loader2 v-if="running" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
           <Play v-else class="w-3.5 h-3.5" aria-hidden="true" />
-          <span>{{ running ? '解析中…' : '开始测试' }}</span>
+          <span>{{ running ? '解析中…' : '识别样本' }}</span>
         </button>
       </div>
 
@@ -197,11 +208,11 @@ function seasonEpisode(record) {
       </button>
     </div>
 
-    <!-- 模式 1：单行样本测试 -->
+    <!-- 模式 1：样本识别 -->
     <div v-if="mode === 'sandbox'" class="grid grid-cols-1 lg:grid-cols-5 gap-4">
       <div class="lg:col-span-2 space-y-2.5">
         <div class="flex items-center justify-between">
-          <label for="sandbox-lines" class="text-xs font-semibold text-slate-200">粘贴 strm.txt 样本行</label>
+          <label for="sandbox-lines" class="text-xs font-semibold text-slate-200">strm.txt 样本</label>
           <span class="text-[11px] font-mono text-slate-500 tabular-nums">{{ lines.length }} 行</span>
         </div>
         <textarea
@@ -209,9 +220,13 @@ function seasonEpisode(record) {
           v-model="rawText"
           rows="10"
           spellcheck="false"
-          placeholder="每行粘贴一条 strm.txt 原文，或点击右上角「填入示例」快速体验…"
+          aria-describedby="sandbox-help"
+          placeholder="电影/信条.strm#http://xiaoya.host:5678/d/电影/Tenet.2020.mkv"
           class="w-full bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded-xl px-3.5 py-2.5 text-xs font-mono leading-relaxed text-slate-100 resize-y"
         ></textarea>
+        <p id="sandbox-help" class="text-xs text-slate-400 leading-relaxed">
+          每行一条，最多 5000 行。请一起粘贴同一目录的文件，便于判断目录类型和集号。示例包含电影、综艺和动画，可对照 # 两侧的路径。
+        </p>
         <div v-if="errorMessage" role="alert" class="rounded-lg bg-rose-950/50 border border-rose-500/40 px-3 py-2 text-[11px] text-rose-200 break-all">
           {{ errorMessage }}
         </div>
@@ -221,11 +236,11 @@ function seasonEpisode(record) {
             <div class="text-emerald-300 font-bold mt-0.5">{{ stats.matched }}</div>
           </div>
           <div class="rounded-lg bg-slate-950/70 border border-slate-800 px-2.5 py-2">
-            <div class="text-[10px] text-slate-500">被过滤</div>
+            <div class="text-[10px] text-slate-500">已过滤</div>
             <div class="text-rose-300 font-bold mt-0.5">{{ stats.excluded }}</div>
           </div>
           <div class="rounded-lg bg-slate-950/70 border border-slate-800 px-2.5 py-2">
-            <div class="text-[10px] text-slate-500">本地复挂</div>
+            <div class="text-[10px] text-slate-500">本地已有</div>
             <div class="text-indigo-300 font-bold mt-0.5">{{ stats.localHits }}</div>
           </div>
         </div>
@@ -238,7 +253,7 @@ function seasonEpisode(record) {
               v-for="opt in [
                 { key: 'all', label: '全部' },
                 { key: 'matched', label: '已解析' },
-                { key: 'excluded', label: '过滤' },
+                { key: 'excluded', label: '已过滤' },
                 { key: 'local', label: '本地已有' }
               ]"
               :key="opt.key"
@@ -251,21 +266,23 @@ function seasonEpisode(record) {
               {{ opt.label }}
             </button>
           </div>
-          <span class="text-[11px] text-slate-500 font-mono tabular-nums">{{ visibleResults.length }} 条</span>
+          <span role="status" class="text-[11px] text-slate-400 font-mono tabular-nums">{{ visibleResults.length }} 条</span>
         </div>
 
         <div class="max-h-[26rem] overflow-y-auto space-y-2 pr-1">
           <div
-            v-if="results.length === 0"
+            v-if="visibleResults.length === 0 && !errorMessage"
             class="rounded-xl border border-slate-800 bg-slate-950/60 p-10 text-center text-xs text-slate-400"
           >
-            在左侧粘贴样本行，或点右上角「填入示例」后点击「开始测试」。
+            <span v-if="running">正在识别样本…</span>
+            <span v-else-if="results.length">没有符合筛选条件的样本，请切换到「全部」。</span>
+            <span v-else>粘贴样本或选择「载入示例」，再点「识别样本」查看每行的解析结果和处理方式。</span>
           </div>
 
           <article
             v-for="item in visibleResults"
             :key="item.line_number"
-            class="rounded-xl border p-3 space-y-2"
+            class="rounded-xl border p-3 space-y-2 [overflow-wrap:anywhere]"
             :class="item.record ? 'border-slate-800 bg-slate-950/70' : 'border-rose-800/50 bg-rose-950/20'"
           >
             <div class="flex items-center justify-between gap-2 flex-wrap">
@@ -283,9 +300,9 @@ function seasonEpisode(record) {
                   已过滤：<span class="font-mono">{{ item.excluded_reason || '规则排除' }}</span>
                 </span>
               </div>
-              <div class="flex items-center gap-1.5 shrink-0">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <span
-                  v-if="item.record?.inferred_media_type === 'tv'"
+                  v-if="hasEpisodeNumber(item.record)"
                   class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono"
                 >
                   {{ seasonEpisode(item.record) }}
@@ -322,7 +339,16 @@ function seasonEpisode(record) {
                   ? 'bg-amber-950 text-amber-300 border border-amber-500/30'
                   : 'bg-sky-950 text-sky-300 border border-sky-500/30'"
               >
-                {{ item.parse_confidence === 1 ? '类型待确认' : item.record.inferred_media_type === 'movie' ? '电影' : '剧集' }} · {{ item.record.inferred_category }}
+                {{ mediaTypeLabel(item) }} · {{ item.record.inferred_category }}
+              </span>
+              <span v-if="item.record.needs_dir_classify" class="px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-200 border border-indigo-500/40">
+                目录形态待定
+              </span>
+              <span v-if="item.record.episodes_unresolved" class="px-1.5 py-0.5 rounded bg-amber-950 text-amber-200 border border-amber-500/40">
+                集号未定安全阀
+              </span>
+              <span v-if="item.record.is_non_film" class="px-1.5 py-0.5 rounded bg-teal-950 text-teal-300 border border-teal-500/40">
+                非影视归档
               </span>
               <span v-if="item.record.tmdb_id" class="px-1.5 py-0.5 rounded bg-sky-950 text-sky-300 border border-sky-500/30">
                 TMDB #{{ item.record.tmdb_id }}
@@ -338,9 +364,15 @@ function seasonEpisode(record) {
               </span>
             </div>
 
-            <div v-if="item.parse_reason" class="text-[11px] text-amber-300 break-words">
-              {{ item.parse_reason }}<span v-if="!item.local_match">，禁止直接绑定</span>
-            </div>
+            <p v-if="item.record?.episodes_unresolved" class="text-xs text-amber-200">
+              同目录的多个文件无法区分集号，系统会避免把它们全部列为第 1 集。
+            </p>
+            <p v-else-if="item.action === 'classify'" class="text-xs text-indigo-200">
+              需要判断该目录属于同一部剧、电影合集还是非影视内容。
+            </p>
+            <p v-else-if="item.parse_reason" class="text-[11px] text-amber-300 break-words">
+              {{ item.parse_reason }}
+            </p>
 
             <div v-if="item.matched_rules?.length" class="flex flex-wrap items-center gap-1">
               <span class="text-[10px] text-slate-500">命中识别词</span>
@@ -353,7 +385,7 @@ function seasonEpisode(record) {
               </span>
             </div>
 
-            <div v-if="item.record" class="text-[10px] font-mono text-slate-500 break-all">{{ item.record.alist_path }}</div>
+            <div v-if="item.record" class="text-[11px] font-mono text-slate-400 break-all">{{ item.record.alist_path }}</div>
           </article>
         </div>
       </div>
@@ -401,13 +433,14 @@ function seasonEpisode(record) {
         <p v-else class="text-xs text-slate-400">本次预演未发现需要变更的条目。</p>
       </div>
 
+      <p v-else-if="dryRunning" role="status" class="text-center text-xs text-slate-400">正在读取索引并对比媒体库…</p>
       <div v-else class="rounded-xl border border-slate-800 bg-slate-950/60 p-10 text-center space-y-2">
         <p class="text-xs text-slate-300">
-          点击右上角「运行全库预演」，系统将读取当前 strm.txt 并按已保存规则模拟对比数据库差异。
+          选择「运行全库预演」，查看当前索引按已保存规则重新解析后与媒体库的差异。
         </p>
-        <p class="text-[11px] text-slate-500 flex items-center justify-center gap-1.5">
+        <p class="text-[11px] text-slate-400 flex items-center justify-center gap-1.5">
           <AlertTriangle class="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-          <span>全程只读不写库、不调用外部 API，适合修改排除目录或识别词后上线前校验。</span>
+          <span>预演会读取索引，不会修改媒体库。</span>
         </p>
       </div>
     </div>

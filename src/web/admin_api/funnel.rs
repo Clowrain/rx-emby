@@ -405,6 +405,9 @@ pub(super) async fn promote_browse_folder_local(
         return Err((StatusCode::NOT_FOUND, "网盘目录叶节点不存在".into()));
     };
 
+    crate::scraper::resolver::ensure_quick_publish_allowed(&mut tx, folder_id)
+        .await.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
     let target_cat = req
         .category
         .as_deref()

@@ -118,7 +118,20 @@ async fn get_item_detail_inner(
         let Some((wid, season, episode, media_type)) = source else {
             return Err((StatusCode::NOT_FOUND, "媒体源不存在或已被屏蔽".into()));
         };
-        ensure_media_accessible(state, user_id, wid).await?;
+        let (_, _, category) = ensure_media_accessible(state, user_id, wid).await?;
+        if category == crate::scraper::browse_tree::BROWSE_CATEGORY {
+            state.spawn_prewarm_media_dirs(wid, Some(season));
+            let (mut items, _) = super::episodes::browse_file_items(
+                state, wid, None, None, Some(source_id), 0, 1,
+            ).await?;
+            let mut item = items.pop().ok_or((StatusCode::NOT_FOUND, "媒体源不存在或已被屏蔽".into()))?;
+            let token = extract_emby_token(headers, q.api_key.as_deref()).unwrap_or_default();
+            let sources = crate::web::emby_api::playback::build_media_sources_for_browse_file(
+                state, &token, &Uuid::new_v4().simple().to_string(), wid, source_id,
+            ).await?;
+            item["MediaSources"] = json!(sources);
+            return Ok(item);
+        }
         let canonical_id = if media_type == "tv" {
             format!("ep_{wid}_{season}_{episode}")
         } else {
@@ -155,7 +168,8 @@ async fn get_item_detail_inner(
 
         let row: Option<WorkDetailRow> = sqlx::query_as(
             r#"
-            SELECT media_type, tmdb_id, title, year, d.overview, rating, poster_path, backdrop_path,
+            SELECT CASE WHEN m.category = '网盘目录' AND m.active_file_count > 1 THEN 'tv'
+                        ELSE m.media_type END AS media_type, tmdb_id, title, year, d.overview, rating, poster_path, backdrop_path,
                    number_of_seasons AS num_seasons,
                    number_of_episodes AS num_episodes,
                    original_title, sort_title

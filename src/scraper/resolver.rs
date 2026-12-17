@@ -296,6 +296,20 @@ async fn bind_folder_to_external_inner(
     Ok(id)
 }
 
+pub(crate) async fn ensure_quick_publish_allowed(
+    conn: &mut sqlx::PgConnection,
+    folder_id: i64,
+) -> Result<()> {
+    let (needs_classify, unresolved): (bool, bool) = sqlx::query_as(
+        "SELECT scrape_state = 'pending_classify' OR
+                (work_id IS NULL AND NOT episodes_unresolved AND parse_reason IS NOT DISTINCT FROM '目录形态待定性'),
+                episodes_unresolved FROM sync_folders WHERE id = $1 FOR UPDATE",
+    ).bind(folder_id).fetch_one(conn).await?;
+    ensure!(!needs_classify, "目录待定性，请先完成定性或手动绑定 TMDB");
+    ensure!(!unresolved, "集号未定，请先解决集号冲突或手动绑定 TMDB");
+    Ok(())
+}
+
 pub async fn convert_folder_to_local_work(state: &AppState, folder_id: i64) -> Result<i64> {
     convert_local_checked(state, folder_id, true, None)
         .await?
@@ -328,6 +342,7 @@ pub(super) async fn convert_local_checked(
     // 关闭自动未命中绕过 TMDB 直接创建正式本地作品的通道，仅允许人工转正调用。
     ensure!(manual, "自动未命中禁止绕过 TMDB 直接创建正式本地作品");
     let mut tx = state.db.begin().await?;
+    ensure_quick_publish_allowed(&mut tx, folder_id).await?;
     let (kind, title, year, category, root_dir, current_hash): (
         String,
         String,

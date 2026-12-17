@@ -1,3 +1,49 @@
+<script>
+const stagingStates = {
+  pending: { label: '待刮削', tone: 'bg-sky-950 text-sky-300 border-sky-500/40' },
+  pending_classify: { label: '待定性', tone: 'bg-indigo-950 text-indigo-200 border-indigo-500/40' },
+  conflict: { label: '校验存疑', tone: 'bg-amber-950 text-amber-300 border-amber-500/40' },
+  failed: { label: '刮削失败', tone: 'bg-rose-950 text-rose-300 border-rose-500/40' },
+  no_match: { label: '未命中', tone: 'bg-orange-950 text-orange-300 border-orange-500/40' },
+  paused: { label: '已暂停', tone: 'bg-slate-800 text-slate-300 border-slate-600' },
+  verified: { label: '已校验', tone: 'bg-emerald-950 text-emerald-300 border-emerald-500/40' },
+  local_verified: { label: '本地已确认', tone: 'bg-teal-950 text-teal-300 border-teal-500/40' }
+}
+
+export function stagingState(key) {
+  return stagingStates[key] || { label: '未知状态', tone: 'bg-slate-800 text-slate-300 border-slate-600' }
+}
+
+export function folderTypeLabel(folder) {
+  if (folder.scrape_state === 'pending_classify') return '类型待确认'
+  if (folder.parse_reason === '非影视合集目录') return '非影视'
+  return folder.media_type === 'movie' ? '电影' : '剧集'
+}
+
+export function quickPublishReason(folder) {
+  if (folder?.scrape_state === 'pending_classify' || (!folder?.work_id && folder?.parse_reason === '目录形态待定性' && !folder.episodes_unresolved)) {
+    return '请先完成目录定性，或手动绑定 TMDB'
+  }
+  if (folder?.episodes_unresolved) return '请先解决集号冲突，或手动绑定 TMDB'
+  return ''
+}
+
+export function episodeNotice(folder) {
+  if (folder.scrape_state === 'local_verified' && folder.is_browse_folder) {
+    return { label: '集号未定 · 已归入网盘目录', text: '按原文件名顺序逐文件展示。' }
+  }
+  if (['verified', 'local_verified'].includes(folder.scrape_state)) {
+    return { label: '集号未定', text: '请核对文件名和当前绑定的作品。' }
+  }
+  return {
+    label: '集号未定 · 禁止直绑海报墙',
+    text: folder.scrape_state === 'no_match'
+      ? '已按未命中策略保留在待处理目录。'
+      : '将按未命中策略归档。'
+  }
+}
+</script>
+
 <template>
   <Teleport to="body">
     <div
@@ -21,10 +67,13 @@
                 ({{ folder.parsed_year }})
               </span>
               <span
-                class="px-2 py-0.5 rounded-md text-[11px] font-medium"
-                :class="stateBadgeClass(folder.scrape_state)"
+                class="px-2 py-0.5 rounded-md text-[11px] font-medium border"
+                :class="currentState.tone"
               >
-                {{ stateLabel(folder.scrape_state) }}
+                {{ currentState.label }}
+              </span>
+              <span v-if="notice" class="px-2 py-0.5 rounded-md text-[11px] font-medium border bg-amber-950 text-amber-200 border-amber-500/40">
+                {{ notice.label }}
               </span>
             </div>
             <p class="text-xs font-mono text-slate-400 break-all mt-1">{{ folder.folder_path }}</p>
@@ -41,17 +90,16 @@
 
         <!-- 状态分栏 -->
         <div class="px-4 sm:px-5 py-2.5 border-b border-slate-800 bg-slate-950/50">
-          <div role="tablist" aria-label="中间表目录状态分栏" class="flex flex-wrap gap-1.5">
+          <div role="group" aria-label="按目录状态筛选" class="flex flex-wrap gap-1.5">
             <button
               v-for="tab in stateTabs"
               :key="tab.key"
               type="button"
-              role="tab"
-              :aria-selected="folder.scrape_state === tab.key || (tab.key === 'all' && !tab.count)"
+              :aria-pressed="activeState === tab.key"
               @click="emit('filter-state', tab.key)"
               class="cursor-pointer px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors flex items-center gap-1.5"
               :class="
-                (tab.key === folder.scrape_state || (tab.key === 'all' && folder.scrape_state === 'all'))
+                activeState === tab.key
                   ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-200'
                   : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
               "
@@ -71,7 +119,7 @@
         <div class="flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] space-y-5">
           <!-- 诊断原因 -->
           <div
-            role="alert"
+            v-if="notice || folder.conflict_reason || ['failed', 'conflict', 'pending_classify'].includes(folder.scrape_state)"
             class="rounded-xl px-4 py-3 border text-xs space-y-1.5"
             :class="
               folder.scrape_state === 'failed'
@@ -80,22 +128,23 @@
             "
           >
             <div class="font-semibold flex items-center justify-between gap-2">
-              <span>{{ folder.scrape_state === 'failed' ? '刮削失败原因' : '校验存疑原因' }}</span>
+              <span>{{ notice ? '集号未定原因' : currentState.label }}</span>
               <span v-if="folder.retry_count > 0" class="font-mono text-[11px] opacity-80">
                 已重试 {{ folder.retry_count }} 次
               </span>
             </div>
-            <p class="leading-relaxed break-words">
-              {{
-                folder.conflict_reason ||
-                  '历史未匹配记录（当时未保存具体报错），点击下方「立即重新刮削」即可采集完整失败原因。'
-              }}
+            <p v-if="notice" class="leading-relaxed">{{ notice.label }}。{{ notice.text }}</p>
+            <p v-else-if="folder.scrape_state === 'pending_classify'" class="leading-relaxed">
+              还需判断该目录属于同一部剧、电影合集还是非影视内容。
+            </p>
+            <p v-else class="leading-relaxed [overflow-wrap:anywhere]">
+              {{ folder.conflict_reason || '未记录具体原因。可选择「立即重新刮削」获取最新结果。' }}
             </p>
             <p
-              v-if="hasS0MultiFiles"
+              v-if="!publishReason && hasS0MultiFiles && folder.hint_tmdb_id && folder.media_type !== 'movie'"
               class="text-[11px] text-amber-300/90 pt-1 border-t border-amber-500/20"
             >
-              排查提示：检测到当前目录包含多个 S0 视频文件，若它们属于同一部电影的不同版本/压制组（而非分集），可直接点击「按电影绑定提示 TMDB」。
+              多个文件被归入第 0 季。如果它们是同一部电影的不同版本，可选择「按电影绑定」。
             </p>
           </div>
 
@@ -104,7 +153,7 @@
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
               <div class="text-[11px] text-slate-400">推断类型</div>
               <div class="font-medium text-white mt-0.5">
-                {{ folder.media_type === 'movie' ? '电影 (movie)' : '剧集 (tv)' }}
+                {{ typeLabel }}
               </div>
             </div>
             <div class="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5">
@@ -137,7 +186,7 @@
 
           <!-- 行内快捷操作 -->
           <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
-            <span class="text-[11px] font-semibold text-slate-300 mr-1">行内处置</span>
+            <span class="text-[11px] font-semibold text-slate-300 mr-1">目录操作</span>
             <button
               type="button"
               @click="emit('open-bind', folder)"
@@ -149,11 +198,12 @@
             <button
               type="button"
               @click="emit('convert-local', folder)"
-              :disabled="busy"
+              :disabled="busy || !!publishReason"
+              :title="publishReason"
               class="cursor-pointer disabled:opacity-50 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-[11px] font-medium flex items-center gap-1.5"
             >
               <Inbox class="w-3 h-3" aria-hidden="true" />
-              <span>转本地</span>
+              <span>转本地作品</span>
             </button>
             <button
               type="button"
@@ -161,7 +211,7 @@
               class="cursor-pointer px-2.5 py-1.5 rounded-lg bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/60 text-rose-300 text-[11px] font-medium flex items-center gap-1.5"
             >
               <Ban class="w-3 h-3" aria-hidden="true" />
-              <span>一键排除目录</span>
+              <span>排除上级目录</span>
             </button>
           </div>
 
@@ -182,12 +232,13 @@
               </span>
               <button
                 type="button"
-                :disabled="busy"
+                :disabled="busy || !!publishReason"
+                :title="publishReason"
                 @click="emit('batch-convert-local', [folder.id])"
                 class="cursor-pointer disabled:opacity-50 ml-auto px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center gap-1.5"
               >
                 <Inbox class="w-3 h-3" aria-hidden="true" />
-                <span>批量转本地作品</span>
+                <span>将整个目录转为本地作品</span>
               </button>
             </div>
 
@@ -237,7 +288,7 @@
                   <label :for="`file-select-${file.id}`" class="text-xs font-medium text-slate-100 break-all flex-1 cursor-pointer">
                     {{ file.file_name }}
                   </label>
-                  <span class="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-sky-300 shrink-0">
+                  <span v-if="!notice" class="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-sky-300 shrink-0">
                     S{{ String(file.season_number).padStart(2, '0') }}E{{ String(file.episode_number).padStart(2, '0') }}
                   </span>
                 </div>
@@ -267,7 +318,8 @@
             v-if="folder.hint_tmdb_id"
             type="button"
             @click="emit('accept-hint', folder)"
-            :disabled="busy"
+            :disabled="busy || !!publishReason"
+            :title="publishReason"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <CheckCircle2 class="w-3.5 h-3.5" aria-hidden="true" />
@@ -278,7 +330,8 @@
             v-if="folder.hint_tmdb_id && folder.media_type !== 'movie'"
             type="button"
             @click="emit('accept-hint-movie', folder)"
-            :disabled="busy"
+            :disabled="busy || !!publishReason"
+            :title="publishReason"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Film class="w-3.5 h-3.5" aria-hidden="true" />
@@ -292,13 +345,14 @@
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Sparkles class="w-3.5 h-3.5" :class="{ 'animate-spin': busy }" aria-hidden="true" />
-            <span>立即重新刮削</span>
+            <span>{{ folder.scrape_state === 'pending_classify' ? '重新触发定性' : '立即重新刮削' }}</span>
           </button>
 
           <button
             type="button"
             @click="emit('publish-without-tmdb', folder)"
-            :disabled="busy"
+            :disabled="busy || !!publishReason"
+            :title="publishReason"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Send class="w-3.5 h-3.5" aria-hidden="true" />
@@ -356,15 +410,24 @@ const allSelected = computed(
   () => props.files.length > 0 && props.files.every(f => selectedIds.value.has(f.id))
 )
 
+const typeLabel = computed(() => folderTypeLabel(props.folder))
+const currentState = computed(() => stagingState(props.folder?.scrape_state))
+const activeState = computed(() => {
+  const state = props.folder?.scrape_state
+  return state === 'pending_classify' ? 'pending' : state
+})
+const publishReason = computed(() => quickPublishReason(props.folder))
+const notice = computed(() => props.folder?.episodes_unresolved ? episodeNotice(props.folder) : null)
+
 const stateTabs = computed(() => {
   const counts = props.stateCounts || {}
   const total = Object.values(counts).reduce((sum, v) => sum + Number(v || 0), 0)
   return [
     { key: 'all', label: '全部', icon: Layers, badge: total || null },
-    { key: 'pending', label: '待刮削', icon: Clock, badge: counts.pending ?? null },
-    { key: 'conflict', label: '存疑', icon: ShieldAlert, badge: counts.conflict ?? null },
-    { key: 'failed', label: '失败', icon: AlertTriangle, badge: counts.failed ?? null },
-    { key: 'no_match', label: '未命中', icon: XCircle, badge: counts.no_match ?? null }
+    { key: 'pending', label: '待刮削及待定性', icon: Clock, badge: counts.pending ?? null },
+    { key: 'conflict', label: stagingState('conflict').label, icon: ShieldAlert, badge: counts.conflict ?? null },
+    { key: 'failed', label: stagingState('failed').label, icon: AlertTriangle, badge: counts.failed ?? null },
+    { key: 'no_match', label: stagingState('no_match').label, icon: XCircle, badge: counts.no_match ?? null }
   ]
 })
 
@@ -388,36 +451,6 @@ function toggleFile(id, checked) {
 
 function toggleAll(checked) {
   selectedIds.value = checked ? new Set(props.files.map(f => f.id)) : new Set()
-}
-
-function stateLabel(state) {
-  switch (state) {
-    case 'conflict':
-      return '校验存疑'
-    case 'failed':
-      return '未匹配'
-    case 'pending':
-      return '待刮削'
-    case 'paused':
-      return '暂停刮削'
-    case 'no_match':
-      return '未命中'
-    case 'verified':
-      return '已校验'
-    case 'local_verified':
-      return '本地校验'
-    default:
-      return state || '未知'
-  }
-}
-
-function stateBadgeClass(state) {
-  if (state === 'conflict') return 'bg-amber-950 text-amber-300 border border-amber-500/40'
-  if (state === 'failed' || state === 'no_match') return 'bg-rose-950 text-rose-300 border border-rose-500/40'
-  if (state === 'verified' || state === 'local_verified') {
-    return 'bg-emerald-950 text-emerald-300 border border-emerald-500/40'
-  }
-  return 'bg-slate-800 text-slate-300'
 }
 
 function tmdbUrl(folder) {

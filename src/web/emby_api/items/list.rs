@@ -1054,7 +1054,7 @@ async fn list_browse_nodes_emby(
                         .get(&wid)
                         .cloned()
                         .unwrap_or_else(|| ("movie".to_string(), node.name.clone(), None));
-                    let is_tv = media_type == "tv";
+                    let is_tv = media_type == "tv" || node.file_count > 1;
                     let mut obj = json!({
                         "Id": format!("work_{wid}"),
                         "Name": title,

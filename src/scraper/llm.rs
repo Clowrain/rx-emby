@@ -907,12 +907,13 @@ fn shape_samples(names: &[String]) -> Vec<&str> {
     samples
 }
 
-async fn classify_pending_directories(state: &AppState, limit: usize) -> Result<Option<LlmBatchReport>> {
+async fn classify_pending_directories(state: &AppState, limit: usize, requested: &[i64]) -> Result<Option<LlmBatchReport>> {
     let sql = format!(
         "SELECT f.id, f.root_dir, COALESCE(NULLIF(f.content_hash, 0), files.hash) AS fingerprint, files.names
          FROM (SELECT id, root_dir, content_hash FROM sync_folders
                WHERE scrape_state='pending_classify' AND NOT is_ignored AND NOT is_locked
                  AND work_id IS NULL AND (next_retry_at IS NULL OR next_retry_at <= NOW())
+                 AND (cardinality($2::bigint[]) = 0 OR id = ANY($2))
                ORDER BY scrape_priority, id DESC LIMIT $1) f
          CROSS JOIN LATERAL (
              SELECT {LIVE_FILES_FINGERPRINT_EXPR} AS hash,
@@ -920,7 +921,7 @@ async fn classify_pending_directories(state: &AppState, limit: usize) -> Result<
              FROM sync_files sf WHERE sf.folder_id=f.id
          ) files"
     );
-    let rows: Vec<ShapeFolder> = sqlx::query_as(&sql).bind(limit as i64).fetch_all(&state.db).await?;
+    let rows: Vec<ShapeFolder> = sqlx::query_as(&sql).bind(limit as i64).bind(requested).fetch_all(&state.db).await?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -1242,8 +1243,19 @@ pub async fn run_llm_batch_once(
         });
     }
     if enforce_throttle {
-        if let Some(report) = classify_pending_directories(state, batch_size).await? {
+        let requested: Vec<_> = {
+            let mut queue = state.scraper.runtime.priority_classifications.lock().unwrap_or_else(|e| e.into_inner());
+            let count = queue.len().min(batch_size);
+            queue.drain(..count).collect()
+        };
+        if let Some(report) = classify_pending_directories(state, batch_size, &requested).await? {
             return Ok(report);
+        }
+        if !requested.is_empty() {
+            return Ok(LlmBatchReport {
+                processed: 0, eligible_requeued: 0, ineligible_routed: 0,
+                skipped_reason: Some("指定目录已不再待定性".into()),
+            });
         }
     }
     let rows = load_uncached_no_match_folders(&state.db, batch_size).await?;

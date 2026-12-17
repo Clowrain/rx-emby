@@ -25,7 +25,7 @@
       <div
         v-for="c in filteredConfigs"
         :key="c.config_key"
-        class="bg-slate-950/70 p-4 rounded-xl border border-slate-800/90 flex flex-col justify-between space-y-3"
+        class="min-w-0 [overflow-wrap:anywhere] bg-slate-950/70 p-4 rounded-xl border border-slate-800/90 flex flex-col justify-between space-y-3"
         :class="{ 'md:col-span-2': isMultilineConfig(c) }"
       >
         <div class="space-y-1">
@@ -52,6 +52,7 @@
               :id="`cfg-${c.config_key}`"
               type="button"
               role="switch"
+              :aria-label="friendlyLabel(c.config_key)"
               :aria-checked="c.config_value === 'true'"
               :aria-describedby="`desc-${c.config_key}`"
               @click="c.config_value = c.config_value === 'true' ? 'false' : 'true'"
@@ -83,13 +84,13 @@
           <button
             type="button"
             :disabled="revealingKeys[c.config_key]"
-            :aria-label="`${revealedKeys[c.config_key] ? '隐藏' : '显示'} ${friendlyLabel(c.config_key)}`"
+            :aria-label="`${revealLabel(c.config_key)} ${friendlyLabel(c.config_key)}`"
             @click="toggleReveal(c)"
             class="cursor-pointer disabled:opacity-50 absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-slate-400 hover:text-slate-200 px-1.5 py-0.5 rounded flex items-center gap-1"
           >
             <EyeOff v-if="revealedKeys[c.config_key]" class="w-3.5 h-3.5" aria-hidden="true" />
             <Eye v-else class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{{ revealingKeys[c.config_key] ? '读取中' : revealedKeys[c.config_key] ? '隐藏' : '显示' }}</span>
+            <span>{{ revealLabel(c.config_key) }}</span>
           </button>
         </div>
 
@@ -100,6 +101,9 @@
             :aria-describedby="`desc-${c.config_key}`"
             class="w-full bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl px-3.5 py-2 text-xs text-slate-100 cursor-pointer"
           >
+            <option v-if="c.config_key === 'scraper.no_match_policy' && c.config_value === 'auto_local'" value="auto_local" disabled>
+              转入网盘目录（旧配置）
+            </option>
             <option
               v-for="opt in selectOptions(c)"
               :key="opt.value"
@@ -145,7 +149,6 @@ import { adminApi } from '../api/admin'
 import { useToast } from '../composables/useToast'
 import {
   SPECIAL_MODE_OPTIONS,
-  NO_MATCH_POLICY_OPTIONS,
   LLM_REASONING_EFFORT_OPTIONS,
   RECOGNITION_WORD_EXAMPLE
 } from '../utils/recognizerWords'
@@ -165,6 +168,11 @@ const saving = ref(false)
 const configs = ref([])
 const revealedKeys = reactive({})
 const revealingKeys = reactive({})
+
+function revealLabel(key) {
+  if (revealingKeys[key]) return '读取中'
+  return revealedKeys[key] ? '隐藏' : '显示'
+}
 
 async function toggleReveal(c) {
   const key = c.config_key
@@ -188,6 +196,11 @@ async function toggleReveal(c) {
   }
 }
 
+const NO_MATCH_POLICY_OPTIONS = [
+  { value: 'browse_folder', label: '转入网盘目录' },
+  { value: 'archive', label: '保留在待处理目录' }
+]
+
 const labelMap = {
   'alist.base_url': '小雅 / AList 服务地址',
   'alist.username': 'AList 登录用户名',
@@ -208,7 +221,7 @@ const labelMap = {
   'sync.path_include_prefixes': '同步包含目录前缀（白名单，每行一个）',
   'sync.path_exclude_prefixes': '同步排除目录前缀（黑名单，每行一个）',
   'sync.filename_exclude_patterns': '末级文件名排除规则（每行一个）',
-  'sync.ignore_left_path': '忽略左侧路径提示，仅按右侧路径识别',
+  'sync.ignore_left_path': '仅按右侧物理播放路径识别',
   'sync.custom_recognition_words': '自定义识别词（MoviePilot 规则，每行一条）',
   'sync.special_mode': '特别篇处理方式',
   'sync.max_lines_limit': '单次最大解析行数限制（0 为不限）',
@@ -216,17 +229,17 @@ const labelMap = {
   'scraper.enable_douban_fallback': '启用豆瓣后备识别',
   'scraper.douban_cookie': '豆瓣 Cookie（人工绑定与搜索用）',
   'scraper.douban_min_interval_ms': '豆瓣最小请求间隔（毫秒）',
-  'scraper.no_match_policy': 'TMDB 未命中处理策略',
-  'scraper.auto_local_categories': '允许自动创建本地作品的分类',
-  'scraper.enable_catalog_reverse_match': '启用离线权威词典反向匹配（Tier 2）',
+  'scraper.no_match_policy': '未命中处理方式',
+  'scraper.auto_local_categories': '旧版自动转本地分类（已停用）',
+  'scraper.enable_catalog_reverse_match': '启用离线片名词典匹配',
   'scraper.catalog_auto_sync': '自动下载并更新预构建词典包',
   'scraper.catalog_download_url': '预构建离线词典包下载地址',
-  'scraper.llm_enabled': '启用 LLM 长尾批量兜底（Tier 3）',
+  'scraper.llm_enabled': '启用 LLM 目录定性与路径清洗',
   'scraper.llm_api_base_url': 'LLM API 基础地址（OpenAI / CPAMC /v1）',
   'scraper.llm_api_key': 'LLM API 密钥',
-  'scraper.llm_model': 'LLM 模型名称（如 gpt-6-luna / gpt-5-mini）',
+  'scraper.llm_model': 'LLM 模型名称',
   'scraper.llm_reasoning_effort': 'LLM 思考强度（reasoning_effort）',
-  'scraper.llm_batch_size': 'LLM 单批处理目录数（10~100）',
+  'scraper.llm_batch_size': 'LLM 每批目录数（10 至 100）',
   'scraper.llm_min_interval_sec': 'LLM 批量调用冷却间隔（秒）',
   'scraper.llm_daily_limit': 'LLM 每日处理目录上限（0 为不限）',
   'image_cache.disk_cache_enabled': '海报与剧照本地磁盘缓存',
@@ -248,15 +261,15 @@ const descMap = {
   'tmdb.api_base_url': '默认 https://api.themoviedb.org/3，可替换为自建反代地址',
   'tmdb.image_base_url': '默认 https://image.tmdb.org/t/p，用于回源下载海报与剧照',
   'tmdb.rate_limit_per_sec': '限制每秒向 TMDB 发起的请求次数，建议保持在 8~20 之间以防触发限流',
-  'scraper.auto_background': '开启后将在后台持续刮削待处理影视；关闭后仅在点开条目或手动点击时按需刮削',
+  'scraper.auto_background': '开启后，系统会在后台处理待刮削目录。待定性目录需先判断目录类型。',
   'sync.strm_txt_source': '支持本地 .txt/.zip 路径或远程 HTTP(S) 压缩包地址（如 GitHub strm.zip）',
   'sync.sync_interval_sec': '后台自动检查并同步 strm.txt 变更的时间间隔（例如 3600 表示每小时一次）',
   'sync.parse_concurrency': '解析路径与计算哈希的并发工作线程数，建议与 CPU 核心数相当',
   'sync.db_batch_size': '每次批量写入数据库的记录条数，默认 2000~5000 即可兼顾速度与内存占用',
-  'sync.path_include_prefixes': '右侧 AList 逻辑路径白名单：仅识别命中这些前缀的目录，留空表示全收（每行一个，如 /电影）',
-  'sync.path_exclude_prefixes': '右侧 AList 逻辑路径黑名单：命中任意前缀（含其子目录）的条目会被直接跳过，每行一个。也可在「资源目录透视」中一键排除',
+  'sync.path_include_prefixes': '只同步右侧播放路径以指定前缀开头的目录。留空表示不限目录。',
+  'sync.path_exclude_prefixes': '跳过右侧播放路径以指定前缀开头的目录及其子目录。也可在「资源透视」中排除目录。',
   'sync.filename_exclude_patterns': '针对视频文件名（末级）的排除规则，命中即跳过，每行一条子串或文件名',
-  'sync.ignore_left_path': '开启后无视左侧（网盘分享侧）路径提示，完全依据右侧 AList 路径解析片名与季集',
+  'sync.ignore_left_path': '默认开启。只用 strm.txt 中 # 右侧的物理播放路径识别片名和季集，忽略左侧路径提示。',
   'sync.custom_recognition_words': '按 MoviePilot 语法逐行自定义识别词，用于修正片名、合并版本或做集数偏移；保存后沙盒与正式同步同时生效',
   'sync.special_mode': '识别到特别篇（SP / S00 / 特典）时，归入 Season 0 保留，或直接过滤不入库',
   'sync.max_lines_limit': '设为 0 表示全量读取；调试时可设为较小数值（如 5000）以加快测试速度',
@@ -264,19 +277,19 @@ const descMap = {
   'scraper.enable_douban_fallback': 'TMDB 未命中时回退豆瓣检索，建议配合下方豆瓣 Cookie 提升成功率',
   'scraper.douban_cookie': '搜索或绑定豆瓣条目所需的登录 Cookie，未填写时豆瓣检索可能被风控拦截',
   'scraper.douban_min_interval_ms': '两次豆瓣请求之间的最小间隔，避免触发频率限制，建议 800~2000',
-  'scraper.no_match_policy': '全库刮削仍未命中 TMDB 时：保留在中间表、直接混入分类海报墙，或归入独立「网盘目录」树原样可播（推荐 browse_folder）',
-  'scraper.auto_local_categories': '允许「自动转本地作品」的分类列表（逗号分隔，如 纪录片,综艺），留空表示不自动转换',
-  'scraper.enable_catalog_reverse_match': '针对脏目录名先用 PostgreSQL 离线 IMDb/TMDB 权威片名词典反向提取，零应用内存占用，大幅减少无效 TMDB 请求',
+  'scraper.no_match_policy': '未命中时，默认转入网盘目录，按原文件名顺序逐文件展示。也可保留在待处理目录，手动绑定作品。系统不会自动创建海报墙作品。',
+  'scraper.auto_local_categories': '此配置已停用。未命中的目录统一按「未命中处理方式」处理。',
+  'scraper.enable_catalog_reverse_match': '从目录名中提取片名，与本地 IMDb 和 TMDB 词典比对，减少无效检索。',
   'scraper.catalog_auto_sync': '开启后，首次启动空库或距上次更新满 30 天时自动静默下载 GitHub Releases 预构建精简词典包（支持 ETag 304 跳过）',
   'scraper.catalog_download_url': '预构建精简词典包 URL（支持 .tsv.gz / .zip / .tsv）；网络受限时可加 gh-proxy 加速前缀或配合上方 TMDB 代理地址使用',
-  'scraper.llm_enabled': '仅对 Tier 1 + Tier 2 仍未命中的长尾目录启用紧凑 TSV 批量语义解析；LLM 永不直接绑定 ID，且结果永久缓存',
+  'scraper.llm_enabled': 'LLM 将待定目录分为单部剧集、电影合集或非影视内容。清洗路径时只提取已有信息，不猜外文片名。清洗结果须经 TMDB 核验后才能绑定作品。',
   'scraper.llm_api_base_url': 'OpenAI 兼容接口根地址（例如 http://192.168.1.10:8317/v1），保存后可在「漏斗与网盘目录」拉取可用模型并 10 条试跑',
   'scraper.llm_api_key': '对应网关（如 CPAMC）的 Bearer API Key',
-  'scraper.llm_model': '用于长尾清洗的模型 ID，例如 gpt-6-luna 或 gpt-5-mini；也可在「漏斗与网盘目录」面板点选一键应用',
+  'scraper.llm_model': '填写模型 ID，也可在「漏斗与网盘目录」中选择模型。',
   'scraper.llm_reasoning_effort': '仅在模型支持 reasoning_effort 时下发，留空则不传该字段，兼容各类代理与非思考模型',
-  'scraper.llm_batch_size': '单次请求合并处理的目录数（推荐 60），在保护 ChatGPT Plus 额度的同时降低单条 Token 开销',
-  'scraper.llm_min_interval_sec': '后台连续两次 LLM 批处理之间的最小间隔秒数（默认 30 秒），避免打满日常对话额度',
-  'scraper.llm_daily_limit': '每日最多交给 LLM 清洗的目录总数（默认 800），达到上限后自动暂停至次日 UTC 0 点恢复',
+  'scraper.llm_batch_size': '一次请求最多处理的目录数，默认 60 个。',
+  'scraper.llm_min_interval_sec': '两次批量请求之间至少等待的秒数，默认 30 秒。',
+  'scraper.llm_daily_limit': '每天最多交给 LLM 处理的目录数，默认 800 个。达到上限后暂停，次日 UTC 00:00 恢复。',
   'image_cache.disk_cache_enabled': '开启后将拉取的 TMDB 海报与剧照落盘保存，配合 24 MB 轻量内存热缓存实现秒开与低内存常驻；关闭后不写磁盘，内存淘汰后需实时回源 TMDB',
   'image_cache.cache_dir': '海报与剧照在本地磁盘上的存储目录路径',
   'image_cache.max_size_mb': '本地图片缓存允许占用的最大磁盘空间（MB）',

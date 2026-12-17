@@ -6,7 +6,7 @@
       role="alert"
       class="rx-card px-4 py-2.5 border-[var(--rx-danger-border)] flex flex-wrap items-center justify-between gap-2 text-xs"
     >
-      <span class="rx-danger-text font-medium">刷新总览数据失败：{{ error }}</span>
+      <span class="rx-danger-text font-medium [overflow-wrap:anywhere]">刷新总览数据失败：{{ error }}</span>
       <button type="button" @click="$emit('refresh')" class="rx-btn rx-btn-soft px-3 py-1 text-[11px]">
         重试
       </button>
@@ -79,12 +79,12 @@
       <!-- KPI 2: TMDB 刮削 -->
       <button
         type="button"
-        @click="$emit('navigate', (overview?.media?.failed_count || 0) > 0 ? { tab: 'poster', status: '2' } : { tab: 'poster', status: '1' })"
+        @click="$emit('navigate', { tab: 'poster', status: scrapeTarget })"
         class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
       >
         <div class="flex items-center justify-between gap-2 w-full">
           <span class="text-xs font-semibold rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors">
-            TMDB 刮削
+            目录校验进度
           </span>
           <span class="w-8 h-8 rounded-[10px] bg-[var(--rx-signal-soft)] border border-[var(--rx-signal-border)] rx-signal-text flex items-center justify-center shrink-0">
             <CheckCircle2 class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
@@ -98,15 +98,15 @@
             <div class="rx-progress-fill h-full transition-all duration-500" :style="{ width: `${scrapeRate}%` }"></div>
           </div>
         </div>
-        <div class="text-xs rx-ink-3 flex items-center justify-between gap-2 w-full">
-          <span class="truncate">已匹配 {{ formatNum(overview?.media?.verified_folders_count ?? overview?.media?.scraped_count) }}</span>
+        <div class="text-xs rx-ink-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 w-full">
+          <span>已校验 {{ formatNum(overview?.media?.verified_folders_count ?? overview?.media?.scraped_count) }}</span>
           <span
             v-if="(overview?.media?.failed_count || 0) > 0"
             class="rx-danger-text font-medium shrink-0"
           >
-            未匹配 {{ formatNum(overview?.media?.failed_count) }}
+            刮削失败 {{ formatNum(overview?.media?.failed_count) }}
           </span>
-          <span v-else class="shrink-0">待刮削 {{ formatNum(overview?.media?.pending_count) }}</span>
+          <span>待处理 {{ formatNum(overview?.media?.pending_count) }}（含待定性）</span>
         </div>
       </button>
 
@@ -298,16 +298,14 @@
               <span class="text-xs sm:text-sm font-bold text-white drop-shadow-xs truncate">
                 {{ v.name }}
               </span>
-              <span
-                class="w-2 h-2 rounded-full shrink-0"
-                :class="v.is_enabled ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]' : 'bg-slate-400'"
-                :title="v.is_enabled ? '已在客户端首页挂载' : '已停用'"
-              ></span>
+              <span class="shrink-0 text-[11px] text-white">
+                {{ v.is_enabled ? '已启用' : '已停用' }}
+              </span>
             </div>
           </button>
         </div>
         <div v-else class="py-8 text-center text-xs rx-ink-3">
-          尚未配置智能视图，点击右上角「管理视图」即可创建
+          尚无智能视图。选择「管理视图」即可创建。
         </div>
       </div>
     </div>
@@ -372,7 +370,7 @@
       </div>
 
       <div v-else class="py-8 text-center text-xs rx-ink-3">
-        暂无已入库影视，请先执行一次媒体库同步
+        暂无入库作品。选择「立即增量同步」读取索引，已入库的作品会显示在这里。
       </div>
     </div>
 
@@ -459,7 +457,7 @@
               class="rx-btn rx-btn-primary px-3 py-1 text-[11px] rounded-full"
             >
               <Zap class="w-3 h-3" :class="{ 'animate-pulse': syncing }" aria-hidden="true" />
-              <span>{{ syncing ? '同步中…' : '立即同步' }}</span>
+              <span>{{ syncing ? '同步中…' : '立即增量同步' }}</span>
             </button>
             <button
               type="button"
@@ -501,13 +499,7 @@
               <div class="flex items-center gap-2.5 min-w-0">
                 <span
                   class="w-7 h-7 rounded-full border flex items-center justify-center shrink-0"
-                  :class="
-                    log.status === 'success'
-                      ? 'bg-[var(--rx-signal-soft)] border-[var(--rx-signal-border)] rx-signal-text'
-                      : log.status === 'running'
-                        ? 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary-border)] rx-primary-text'
-                        : 'bg-[var(--rx-danger-soft)] border-[var(--rx-danger-border)] rx-danger-text'
-                  "
+                  :class="syncStatusClass(log.status)"
                 >
                   <CheckCircle2 v-if="log.status === 'success'" class="w-3.5 h-3.5" aria-hidden="true" />
                   <RefreshCw v-else-if="log.status === 'running'" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -534,7 +526,7 @@
             </div>
           </div>
           <div v-else class="py-10 text-center text-xs rx-ink-3">
-            尚无同步记录
+            尚无同步记录。选择「立即增量同步」开始首次同步。
           </div>
         </div>
       </div>
@@ -732,6 +724,10 @@ const uptimeText = computed(() => {
   return `${Math.max(1, mins)} 分钟`
 })
 
+const scrapeTarget = computed(() => {
+  return props.overview?.media?.failed_count > 0 ? '2' : '1'
+})
+
 const scrapeRate = computed(() => {
   const m = props.overview?.media
   if (!m) return 0
@@ -791,8 +787,14 @@ function formatShortTime(ts) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+function syncStatusClass(status) {
+  if (status === 'success') return 'bg-[var(--rx-signal-soft)] border-[var(--rx-signal-border)] rx-signal-text'
+  if (status === 'running') return 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary-border)] rx-primary-text'
+  return 'bg-[var(--rx-danger-soft)] border-[var(--rx-danger-border)] rx-danger-text'
+}
+
 function syncStatusText(status) {
-  return { success: '成功', running: '同步中', failed: '失败' }[status] || status
+  return { success: '已完成', running: '同步中', failed: '同步失败' }[status] || '未知状态'
 }
 
 async function handleQuickSync() {
