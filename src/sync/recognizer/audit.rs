@@ -389,6 +389,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         dedup_ms,
         t0.elapsed().as_millis()
     );
+    let pending = records.iter().filter(|r| r.needs_dir_classify).map(|r| &r.root_dir).collect::<HashSet<_>>();
+    let unresolved = records.iter().filter(|r| r.episodes_unresolved).map(|r| &r.root_dir).collect::<HashSet<_>>();
+    println!("pending_classify: {} | episodes_unresolved: {}", pending.len(), unresolved.len());
     println!("排除统计: {:?}", excluded);
     println!("\n分类分布:");
     for ((cat, mt), (files, dirs)) in &cat_stats {

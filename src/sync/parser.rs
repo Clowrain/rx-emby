@@ -27,6 +27,15 @@ pub struct ParsedStrmRecord {
     pub clean_title: String,
     /// 识别出的年份
     pub year: Option<i32>,
+    /// 目录年份不能作为同级文件各自具有发行年的证据。
+    #[serde(skip)]
+    pub file_year: Option<i32>,
+    #[serde(skip)]
+    pub needs_dir_classify: bool,
+    #[serde(skip)]
+    pub episodes_unresolved: bool,
+    #[serde(skip)]
+    pub is_non_film: bool,
     pub en_title: Option<String>,
     pub imdb_id: Option<String>,
     pub air_date: Option<String>,

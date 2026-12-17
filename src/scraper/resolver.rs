@@ -396,7 +396,60 @@ pub(super) async fn convert_browse_folder_checked(
     folder_id: i64,
     expected_effective_hash: Option<i64>,
 ) -> Result<Option<i64>> {
-    let mut tx = state.db.begin().await?;
+    convert_browse_in_tx(state, state.db.begin().await?, folder_id, expected_effective_hash).await
+}
+
+pub(super) async fn route_tier4(
+    state: &AppState,
+    mut tx: Transaction<'_, Postgres>,
+    folder_id: i64,
+    effective_hash: i64,
+) -> Result<()> {
+    if super::browse_unmatched(&state.config.load().scraper_no_match_policy, 1) {
+        convert_browse_in_tx(state, tx, folder_id, Some(effective_hash)).await?;
+        return Ok(());
+    }
+    let locked: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT work_id, content_hash FROM sync_folders
+         WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed','conflict')
+         FOR UPDATE",
+    )
+    .bind(folder_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((previous_work, current_hash)) = locked else {
+        tx.rollback().await?;
+        return Ok(());
+    };
+    let live_hash = super::llm::effective_folder_fingerprint(&mut *tx, folder_id, current_hash).await?;
+    if live_hash != effective_hash {
+        tx.rollback().await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',match_tier=0,conflict_reason=NULL,conflict_kind=0,
+         retry_count=0,next_retry_at=NULL,updated_at=NOW()
+         WHERE id=$1",
+    )
+    .bind(folder_id)
+    .execute(&mut *tx)
+    .await?;
+    let browse_removed = browse_tree::remove_browse_leaf(&mut tx, folder_id).await?;
+    refresh_work_counts(&mut tx, &[previous_work]).await?;
+    tx.commit().await?;
+    if browse_removed {
+        state.caches.browse_node_cache.invalidate_all();
+    }
+    super::invalidate_admin_stats(state);
+    Ok(())
+}
+
+async fn convert_browse_in_tx(
+    state: &AppState,
+    mut tx: Transaction<'_, Postgres>,
+    folder_id: i64,
+    expected_effective_hash: Option<i64>,
+) -> Result<Option<i64>> {
     let (kind, raw_name, clean_title, year, root_dir, file_count, current_hash): (
         String,
         String,

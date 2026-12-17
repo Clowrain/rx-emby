@@ -118,6 +118,25 @@ pub struct TmdbExtraMetadata {
     pub watch_providers: Vec<TmdbWatchProviderEntry>,
     pub certifications: Vec<TmdbCertificationEntry>,
     pub release_stages: Vec<TmdbReleaseDateEntry>,
+    #[serde(skip_serializing, deserialize_with = "read_alternative_titles")]
+    pub alternative_titles: Vec<String>,
+    #[serde(skip_serializing)]
+    seasons: Vec<SeasonSummary>,
+}
+
+fn read_alternative_titles<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(["titles", "results"].into_iter()
+        .flat_map(|key| value[key].as_array().into_iter().flatten())
+        .filter_map(|item| item["title"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned).collect())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SeasonSummary {
+    season_number: i32,
+    air_date: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -429,9 +448,9 @@ impl AppState {
         let cfg = self.config.load();
         let client = self.tmdb_client.load();
         let append = if media_type == "movie" {
-            "keywords,credits,watch/providers,release_dates"
+            "keywords,credits,watch/providers,release_dates,alternative_titles"
         } else {
-            "keywords,aggregate_credits,watch/providers,content_ratings"
+            "keywords,aggregate_credits,watch/providers,content_ratings,alternative_titles"
         };
         let url = format!(
             "{}/{}/{}?api_key={}&language=zh-CN&append_to_response={}",
@@ -608,6 +627,33 @@ impl AppState {
             .ok_or_else(|| anyhow!("TMDB 未搜索到匹配条目: {}", query))?;
 
         self.fetch_tmdb_by_id(best.id, &best.media_type).await
+    }
+
+    pub(super) async fn verify_episode_dates(
+        &self, meta: &ScrapedMetadata, dates: &HashSet<String>,
+    ) -> Result<bool> {
+        // 播出季可能跨年。按每个样本日期向前找最近的开季日，不能用年份推算季号。
+        let mut seasons = HashSet::new();
+        for date in dates {
+            let start = meta.extra.seasons.iter().filter(|s| s.season_number > 0)
+                .filter_map(|s| s.air_date.as_deref())
+                .filter(|d| !d.is_empty() && *d <= date.as_str()).max();
+            if let Some(start) = start {
+                seasons.extend(meta.extra.seasons.iter()
+                    .filter(|s| s.season_number > 0 && s.air_date.as_deref() == Some(start))
+                    .map(|s| s.season_number));
+            }
+        }
+        let mut matched = HashSet::new();
+        for season in seasons {
+            let Some(detail) = self.fetch_tmdb_season(meta.tmdb_id, season).await? else { continue };
+            for date in detail.episodes.into_iter().filter_map(|ep| ep.air_date) {
+                if dates.contains(&date) && matched.insert(date) && matched.len() >= 2 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// 拉取电视剧某季及其下全部单集的元数据（`GET /tv/{tmdb_id}/season/{season_number}`）

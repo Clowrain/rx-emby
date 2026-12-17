@@ -6,7 +6,15 @@ pub(crate) mod mojibake;
 mod tests;
 mod tokens;
 pub(crate) use tokens::{has_explicit_episode_token, title_key};
-mod words;
+pub(crate) mod words {
+    pub(crate) use super::super::{apply, compile, Word};
+}
+pub(crate) use context::apply_dir_shape_to_records;
+
+pub(crate) fn dir_shape_cache_key(physical_dir: &str) -> String {
+    let path = physical_dir.trim().split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+    format!("dir_shape:{:016x}", xxh3_64(path.as_bytes()))
+}
 
 use super::parser::{self, ParsedStrmRecord};
 use serde::{Deserialize, Serialize};
@@ -29,7 +37,7 @@ impl Default for RecognizerOptions {
             path_include_prefixes: String::new(),
             path_exclude_prefixes: String::new(),
             filename_exclude_patterns: "sample,trailer,preview,ncop,nced,menu".into(),
-            ignore_left_path: false,
+            ignore_left_path: true,
             custom_recognition_words: String::new(),
             special_mode: "season0".into(),
         }
@@ -94,7 +102,7 @@ const BARE_EPISODE_NEEDS_CONTEXT: &str = "纯数字文件名缺少季集目录�
 
 pub(super) struct Recognizer {
     filters: filter::Filters,
-    words: Vec<words::Word>,
+    pub(super) words: Vec<words::Word>,
     ignore_left: bool,
     filter_specials: bool,
 }
@@ -130,9 +138,10 @@ impl Recognizer {
         if line.is_empty() || line.starts_with('#') {
             return Err("empty_or_comment");
         }
-        let (left, right) = line
+        let (index, right) = line
             .split_once('#')
             .map_or(("", line), |(l, r)| (l.trim(), r.trim()));
+        let left = if self.ignore_left { "" } else { index };
         let right_no_query = right.split('?').next().unwrap_or(right).trim();
         if right_no_query.ends_with('/') {
             return Err("invalid_path");
@@ -155,7 +164,7 @@ impl Recognizer {
 
         let repaired_stem = mojibake::repair_segment(stem);
         let (name, file_offset) = words::apply(&self.words, &repaired_stem, hits);
-        let file = tokens::scan(&name);
+        let file = tokens::scan_file(&name);
         let mut root = parent;
         let mut leaf = std::borrow::Cow::Borrowed("");
         let mut folder = tokens::scan("");
@@ -196,9 +205,6 @@ impl Recognizer {
             {
                 id_root.get_or_insert(root);
             }
-            let is_pure_year_dir = repaired_seg.len() == 4
-                && repaired_seg.bytes().all(|b| b.is_ascii_digit())
-                && matches!(repaired_seg.parse::<i32>(), Ok(1900..=2099));
             let is_range_collection_subdir = repaired_seg
                 .trim()
                 .strip_suffix("合集")
@@ -216,7 +222,6 @@ impl Recognizer {
                 });
             range_folder |= is_range || tokens::episode_bundle(&name);
             if token.title.is_empty()
-                || is_pure_year_dir
                 || is_range
                 || is_season_prefixed_subdir
                 || parser::is_auxiliary_subdir(&repaired_seg)
@@ -279,13 +284,8 @@ impl Recognizer {
             .collect();
         let repaired_parent_refs: Vec<&str> =
             repaired_parent_segs.iter().map(|segment| segment.as_ref()).collect();
-        let raw_category = parser::infer_category_from_segments(&repaired_parent_refs, false);
-        let is_movie_category_path = raw_category == "电影"
-            && !repaired_parent_segs.iter().any(|s| {
-                s.contains("电视剧") || s.contains("剧集") || s.contains("美剧") || s.contains("日剧") || s.contains("韩剧") || s.contains("国产剧")
-            });
-        let movie_title_special_only = is_movie_category_path
-            && !parent_explicit_special
+        let is_extra = repaired_parent_refs.iter().any(|s| context::is_extra_dir(s));
+        let movie_title_special_only = !parent_explicit_special
             && parent_season.is_none()
             && file.season.is_none()
             && file.episode.is_none()
@@ -295,7 +295,9 @@ impl Recognizer {
                 || (!tokens::has_special_episode_code(&name)
                     && !parser::is_generic_non_title(&file.title)
                     && !file.title.trim().is_empty()));
-        let is_special = if file.explicit_season_ep || movie_title_special_only {
+        let is_special = if is_extra {
+            true
+        } else if file.explicit_season_ep || movie_title_special_only {
             false
         } else {
             file.special.is_some()
@@ -305,7 +307,7 @@ impl Recognizer {
         if is_special && self.filter_specials {
             return Err("special_mode");
         }
-        let effective_file_episode = if is_movie_category_path && file.part_only_episode {
+        let effective_file_episode = if file.part_only_episode && parent_season.is_none() && !folder.series_hint {
             None
         } else {
             file.episode
@@ -380,21 +382,11 @@ impl Recognizer {
             && !parser::is_generic_non_title(&folder.title)
             && !is_special && file.date.is_none()
             && !parser::is_bare_or_tech_filename(&name);
-        let in_series_category_with_year = !is_tv
-            && !is_movie_category_path
-            && file_year.is_some()
-            && file.tmdb.is_none()
-            && file.imdb.is_none()
-            && matches!(
-                raw_category.as_str(),
-                "电视剧" | "动漫" | "纪录片" | "综艺"
-            );
         let title_conflict = independent_title
             && (is_tv
                 || folder.year.is_some()
                 || parent_tmdb.is_some()
-                || parent_imdb.is_some()
-                || in_series_category_with_year)
+                || parent_imdb.is_some())
             && !tokens::title_key(&file.title).starts_with(&tokens::title_key(&folder.title));
         let ambiguous_movie = !is_tv && file_year.is_none() && file.tmdb.is_none() && file.imdb.is_none();
         let file_parent_tmdb_conflict = file.tmdb_conflict
@@ -421,14 +413,7 @@ impl Recognizer {
             Some("合集目录下缺少明确的单集或电影信息")
         } else if independent_title && ambiguous_movie {
             Some(YEARLESS_TITLE_CONFLICT)
-        } else if !is_tv
-            && !is_movie_category_path
-            && tokens::bare_episode(&name).is_some()
-            && matches!(
-                raw_category.as_str(),
-                "电视剧" | "动漫" | "纪录片" | "综艺"
-            )
-        {
+        } else if !is_tv && tokens::bare_episode(&name).is_some() {
             Some(BARE_EPISODE_NEEDS_CONTEXT)
         } else {
             None
@@ -446,11 +431,7 @@ impl Recognizer {
         };
         let mut left_tmdb_id = None;
         let mut left_imdb_id: Option<String> = None;
-        let left = if self.ignore_left {
-            String::new()
-        } else {
-            parser::lossy_url_decode(left)
-        };
+        let left = parser::lossy_url_decode(left);
         // 片名冲突的剧集按文件独立分组，校验索引 ID 时也只能使用该文件的片名。
         if is_tv && title_conflict {
             clean_title = file.title.clone();
@@ -538,6 +519,11 @@ impl Recognizer {
                 };
                 en_title = None;
                 id_placeholder_used = true;
+            } else if is_extra || file.episode.is_some() || file.date.is_some() || tokens::bare_episode(&name).is_some() {
+                clean_title = parent.rsplit('/').next().unwrap_or_default().to_owned();
+                if clean_title.is_empty() {
+                    return Err("unrecognized_title");
+                }
             } else {
                 return Err("unrecognized_title");
             }
@@ -615,6 +601,10 @@ impl Recognizer {
             clean_title,
             en_title,
             year,
+            file_year: file.year.or(file_year),
+            needs_dir_classify: false,
+            episodes_unresolved: false,
+            is_non_film: is_extra,
             inferred_media_type: if is_tv { "tv" } else { "movie" }.into(),
             inferred_category: parser::infer_category_from_segments(&repaired_parent_refs, is_tv),
             tmdb_id: resolved_tmdb_id,
@@ -637,7 +627,7 @@ impl Recognizer {
     }
 
     pub(super) fn refine(&self, records: &mut [ParsedStrmRecord]) {
-        context::refine(records, &self.words);
+        context::refine(records, &self.words, &mut std::collections::HashMap::new());
     }
 
     pub(super) fn refine_with_reviews(
@@ -645,7 +635,7 @@ impl Recognizer {
         records: &mut [ParsedStrmRecord],
         reviews: &mut std::collections::HashMap<i64, &'static str>,
     ) {
-        self.refine(records);
+        context::refine(records, &self.words, reviews);
         context::review_siblings(records, reviews);
     }
 }
@@ -702,7 +692,7 @@ pub(super) fn preview_episode(
     let stem = file_name
         .rsplit_once('.')
         .map_or(file_name, |(stem, _)| stem);
-    let file = tokens::scan(stem);
+    let file = tokens::scan_file(stem);
     let season = file.season.or_else(|| {
         alist_path.rsplit('/').skip(1).find_map(|part| {
             tokens::scan(part)

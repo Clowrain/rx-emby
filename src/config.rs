@@ -66,7 +66,7 @@ impl Default for SyncSection {
             path_exclude_prefixes: String::new(),
             path_include_prefixes: String::new(),
             filename_exclude_patterns: "sample,trailer,preview,ncop,nced,menu".to_string(),
-            ignore_left_path: false,
+            ignore_left_path: true,
             custom_recognition_words: String::new(),
             special_mode: "season0".to_string(),
             max_lines_limit: 0,

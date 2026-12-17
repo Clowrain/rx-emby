@@ -1598,7 +1598,9 @@ pub(super) async fn list_staging_folders(
     );
     sql.bind(ignored_filter)?;
     for (column, value) in [("category", &category), ("scrape_state", &state_filter)] {
-        if let Some(value) = value {
+        if column == "scrape_state" && value.as_deref() == Some("pending") {
+            sql.push(" AND f.scrape_state IN ('pending', 'pending_classify')");
+        } else if let Some(value) = value {
             let param = sql.bind(value.clone())?;
             sql.push(&format!(" AND f.{column} = {param}"));
         }
@@ -1647,7 +1649,8 @@ pub(super) async fn list_staging_folders(
     let stats = state.caches.admin_stats_cache.try_get_with(key, async {
         let use_snapshot = !ignored_filter && category.is_none();
         let rows: Vec<StagingStateCounts> = sqlx::query_as(
-            "SELECT scrape_state, COUNT(*) AS count,
+            "SELECT CASE WHEN scrape_state='pending_classify' THEN 'pending' ELSE scrape_state END AS scrape_state,
+                    COUNT(*) AS count,
                     jsonb_build_object(
                         'type_conflict', COUNT(*) FILTER (WHERE conflict_kind = 1),
                         'title_conflict', COUNT(*) FILTER (WHERE conflict_kind = 2),
@@ -1660,8 +1663,8 @@ pub(super) async fn list_staging_folders(
                     ) AS reasons
              FROM sync_folders
              WHERE is_ignored = $1 AND ($2::text IS NULL OR category = $2)
-               AND (NOT $3 OR scrape_state NOT IN ('verified', 'local_verified', 'pending'))
-             GROUP BY scrape_state"
+               AND (NOT $3 OR scrape_state NOT IN ('verified', 'local_verified', 'pending', 'pending_classify'))
+             GROUP BY 1"
         ).bind(ignored_filter).bind(&category).bind(use_snapshot).fetch_all(&state.db).await?;
         let mut counts: std::collections::HashMap<_, _> =
             rows.iter().map(|row| (row.scrape_state.clone(), row.count)).collect();

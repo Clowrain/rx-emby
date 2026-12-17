@@ -85,8 +85,11 @@ pattern!(
 );
 pattern!(
     EP,
-    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})?(?:$|([^\dA-Za-z]))|\[(\d{1,4})(?:v\d+)?\]|(?:^|([\s.]))-\s*(\d{1,3})(?:v\d+)?(?:$|([^\dA-Za-z]))|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期]|(?i)(?:^|([^\dA-Za-z]))Ch(\d{1,4})(?:$|([^\dA-Za-z]))"
+    r"(?i)(?-u:\b)EP?(\d{1,4})(?:[ ._-]*E\d{1,4}|v\d+|[a-e](?:[,&+\-]?[a-e]){0,2})?(?:$|([^\dA-Za-z]))|\[(\d{1,4})(?:v\d+)?\]|(?:^|([\s.]))-\s*(\d{1,3})(?:v\d+)?(?:$|([^\dA-Za-z]))|第\s*(\d{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话期回]|(?i)(?:^|([^\dA-Za-z]))Ch(\d{1,4})(?:$|([^\dA-Za-z]))"
 );
+pattern!(EPISODE, r"(?i)\bEpisode[ ._-]*(0*\d{1,4})\b");
+pattern!(PADDED_EP, r"(0[0-9]{1,3})[ ._-]*[集话期]");
+pattern!(NUMBERED_EP, r"第\s*(\d{1,4})\s*[集话期回]");
 pattern!(
     DISC_PART_EP,
     r"(?i)\b(?:part|pt|cd|disc)[ ._-]*(\d{1,3})\b"
@@ -305,6 +308,7 @@ pub(super) struct Tokens {
     pub episode: Option<i32>,
     pub part_only_episode: bool,
     pub explicit_season_ep: bool,
+    pub explicit_episode: bool,
     pub date: Option<String>,
     pub special: Option<String>,
     pub special_is_en_word_only: bool,
@@ -320,40 +324,64 @@ pub(crate) fn has_explicit_episode_token(file_name: &str) -> bool {
     let stem = file_name
         .rsplit_once('.')
         .map_or(file_name, |(head, _)| head);
-    let normalized = stem.replace('_', " ");
-    let s = TMDB.replace_all(&normalized, " ");
-    let s = IMDB.replace_all(&s, " ");
-    let s = DATE.replace_all(&s, " ");
-    let s = SERIES_HINT.replace_all(&s, " ");
-    let s = BRACKET_NOISE.replace_all(&s, |c: &regex::Captures| {
-        if PAIR.is_match(&c[0]) {
-            c[0].to_owned()
-        } else {
-            " ".to_owned()
+    scan_file(stem).explicit_episode
+}
+
+pub(super) fn normalize_digits(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '０'..='９' => (b'0' + (c as u32 - '０' as u32) as u8) as char,
+            _ => c,
+        })
+        .collect()
+}
+
+pub(super) fn episode_label(s: &str, allow_single: bool) -> Option<(std::ops::Range<usize>, i32)> {
+    EPISODE.captures_iter(s).find_map(|c| {
+        let n = number(&c[1])?;
+        ((1..=5000).contains(&n) && (allow_single || n >= 10 || c[1].starts_with('0')))
+            .then(|| (c.get(0).unwrap().range(), n))
+    })
+}
+
+fn padded_episode(s: &str) -> Option<(std::ops::Range<usize>, i32)> {
+    PADDED_EP.captures_iter(s).find_map(|c| {
+        let m = c.get(0)?;
+        let before = &s[..m.start()];
+        let prefix = before.trim_end_matches([' ', '.', '_', '-']);
+        let after = s[m.end()..].trim_start_matches([' ', '.', '_', '-']);
+        if before.ends_with(|ch: char| ch.is_ascii_digit())
+            || prefix.ends_with(['全', '共', '第'])
+            || prefix.ends_with("更新至")
+            || after.starts_with(['全', '完'])
+        {
+            return None;
         }
-    });
-    let s = PAREN_NOISE.replace_all(&s, " ");
-    let s = BRACKET_EP_RANGE.replace_all(&s, " ");
-    let s = TECH.replace_all(&s, "$1$3 $2$4");
-    let s = TECH.replace_all(&s, "$1$3 $2$4");
-    if PAIR.is_match(&s) {
-        return true;
-    }
-    EP.captures_iter(&s).any(|c| {
-        if let Some(m) = c.get(3) {
-            return number(m.as_str())
-                .is_some_and(|n| (1..=5000).contains(&n) && !(1900..=2099).contains(&n));
-        }
-        [1, 5, 7, 9]
-            .into_iter()
-            .filter_map(|idx| c.get(idx))
-            .find_map(|m| number(m.as_str()))
-            .is_some_and(|n| (1..=5000).contains(&n))
+        let n = number(&c[1])?;
+        (n > 0).then(|| (m.range(), n))
     })
 }
 
 pub(super) fn scan(s: &str) -> Tokens {
-    let normalized = s.replace('_', " ");
+    scan_segment(s, false)
+}
+
+pub(super) fn scan_file(s: &str) -> Tokens {
+    scan_segment(s, true)
+}
+
+fn scan_segment(s: &str, file: bool) -> Tokens {
+    let mut normalized = normalize_digits(s).replace('_', " ");
+    let extra_episode = episode_label(&normalized, false)
+        .or_else(|| if file && !PAIR.is_match(&normalized) && !EP.is_match(&normalized) {
+            padded_episode(&normalized)
+        } else {
+            None
+        })
+        .map(|(range, n)| {
+            normalized.replace_range(range, " ");
+            n
+        });
     let s = normalized.as_str();
     let mut tmdb: Option<i32> = None;
     let mut tmdb_conflict = false;
@@ -436,6 +464,15 @@ pub(super) fn scan(s: &str) -> Tokens {
         s.into_owned()
     };
     let s = BUNDLE_PLUS_EXTRA.replace_all(&s, " ");
+    // “第 59 集”中的“59 集”也匹配总集数提示，先保留单集证据，排除“更新至第”。
+    let mut numbered_ep = None;
+    let s = NUMBERED_EP.replace_all(&s, |c: &regex::Captures| {
+        if s[..c.get(0).unwrap().start()].ends_with('至') {
+            return c[0].to_owned();
+        }
+        numbered_ep = numbered_ep.or_else(|| number(&c[1]).filter(|n| (1..=5000).contains(n)));
+        " ".to_owned()
+    });
     let s = SERIES_HINT.replace_all(&s, " ");
     // 保留前后边界字符，避免吃掉紧邻的年份末位数字（如 `倚天屠龙记1994H265` 中的 `4`），同时避免切裂 `10bit`
     let s = TECH.replace_all(&s, "$1$3 $2$4");
@@ -459,7 +496,7 @@ pub(super) fn scan(s: &str) -> Tokens {
         (valid_season && (1..=5000).contains(&en)).then_some((sn, en))
     });
     let mut season = pair_cap.map(|(sn, _)| sn);
-    let mut episode = pair_cap.map(|(_, en)| en);
+    let mut episode = pair_cap.map(|(_, en)| en).or(numbered_ep);
     let explicit_season_ep = season.is_some_and(|sn| sn > 0) && episode.is_some();
     let s = PAIR.replace_all(&s, |c: &regex::Captures| {
         let pre = c.get(1).or_else(|| c.get(11)).map_or("", |m| m.as_str());
@@ -485,6 +522,7 @@ pub(super) fn scan(s: &str) -> Tokens {
                 .filter(|&n| (1..=5000).contains(&n))
         })
     });
+    episode = episode.or(extra_episode);
     let has_explicit_ep = had_explicit_ep || episode.is_some();
     let s = EP.replace_all(&s, |c: &regex::Captures| {
         if let Some(m) = c.get(3) {
@@ -688,7 +726,7 @@ pub(super) fn scan(s: &str) -> Tokens {
     let normalized = LANG_VERSION_TAIL.replace(&normalized, "").trim().to_owned();
     let (title, english) = if let Some((cn, en)) = bracket_split {
         (cn, Some(en))
-    } else if let Some(c) = TITLES.captures(&normalized) {
+    } else if let Some(c) = TITLES.captures(&normalized).filter(|c| !c[1].ends_with(|ch: char| ch.is_ascii_alphabetic())) {
         (trim(&c[1]).to_owned(), Some(trim(&c[2]).to_owned()))
     } else if let Some(c) = REVERSE_TITLES.captures(&normalized) {
         (trim(&c[2]).to_owned(), Some(trim(&c[1]).to_owned()))
@@ -715,6 +753,7 @@ pub(super) fn scan(s: &str) -> Tokens {
         episode,
         part_only_episode,
         explicit_season_ep,
+        explicit_episode: has_explicit_ep,
         date,
         special,
         special_is_en_word_only,
@@ -733,6 +772,82 @@ pub(super) fn has_chinese(s: &str) -> bool {
 pub(crate) fn title_key(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
+        .map(|c| match c {
+            '愛' => '爱',
+            '烏' => '乌',
+            '龍' => '龙',
+            '國' => '国',
+            '戲' => '戏',
+            '劇' => '剧',
+            '電' => '电',
+            '戰' => '战',
+            '歸' => '归',
+            '夢' => '梦',
+            '萬' => '万',
+            '與' => '与',
+            '為' => '为',
+            '點' => '点',
+            '時' => '时',
+            '間' => '间',
+            '門' => '门',
+            '開' => '开',
+            '關' => '关',
+            '來' => '来',
+            '還' => '还',
+            '對' => '对',
+            '會' => '会',
+            '說' => '说',
+            '話' => '话',
+            '語' => '语',
+            '書' => '书',
+            '畫' => '画',
+            '樂' => '乐',
+            '車' => '车',
+            '馬' => '马',
+            '魚' => '鱼',
+            '鳥' => '鸟',
+            '風' => '风',
+            '雲' => '云',
+            '飛' => '飞',
+            '鳳' => '凤',
+            '無' => '无',
+            '見' => '见',
+            '長' => '长',
+            '東' => '东',
+            '廣' => '广',
+            '漢' => '汉',
+            '華' => '华',
+            '臺' => '台',
+            '灣' => '湾',
+            '麗' => '丽',
+            '寶' => '宝',
+            '實' => '实',
+            '師' => '师',
+            '當' => '当',
+            '錄' => '录',
+            '鐵' => '铁',
+            '銀' => '银',
+            '鏡' => '镜',
+            '離' => '离',
+            '雙' => '双',
+            '雜' => '杂',
+            '難' => '难',
+            '響' => '响',
+            '頭' => '头',
+            '題' => '题',
+            '類' => '类',
+            '體' => '体',
+            '齊' => '齐',
+            '殺' => '杀',
+            '紅' => '红',
+            '藍' => '蓝',
+            '黃' => '黄',
+            '綠' => '绿',
+            '這' => '这',
+            '個' => '个',
+            '們' => '们',
+            _ => c,
+        })
         .flat_map(char::to_lowercase)
         .collect()
 }

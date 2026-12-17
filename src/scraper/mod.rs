@@ -118,6 +118,13 @@ async fn invalidate_work_image_meta(
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct PendingFolderTask {
+    #[sqlx(flatten)]
+    folder: PendingFolderRow,
+    episodes_unresolved: bool,
+}
+
 #[derive(sqlx::FromRow, Debug)]
 struct PendingFolderRow {
     id: i64,
@@ -673,7 +680,7 @@ pub fn spawn_scrape_worker(
                 },
             };
             let Some((task, priority)) = next_task else {
-                // Tier 3 自动批量 LLM 兜底：当主队列排空且开启自动刮削与 LLM 开关时，按节流策略处理一批未命中长尾目录
+                // 普通队列排空后，共用一次配额检查，优先定性目录，再清洗未命中片名。
                 let cfg_now = state.config.load();
                 if cfg_now.scraper_llm_enabled
                     && cfg_now.scraper_auto_background
@@ -907,10 +914,7 @@ async fn fetch_next_pending_task_with_mode(
 }
 
 fn normalize_for_match(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    crate::sync::recognizer::title_key(s)
 }
 
 fn titles_similar(local_title: &str, tmdb_title: &str, tmdb_orig: Option<&str>) -> bool {
@@ -928,6 +932,7 @@ struct TmdbMatch<'a> {
     media_type: &'a str,
     title: &'a str,
     original_title: Option<&'a str>,
+    alternative_titles: &'a [String],
     year: Option<i32>,
 }
 
@@ -942,6 +947,7 @@ fn verify_tmdb_match(candidate: TmdbMatch<'_>) -> std::result::Result<(), String
         media_type: tmdb_media_type,
         title: tmdb_title,
         original_title: tmdb_orig,
+        alternative_titles,
         year: tmdb_year,
     } = candidate;
     if (ep_count > 1 || max_season > 0) && tmdb_media_type != "tv" {
@@ -951,7 +957,8 @@ fn verify_tmdb_match(candidate: TmdbMatch<'_>) -> std::result::Result<(), String
         ));
     }
 
-    let title_ok = titles_similar(clean_title, tmdb_title, tmdb_orig);
+    let title_ok = titles_similar(clean_title, tmdb_title, tmdb_orig)
+        || alternative_titles.iter().any(|alias| titles_similar(clean_title, alias, None));
     let year_diff = match (local_year, tmdb_year) {
         (Some(ly), Some(ty)) => Some((ly - ty).abs()),
         _ => None,
@@ -1109,14 +1116,14 @@ async fn scrape_single_folder_inner(
     reuse_no_match: bool,
 ) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
-    let row: Option<PendingFolderRow> = sqlx::query_as(
-        "SELECT id, content_hash, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, parse_reason, external_id_conflict, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
+    let row: Option<PendingFolderTask> = sqlx::query_as(
+        "SELECT id, content_hash, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, parse_reason, external_id_conflict, episodes_unresolved, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
     )
     .bind(folder_id)
     .fetch_optional(&state.db)
     .await?;
 
-    let Some(mut folder) = row else {
+    let Some(PendingFolderTask { mut folder, episodes_unresolved }) = row else {
         return Ok(());
     };
     state
@@ -1124,11 +1131,16 @@ async fn scrape_single_folder_inner(
         .runtime
         .set_current_item(Some(folder.clean_title.clone()));
 
-    if matches!(folder.scrape_state.as_str(), "no_match" | "local_verified") {
+    if matches!(folder.scrape_state.as_str(), "pending_classify" | "no_match" | "local_verified") {
         return Ok(());
     }
 
-    if folder.is_locked {
+    if folder.is_locked || (episodes_unresolved && folder.work_id.is_some()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM recognition_cache WHERE cache_kind='manual_override'
+             AND lookup_key=$1 AND work_id=$2)",
+        ).bind(&folder.root_dir).bind(folder.work_id).fetch_one(&state.db).await?)
+    {
         if let Some(wid) = folder.work_id {
             if is_p0 {
                 scrape_work_seasons_by_id(state, wid, true).await?;
@@ -1136,6 +1148,30 @@ async fn scrape_single_folder_inner(
             broadcast_verified_work(state, wid, &folder.category);
         }
         return Ok(());
+    }
+
+    // 管理端重刮或恢复暂停会重置为 pending，待定目录仍须先按物理目录定性。
+    if !episodes_unresolved && folder.scrape_state == "pending" && folder.work_id.is_none()
+        && folder.parse_reason.as_deref() == Some("目录形态待定性")
+    {
+        sqlx::query(
+            "UPDATE sync_folders SET scrape_state='pending_classify'
+             WHERE id=$1 AND scrape_state='pending' AND parse_reason='目录形态待定性'
+               AND NOT is_ignored AND NOT is_locked AND work_id IS NULL",
+        ).bind(folder.id).execute(&state.db).await?;
+        return Ok(());
+    }
+    let effective_hash = llm::effective_llm_content_hash(&state.db, folder.id, folder.content_hash).await?;
+    if episodes_unresolved || folder.parse_reason.as_deref() == Some("非影视合集目录") {
+        let mut tx = state.db.begin().await?;
+        if folder.scrape_state == "verified" {
+            sqlx::query(
+                "UPDATE sync_folders SET scrape_state='pending'
+                 WHERE id=$1 AND scrape_state='verified' AND NOT is_locked AND NOT is_ignored
+                   AND (episodes_unresolved OR parse_reason='非影视合集目录')",
+            ).bind(folder.id).execute(&mut *tx).await?;
+        }
+        return resolver::route_tier4(state, tx, folder.id, effective_hash).await;
     }
 
     if folder.scrape_state == "verified" {
@@ -1148,14 +1184,16 @@ async fn scrape_single_folder_inner(
         }
     }
 
-    let (ep_count, max_season): (i64, i32) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT (season_number, episode_number)), COALESCE(MAX(season_number), 0)::int FROM sync_files WHERE folder_id = $1",
+    let (ep_count, max_season, dates): (i64, i32, Vec<String>) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT (season_number, episode_number)), COALESCE(MAX(season_number), 0)::int,
+                COALESCE((array_agg(DISTINCT air_date ORDER BY air_date)
+                    FILTER (WHERE air_date IS NOT NULL))[1:10], '{}'::text[])
+         FROM sync_files WHERE folder_id = $1",
     )
     .bind(folder.id)
     .fetch_one(&state.db)
     .await?;
 
-    let effective_hash = llm::effective_llm_content_hash(&state.db, folder.id, folder.content_hash).await?;
     let is_tv = folder.inferred_media_type == "tv" || ep_count > 1 || max_season > 0;
 
     // 同步阶段已结合目录和文件清洗过片名，旧库仅补全占位值。
@@ -1228,7 +1266,13 @@ async fn scrape_single_folder_inner(
         &state.db, &folder.root_dir, &folder.raw_folder_name, &folder.inferred_media_type, effective_hash,
     ).await?;
     let has_llm_result = parsed.is_some();
-    let resolution = if folder.external_id_conflict
+    let dates: HashSet<_> = dates.into_iter()
+        .filter(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()).collect();
+    let dated = is_tv && dates.len() >= 3;
+    // 日播目录的年份可能是播出年，普通同名命中和 LLM 回流都不能跳过分集核验。
+    let resolution = if dated {
+        resolve_dated_series(state, &folder, &dates, parsed.as_ref()).await
+    } else if folder.external_id_conflict
         || folder.parse_confidence <= 1
         || (has_llm_result && folder.parse_confidence == 2)
     {
@@ -1246,11 +1290,11 @@ async fn scrape_single_folder_inner(
         if cached {
             Ok(ResolvedFolder::NoMatch)
         } else {
-            resolve_folder(state, &folder, effective_type, generic, ep_count, max_season).await
+            resolve_folder(state, &mut folder, effective_type, generic, ep_count, max_season).await
         }
     };
     let resolution = match (resolution, parsed) {
-        (Ok(ResolvedFolder::NoMatch), Some(parsed)) =>
+        (Ok(ResolvedFolder::NoMatch), Some(parsed)) if !dated =>
             resolve_llm_result(state, &folder, parsed, ep_count, max_season).await,
         (result, _) => result,
     };
@@ -1313,44 +1357,7 @@ async fn scrape_single_folder_inner(
             }
         }
         Ok(ResolvedFolder::LlmIneligible) => {
-            let cfg = state.config.load();
-            if browse_unmatched(&cfg.scraper_no_match_policy, 1) {
-                let _ = resolver::convert_browse_folder_checked(state, folder.id, Some(effective_hash)).await?;
-            } else {
-                let mut tx = state.db.begin().await?;
-                let locked: Option<(Option<i64>, i64)> = sqlx::query_as(
-                    "SELECT work_id, content_hash FROM sync_folders
-                     WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND scrape_state IN ('pending','failed','conflict')
-                     FOR UPDATE",
-                )
-                .bind(folder.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some((previous_work, current_hash)) = locked else {
-                    tx.rollback().await?;
-                    return Ok(());
-                };
-                let live_hash = llm::effective_folder_fingerprint(&mut *tx, folder.id, current_hash).await?;
-                if live_hash != effective_hash {
-                    tx.rollback().await?;
-                    return Ok(());
-                }
-                sqlx::query(
-                    "UPDATE sync_folders SET work_id=NULL,scrape_state='no_match',match_tier=0,conflict_reason=NULL,conflict_kind=0,
-                     retry_count=0,next_retry_at=NULL,updated_at=NOW()
-                     WHERE id=$1",
-                )
-                .bind(folder.id)
-                .execute(&mut *tx)
-                .await?;
-                let browse_removed = browse_tree::remove_browse_leaf(&mut tx, folder.id).await?;
-                resolver::refresh_work_counts(&mut tx, &[previous_work]).await?;
-                tx.commit().await?;
-                if browse_removed {
-                    state.caches.browse_node_cache.invalidate_all();
-                }
-                invalidate_admin_stats(state);
-            }
+            resolver::route_tier4(state, state.db.begin().await?, folder.id, effective_hash).await?;
         }
         Ok(ResolvedFolder::NoMatch) => {
             let mut tx = state.db.begin().await?;
@@ -1614,7 +1621,7 @@ async fn reusable_by_title(state: &AppState, kind: &str, year: Option<i32>, titl
 }
 
 async fn resolve_folder(
-    state: &AppState, folder: &PendingFolderRow, kind: &str, generic: bool,
+    state: &AppState, folder: &mut PendingFolderRow, kind: &str, generic: bool,
     ep_count: i64, max_season: i32,
 ) -> Result<ResolvedFolder> {
     if folder.external_id_conflict {
@@ -1629,33 +1636,50 @@ async fn resolve_folder(
     // 库内没有可独立核验的 IMDb 字段，双 ID 必须由同类型 TMDB 映射交叉确认。
     if folder.parsed_imdb_id.is_some() {
         if !tmdb_configured(state) { return Ok(ResolvedFolder::NoMatch); }
-        for try_kind in [kind, if kind == "tv" { "movie" } else { "tv" }] {
-            if try_kind != kind && folder.parsed_tmdb_id.is_none() { break; }
-            if try_kind == "movie" && (ep_count > 1 || max_season > 1) { continue; }
-            let Some(candidate) = find_imdb(state, folder.parsed_imdb_id.as_deref(), try_kind).await? else { continue; };
-            if matches_external_id(folder.parsed_tmdb_id, candidate.tmdb_id)
-                && year_matches(folder.year, candidate.year)
-                && (generic || titles.iter().any(|title| titles_similar(title, &candidate.title, candidate.original_title.as_deref())))
-            {
-                if let Some(work) = resolve_tmdb_candidate(state, &candidate, folder.year).await? { return Ok(work); }
-            }
+        let Some(candidate) = find_imdb(state, folder.parsed_imdb_id.as_deref(), kind).await? else {
+            return Ok(ResolvedFolder::NoMatch);
+        };
+        if !matches_external_id(folder.parsed_tmdb_id, candidate.tmdb_id)
+            || !year_matches(folder.year, candidate.year)
+        {
+            return Ok(ResolvedFolder::NoMatch);
         }
-        return Ok(ResolvedFolder::NoMatch);
+        if folder.parsed_tmdb_id.is_none() {
+            if generic || titles.iter().any(|title| titles_similar(title, &candidate.title, candidate.original_title.as_deref())) {
+                if let Some(work) = resolve_tmdb_candidate(state, &candidate, folder.year, &[]).await? { return Ok(work); }
+            }
+            return Ok(ResolvedFolder::NoMatch);
+        }
     }
     if let Some(id) = folder.parsed_tmdb_id {
+        let matches = |title: &str, original: Option<&str>, aliases: &[String], year| {
+            year_matches(folder.year, year) && titles.iter().any(|name| {
+                !crate::sync::parser::is_generic_non_title(name) && verify_tmdb_match(TmdbMatch {
+                    clean_title: name, local_year: folder.year, ep_count, max_season,
+                    strict_title_check: true, media_type: kind, title, original_title: original,
+                    alternative_titles: aliases, year,
+                }).is_ok()
+            })
+        };
         if let Some(work) = reusable_by_tmdb(state, kind, id).await? {
-            if year_matches(folder.year, work.year)
-                && (generic || titles.iter().any(|t| {
-                    verify_tmdb_match(TmdbMatch {
-                        clean_title: t, local_year: folder.year, ep_count, max_season,
-                        strict_title_check: true, media_type: kind, title: &work.title,
-                        original_title: work.original_title.as_deref(), year: work.year,
-                    }).is_ok()
-                }))
-            {
+            if matches(&work.title, work.original_title.as_deref(), &[], work.year) {
                 return Ok(work.into_resolution(kind));
             }
         }
+        if !tmdb_configured(state) { return Ok(ResolvedFolder::NoMatch); }
+        match state.fetch_tmdb_by_id(id, kind).await {
+            Ok(meta) if meta.tmdb_id == id && meta.media_type == kind
+                && matches(&meta.title, meta.original_title.as_deref(), &meta.extra.alternative_titles, meta.year) =>
+                return persist_tmdb(state, meta).await,
+            Ok(_) => {}
+            Err(e) if tmdb_not_found(&e) => {}
+            Err(e) => return Err(e),
+        }
+        if generic || folder.parsed_imdb_id.is_some() {
+            return Ok(ResolvedFolder::NoMatch);
+        }
+        // 本轮后续搜索和 LLM 均不能再拿已否决的路径 ID 作锚点。
+        folder.parsed_tmdb_id = None;
     } else if allow_title_search && folder.parsed_imdb_id.is_none() && folder.parse_confidence == 3 {
         let mut matched: Option<IndexedWork> = None;
         for title in &titles {
@@ -1672,31 +1696,10 @@ async fn resolve_folder(
         }
     }
 
-    let has_tmdb = tmdb_configured(state);
-    if has_tmdb {
-        if let Some(id) = folder.parsed_tmdb_id {
-            for try_kind in [kind, if kind == "tv" { "movie" } else { "tv" }] {
-                if try_kind == "movie" && (ep_count > 1 || max_season > 1) { continue; }
-                let verify_max_season = if try_kind == "movie" && ep_count <= 1 { 0 } else { max_season };
-                match state.fetch_tmdb_by_id(id, try_kind).await {
-                    Ok(meta) => {
-                        let matched = generic || titles.iter().any(|title| verify_tmdb_match(TmdbMatch {
-                            clean_title: title, local_year: folder.year, ep_count, max_season: verify_max_season,
-                            strict_title_check: true, media_type: &meta.media_type, title: &meta.title,
-                            original_title: meta.original_title.as_deref(), year: meta.year,
-                        }).is_ok());
-                        if matched && year_matches(folder.year, meta.year) {
-                            return persist_tmdb(state, meta).await;
-                        }
-                    }
-                    Err(e) if tmdb_not_found(&e) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        if generic || folder.parsed_tmdb_id.is_some() || folder.parsed_imdb_id.is_some() {
-            return Ok(ResolvedFolder::NoMatch);
-        }
+    if !allow_title_search {
+        return Ok(ResolvedFolder::NoMatch);
+    }
+    if tmdb_configured(state) {
         match search_tmdb_titles(state, &titles, folder.year, kind, folder.parse_confidence == 2, None).await? {
             TitleSearch::Matched(work) => return Ok(work),
             TitleSearch::Ambiguous => return Ok(ResolvedFolder::NoMatch),
@@ -1708,34 +1711,116 @@ async fn resolve_folder(
             TitleSearch::NoMatch => {}
         }
     }
-    if !allow_title_search || folder.parsed_tmdb_id.is_some() || folder.parsed_imdb_id.is_some() {
+    resolve_external_titles(state, &folder.category, &titles, folder.year, kind, folder.parse_confidence == 2).await
+}
+
+async fn resolve_dated_series(
+    state: &AppState, folder: &PendingFolderRow, dates: &HashSet<String>,
+    parsed: Option<&llm::LlmExtractResult>,
+) -> Result<ResolvedFolder> {
+    if folder.external_id_conflict || !tmdb_configured(state)
+        || matches!(folder.parse_reason.as_deref(), Some("同目录存在多个外部 ID" | "目录与文件的外部 ID 冲突"))
+    {
         return Ok(ResolvedFolder::NoMatch);
     }
+    let mut titles = Vec::new();
+    if folder.parse_confidence > 1 {
+        titles.extend(std::iter::once(folder.clean_title.as_str()).chain(folder.en_title.as_deref())
+            .filter(|title| !crate::sync::parser::is_generic_non_title(title)));
+    }
+    let local_count = titles.len();
+    if let Some(parsed) = parsed {
+        if !parsed.eligible && titles.is_empty() {
+            return Ok(ResolvedFolder::LlmIneligible);
+        }
+        if parsed.eligible && parsed.media_type == "tv"
+            && !folder.year.zip(parsed.year).is_some_and(|(a, b)| a.abs_diff(b) > 1)
+        {
+            let path = llm_title_path(state, folder).await?;
+            for title in llm_search_titles(parsed) {
+                if !titles.contains(&title) && is_title_grounded_in_path(title, &path) {
+                    titles.push(title);
+                }
+            }
+        }
+    }
+    if titles.is_empty() {
+        return Ok(ResolvedFolder::NoMatch);
+    }
+    let mut expected_id = folder.parsed_tmdb_id;
+    if folder.parsed_imdb_id.is_some() {
+        let Some(hit) = find_imdb(state, folder.parsed_imdb_id.as_deref(), "tv").await? else {
+            return Ok(ResolvedFolder::NoMatch);
+        };
+        if !matches_external_id(expected_id, hit.tmdb_id) {
+            return Ok(ResolvedFolder::NoMatch);
+        }
+        expected_id = hit.tmdb_id;
+    }
+    let mut verified: Option<(ScrapedMetadata, i16)> = None;
+    for (index, name) in titles.into_iter().enumerate() {
+        let title = normalize_for_match(name);
+        let exact = |name: &str, original: Option<&str>| {
+            std::iter::once(name).chain(original).any(|s| normalize_for_match(s) == title)
+        };
+        let ids = if let Some(id) = expected_id {
+            vec![id]
+        } else {
+            let page = state.search_tmdb_candidates_page(name, None, Some("tv"), 1).await?;
+            if page.total_pages > 1 || page.total_results as usize > page.candidates.len() {
+                return Ok(ResolvedFolder::NoMatch);
+            }
+            page.candidates.into_iter().filter(|hit| hit.media_type == "tv"
+                && exact(&hit.title, hit.original_title.as_deref())).filter_map(|hit| hit.tmdb_id).collect()
+        };
+        for id in ids {
+            if verified.as_ref().is_some_and(|(meta, _)| meta.tmdb_id == id) { continue; }
+            let meta = match state.fetch_tmdb_by_id(id, "tv").await {
+                Ok(meta) => meta,
+                Err(e) if tmdb_not_found(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.tmdb_id != id || meta.media_type != "tv"
+                || !(exact(&meta.title, meta.original_title.as_deref())
+                    || meta.extra.alternative_titles.iter().any(|alias| exact(alias, None)))
+                || !state.verify_episode_dates(&meta, dates).await? { continue; }
+            if verified.is_some() { return Ok(ResolvedFolder::NoMatch); }
+            verified = Some((meta, if index < local_count { 1 } else { 3 }));
+        }
+    }
+    match verified {
+        Some((meta, tier)) => Ok(persist_tmdb(state, meta).await?.with_tier(tier)),
+        None => Ok(ResolvedFolder::NoMatch),
+    }
+}
 
+async fn resolve_external_titles(
+    state: &AppState, category: &str, titles: &[&str], local_year: Option<i32>, kind: &str, exact: bool,
+) -> Result<ResolvedFolder> {
     let cfg = state.config.load();
-    let source = if folder.category == "动漫" && cfg.scraper_enable_bangumi_fallback {
+    let source = if category == "动漫" && cfg.scraper_enable_bangumi_fallback {
         "bangumi"
     } else if cfg.scraper_enable_douban_fallback
-        && matches!(folder.category.as_str(), "电影" | "电视剧" | "纪录片" | "综艺") {
+        && matches!(category, "电影" | "电视剧" | "纪录片" | "综艺") {
         "douban"
     } else {
         return Ok(ResolvedFolder::NoMatch);
     };
     let CandidateSearchOutcome::Hits(hits) =
-        search_candidates(state, source, &titles, folder.year, kind, folder.parse_confidence == 2).await?
+        search_candidates(state, source, titles, local_year, kind, exact).await?
     else {
         return Ok(ResolvedFolder::NoMatch);
     };
     let [best] = hits.as_slice() else { return Ok(ResolvedFolder::NoMatch); };
     let detail = resolver::fetch_external_detail(state, source, &best.external_id, Some(kind)).await?;
-    if detail.candidate.media_type != kind || !year_matches(folder.year, detail.candidate.year) {
+    if detail.candidate.media_type != kind || !year_matches(local_year, detail.candidate.year) {
         return Ok(ResolvedFolder::NoMatch);
     }
-    if has_tmdb {
-        let year = folder.year.or(detail.candidate.year);
+    if tmdb_configured(state) {
+        let year = local_year.or(detail.candidate.year);
         if let Some(hit) = find_imdb(state, detail.imdb_id.as_deref(), kind).await? {
             if year_matches(year, hit.year) {
-                if let Some(work) = resolve_tmdb_candidate(state, &hit, year).await? { return Ok(work); }
+                if let Some(work) = resolve_tmdb_candidate(state, &hit, year, &[]).await? { return Ok(work); }
             }
         }
         let aliases: Vec<&str> = detail.candidate.original_title.as_deref().into_iter()
@@ -1774,6 +1859,37 @@ fn llm_evidence_agrees(kind: &str, ep_count: i64, max_season: i32, local: Option
         && !local.zip(proposed).is_some_and(|(a, b)| a.abs_diff(b) > 1)
 }
 
+fn is_title_grounded_in_path(candidate: &str, haystack: &str) -> bool {
+    let key = |s: &str| normalize_for_match(s).chars()
+        .filter(|c| c.is_ascii_alphanumeric() || ('\u{3400}'..='\u{9fff}').contains(c))
+        .collect::<String>();
+    let title = key(candidate);
+    !title.is_empty() && haystack.lines().any(|part| key(part).contains(&title))
+}
+
+fn strong_title_overlap(left: &str, right: &str) -> bool {
+    let left = normalize_for_match(left);
+    let right = normalize_for_match(right);
+    if left.chars().count() < 2 || right.chars().count() < 2 {
+        return false;
+    }
+    if left.contains(&right) || right.contains(&left) {
+        return true;
+    }
+    let han = |c: char| ('\u{3400}'..='\u{9fff}').contains(&c);
+    left.chars().zip(left.chars().skip(1))
+        .any(|(a, b)| han(a) && han(b) && right.contains(&format!("{a}{b}")))
+}
+
+async fn llm_title_path(state: &AppState, folder: &PendingFolderRow) -> Result<String> {
+    let samples: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws('/', NULLIF(sub_dir,''), file_name) FROM sync_files
+         WHERE folder_id=$1 ORDER BY season_number, episode_number, file_name LIMIT 10",
+    ).bind(folder.id).fetch_all(&state.db).await?;
+    let root = crate::sync::compose_alist_path(&folder.root_dir, "", "");
+    Ok(format!("{}\n{}\n{}", root, folder.raw_folder_name, samples.join("\n")))
+}
+
 async fn resolve_llm_result(
     state: &AppState, folder: &PendingFolderRow, parsed: llm::LlmExtractResult,
     ep_count: i64, max_season: i32,
@@ -1807,8 +1923,14 @@ async fn resolve_llm_result(
     } else {
         folder.parsed_tmdb_id
     };
+    let path = llm_title_path(state, folder).await?;
+    let (direct, outside): (Vec<_>, Vec<_>) = titles.into_iter().partition(|title| {
+        is_title_grounded_in_path(title, &path)
+    });
+
+    // 路径 ID 只约束候选，低置信目录可能尚未核验该 ID 对应的片名。
     let mut matched: Option<IndexedWork> = None;
-    for title in &titles {
+    for title in &direct {
         for work in reusable_by_title(state, kind, year, title).await? {
             if !work.is_auto_reusable() { continue; }
             if matched.as_ref().is_some_and(|other| other.id != work.id) {
@@ -1823,9 +1945,35 @@ async fn resolve_llm_result(
         }
         return Ok(work.into_resolution(kind).with_tier(3));
     }
-    if tmdb_configured(state) {
-        if let TitleSearch::Matched(work) = search_tmdb_titles(state, &titles, year, kind, true, expected_id).await? {
-            return Ok(work.with_tier(3));
+    if !tmdb_configured(state) { return Ok(ResolvedFolder::NoMatch); }
+    if !direct.is_empty() {
+        match search_tmdb_titles(state, &direct, year, kind, true, expected_id).await? {
+            TitleSearch::Matched(work) => return Ok(work.with_tier(3)),
+            TitleSearch::Ambiguous => return Ok(ResolvedFolder::NoMatch),
+            TitleSearch::NoMatch => {}
+        }
+    }
+    if expected_id.is_some() { return Ok(ResolvedFolder::NoMatch); }
+
+    // 外库回查与直接搜索使用同一组有路径依据的片名。
+    let mut evidence = vec![folder.clean_title.as_str(), folder.raw_folder_name.as_str()];
+    if let Some(zh) = parsed.title_zh.as_deref().filter(|zh| direct.contains(zh)) {
+        evidence.push(zh);
+    }
+    if !direct.is_empty() {
+        let work = resolve_external_titles(state, &folder.category, &direct, year, kind, true).await?;
+        if matches!(work, ResolvedFolder::Work { .. }) { return Ok(work.with_tier(3)); }
+    }
+    let aliases: Vec<_> = outside.into_iter().filter(|&title| {
+        Some(title) == parsed.title_en.as_deref() || Some(title) == parsed.title_alt.as_deref()
+    }).collect();
+    if !aliases.is_empty() {
+        if let CandidateSearchOutcome::Hits(hits) = search_candidates(state, "tmdb", &aliases, year, kind, true).await? {
+            if let [hit] = hits.as_slice() {
+                if let Some(work) = resolve_tmdb_candidate(state, hit, year, &evidence).await? {
+                    return Ok(work.with_tier(3));
+                }
+            }
         }
     }
     Ok(ResolvedFolder::NoMatch)
@@ -1868,7 +2016,7 @@ async fn try_catalog_reverse_match(
     }
     if let Some(candidate) = find_imdb(state, hit.imdb_id.as_deref(), kind).await? {
         if !year_matches(expected, candidate.year) { return Ok(TitleSearch::Ambiguous); }
-        if let Some(work) = resolve_tmdb_candidate(state, &candidate, expected).await? {
+        if let Some(work) = resolve_tmdb_candidate(state, &candidate, expected, &[]).await? {
             return Ok(TitleSearch::Matched(work.with_tier(2)));
         }
     }
@@ -2102,15 +2250,20 @@ async fn search_tmdb_titles(
     };
     Ok(match hits.as_slice() {
         [] => TitleSearch::NoMatch,
-        [hit] if matches_external_id(expected_id, hit.tmdb_id) => resolve_tmdb_candidate(state, hit, year).await?.map_or(TitleSearch::NoMatch, TitleSearch::Matched),
+        [hit] if matches_external_id(expected_id, hit.tmdb_id) => resolve_tmdb_candidate(state, hit, year, &[]).await?.map_or(TitleSearch::NoMatch, TitleSearch::Matched),
         _ => TitleSearch::Ambiguous,
     })
 }
 
-async fn resolve_tmdb_candidate(state: &AppState, candidate: &resolver::ExternalSearchCandidate, local_year: Option<i32>) -> Result<Option<ResolvedFolder>> {
+async fn resolve_tmdb_candidate(
+    state: &AppState, candidate: &resolver::ExternalSearchCandidate, local_year: Option<i32>,
+    literal_evidence: &[&str],
+) -> Result<Option<ResolvedFolder>> {
     let Some(id) = candidate.tmdb_id else { return Ok(None); };
     let consistent = |title: &str, original: Option<&str>, year: Option<i32>| {
         year_matches(candidate.year, year) && year_matches(local_year, year)
+            && (literal_evidence.is_empty() || std::iter::once(title).chain(original)
+                .any(|name| literal_evidence.iter().any(|local| strong_title_overlap(name, local))))
             && std::iter::once(candidate.title.as_str()).chain(candidate.original_title.as_deref())
                 .any(|name| titles_similar(name, title, original))
     };
@@ -3295,6 +3448,10 @@ mod scheduled_task_tests {
             is_special: false,
             year: Some(2020),
             tmdb_id: Some(1003),
+            file_year: None,
+            needs_dir_classify: false,
+            episodes_unresolved: false,
+            is_non_film: false,
             inferred_media_type: "movie".into(),
             inferred_category: "电影".into(),
             season_number: 0,

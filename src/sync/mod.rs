@@ -2,6 +2,8 @@ pub mod asset_bundle;
 pub mod batch_db;
 pub mod parser;
 pub mod recognizer;
+// 识别和后台目录定性共用同一份编译规则。
+include!("recognizer/words.rs");
 pub mod scanner;
 
 use crate::state::AppState;
@@ -1003,7 +1005,8 @@ pub async fn run_sync_dry_run(
     }
     drop(lines);
     recognizer.refine_with_reviews(&mut records, &mut reviews);
-    let deduped = deduplicate_paths_with_reviews(records, Some(&mut reviews));
+    let mut deduped = deduplicate_paths_with_reviews(records, Some(&mut reviews));
+    batch_db::resolve_dir_shapes(&mut *state.db.acquire().await?, &mut deduped, &mut reviews, &recognizer, false).await?;
     batch_db::dry_run_diff(&state.db, &deduped, &reviews, report).await
 }
 
@@ -1242,7 +1245,7 @@ async fn execute_sync_pipeline(state: &AppState, force: bool, reparse: bool) -> 
             };
             total_valid_records += deduped.len() as i32;
 
-            session.process_bucket(deduped).await?;
+            session.process_bucket(deduped, &recognizer).await?;
 
             let done = bucket_idx + 1;
             let pct = (40 + ((done * 50) / total_buckets) as u8).min(90);

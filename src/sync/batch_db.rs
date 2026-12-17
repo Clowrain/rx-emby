@@ -1,5 +1,6 @@
 use super::{compute_dir_key, encode_version_flags, physical_root_dir, FLAG_IS_SPECIAL, FLAG_MANUAL_OVERRIDE};
 use crate::sync::parser::ParsedStrmRecord;
+use super::recognizer::{apply_dir_shape_to_records, dir_shape_cache_key, words, Recognizer};
 use anyhow::{anyhow, Context, Result};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
@@ -422,6 +423,7 @@ async fn local_links(
 
 pub(crate) struct FolderMatch {
     rank: i32,
+    episodes_unresolved: bool,
     pub(crate) work_id: Option<i64>,
     pub(crate) confidence: i16,
     tmdb_id: Option<i32>,
@@ -447,6 +449,8 @@ fn group_links<'a>(
         tmdb_ids: HashSet<i32>,
         imdb_ids: HashSet<&'a str>,
         years: HashSet<i32>,
+        air_dates: HashSet<&'a str>,
+        episodes_unresolved: bool,
         titles: HashSet<&'a str>,
         reason: Option<&'static str>,
         external_id_conflict: bool,
@@ -461,8 +465,18 @@ fn group_links<'a>(
         folder.tmdb_ids.extend(rec.tmdb_id);
         folder.imdb_ids.extend(rec.imdb_id.as_deref());
         folder.years.extend(rec.year);
+        folder.episodes_unresolved |= rec.episodes_unresolved;
+        if rec.inferred_media_type == "tv" && folder.air_dates.len() < 3 {
+            folder.air_dates.extend(rec.air_date.as_deref());
+        }
         folder.titles.insert(&rec.clean_title);
-        folder.reason = folder.reason.or_else(|| reviews.get(&rec.path_hash).copied());
+        if rec.needs_dir_classify {
+            folder.reason = Some("目录形态待定性");
+        } else if rec.is_non_film {
+            folder.reason = Some("非影视合集目录");
+        } else {
+            folder.reason = folder.reason.or_else(|| reviews.get(&rec.path_hash).copied());
+        }
         folder.external_id_conflict |= rec.external_id_conflict;
         folder.tmdb_conflict_cleared |= rec.external_id_conflict && rec.tmdb_id.is_none();
         folder.imdb_conflict_cleared |= rec.external_id_conflict && rec.imdb_id.is_none();
@@ -478,7 +492,7 @@ fn group_links<'a>(
                     Some("同目录存在多个外部 ID")
                 } else if folder.media_types.len() > 1 || folder.titles.len() > 1 {
                     Some("同目录的片名或类型不一致")
-                } else if folder.years.iter().min().zip(folder.years.iter().max())
+                } else if folder.air_dates.len() < 3 && folder.years.iter().min().zip(folder.years.iter().max())
                     .is_some_and(|(a, b)| a.abs_diff(*b) > 1) {
                     Some("同目录的发行年份冲突")
                 } else {
@@ -487,6 +501,7 @@ fn group_links<'a>(
             });
             FolderMatch {
                 rank: 8, work_id: None, confidence: 3, reason, external_id_conflict,
+                episodes_unresolved: folder.episodes_unresolved,
                 tmdb_id: (!folder.tmdb_conflict_cleared && folder.tmdb_ids.len() == 1)
                     .then(|| folder.tmdb_ids.iter().next().copied())
                     .flatten(),
@@ -506,6 +521,10 @@ fn group_links<'a>(
         }
         let Some(link) = links.get(&rec.path_hash) else { continue; };
         let Some(work) = link.work_id else { continue; };
+        if link.rank > 2 && (rec.needs_dir_classify || rec.is_non_film
+            || folder.episodes_unresolved || folder.air_dates.len() >= 3) {
+            continue;
+        }
         if link.rank > 2 {
             // 自动复用仅允许命中经 TMDB 严格核验且非网盘目录的作品，且旧路径/标题缓存不能替代本次解析证据。
             if link.target_metadata_source.as_deref() != Some("tmdb")
@@ -1149,12 +1168,168 @@ fn record_digest(record: &ParsedStrmRecord) -> u64 {
         u8::from(record.is_special),
         u8::from(record.has_noise_prefix),
         u8::from(record.external_id_conflict),
+        u8::from(record.needs_dir_classify),
+        u8::from(record.episodes_unresolved),
+        u8::from(record.is_non_film),
     ]);
     hash.update(&(record.subtitles.len() as u64).to_le_bytes());
     for subtitle in &record.subtitles {
         string(&mut hash, subtitle);
     }
     hash.digest()
+}
+
+fn directory_fingerprint(files: &[ParsedStrmRecord], reviews: &HashMap<i64, &'static str>) -> i64 {
+    let mut directory = Xxh3::new();
+    directory.update(b"v2");
+    for record in files {
+        directory.update(&record_digest(record).to_le_bytes());
+        if let Some(reason) = reviews.get(&record.path_hash) {
+            directory.update(reason.as_bytes());
+        }
+    }
+    // 0 表示目录尚无可用于完整对账的指纹。
+    let content_hash = directory.digest() as i64;
+    if content_hash == 0 {
+        1
+    } else {
+        content_hash
+    }
+}
+
+// 截断同步的 content_hash 为 0。目录定性只依赖文件集，不依赖解析结果或数据库排序。
+pub(crate) fn dir_shape_fingerprint(files: &[ParsedStrmRecord]) -> i64 {
+    let mut paths: Vec<_> = files.iter().map(|r| r.path_hash).collect();
+    paths.sort_unstable();
+    let mut hash = Xxh3::new();
+    for path in paths {
+        hash.update(&path.to_le_bytes());
+    }
+    match hash.digest() as i64 {
+        0 => 1,
+        value => value,
+    }
+}
+
+pub(super) async fn resolve_dir_shapes(
+    conn: &mut sqlx::PgConnection,
+    records: &mut [ParsedStrmRecord],
+    reviews: &mut HashMap<i64, &'static str>,
+    recognizer: &Recognizer,
+    persist: bool,
+) -> Result<()> {
+    use crate::scraper::catalog_matcher::normalize_catalog_title;
+
+    if !records.iter().any(|r| r.needs_dir_classify) {
+        return Ok(());
+    }
+    records.sort_unstable_by(|a, b| {
+        (
+            !a.needs_dir_classify,
+            &a.root_dir,
+            &a.alist_path,
+            a.path_hash,
+        )
+            .cmp(&(
+                !b.needs_dir_classify,
+                &b.root_dir,
+                &b.alist_path,
+                b.path_hash,
+            ))
+    });
+    let count = records.partition_point(|r| r.needs_dir_classify);
+    let mut pending: Vec<_> = records[..count]
+        .chunk_by_mut(|a, b| a.root_dir == b.root_dir)
+        .map(|files| {
+            (
+                dir_shape_cache_key(&files[0].root_dir),
+                dir_shape_fingerprint(files),
+                files,
+            )
+        })
+        .collect();
+    for batch in pending.chunks_mut(1000) {
+        let keys: Vec<_> = batch.iter().map(|(key, _, _)| key.as_str()).collect();
+        let cached: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT lookup_key, payload FROM recognition_cache
+             WHERE cache_kind = 'dir_shape' AND lookup_key = ANY($1) AND payload IS NOT NULL",
+        )
+        .bind(keys)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut shapes = HashMap::new();
+        for (key, payload) in cached {
+            if let (Some(hash), Some(shape @ ("tv_folder" | "movie_bucket" | "non_film"))) =
+                (payload["content_hash"].as_i64(), payload["shape"].as_str())
+            {
+                shapes.insert((key, hash), shape.to_owned());
+            }
+        }
+        let mut samples = Vec::new();
+        for (idx, (key, hash, files)) in batch.iter().enumerate() {
+            if shapes.contains_key(&(key.clone(), *hash)) {
+                continue;
+            }
+            let mut sample = |kind: &str, name: &str| {
+                let name = words::apply(&recognizer.words, name, &mut Vec::new()).0;
+                let (title, year) = super::recognizer::scan_title_year(&name);
+                let norm = normalize_catalog_title(&title);
+                if !norm.is_empty() {
+                    samples.push(
+                        serde_json::json!({"idx": idx, "kind": kind, "norm": norm, "year": year}),
+                    );
+                }
+            };
+            sample("tv", &files[0].raw_folder_name);
+            for i in [0, files.len() / 2, files.len() - 1] {
+                if let Some((stem, _)) = super::parser::video_stem_container(&files[i].file_name) {
+                    sample("movie", stem);
+                }
+            }
+        }
+        if !samples.is_empty() {
+            let results: Vec<(i32, String)> = sqlx::query_as(
+                r#"WITH hits AS (
+                    SELECT s.idx, s.kind, s.norm,
+                           COALESCE('t:' || c.tmdb_id, 'i:' || c.imdb_id, 'r:' || c.id) AS identity_key
+                    FROM jsonb_to_recordset($1) AS s(idx int, kind text, norm text, year int)
+                    JOIN catalog_titles c ON c.media_type = s.kind AND c.norm_title = s.norm
+                        AND (s.year IS NULL OR c.year IS NULL OR abs(c.year - s.year) <= 1)
+                ), counts AS (
+                    SELECT idx, count(DISTINCT identity_key) FILTER (WHERE kind = 'tv') AS tv,
+                           count(DISTINCT identity_key) FILTER (WHERE kind = 'movie') AS movies,
+                           count(DISTINCT norm) FILTER (WHERE kind = 'movie') AS names
+                    FROM hits GROUP BY idx
+                )
+                SELECT idx, CASE WHEN movies >= 2 AND names >= 2 THEN 'movie_bucket' ELSE 'tv_folder' END
+                FROM counts WHERE (movies >= 2 AND names >= 2) OR (tv = 1 AND movies = 0)"#,
+            ).bind(serde_json::json!(samples)).fetch_all(&mut *conn).await?;
+            let mut writes = Vec::new();
+            for (idx, shape) in results {
+                let (key, hash, _) = &batch[idx as usize];
+                if persist {
+                    writes.push(serde_json::json!({"key": key, "payload": {
+                        "shape": shape, "content_hash": hash, "source": "catalog"
+                    }}));
+                }
+                shapes.insert((key.clone(), *hash), shape);
+            }
+            if !writes.is_empty() {
+                sqlx::query(
+                    "INSERT INTO recognition_cache (cache_kind, lookup_key, media_type, payload)
+                     SELECT 'dir_shape', x.key, '', x.payload FROM jsonb_to_recordset($1) AS x(key text, payload jsonb)
+                     ON CONFLICT (cache_kind, lookup_key, media_type) DO UPDATE
+                     SET payload = EXCLUDED.payload, updated_at = NOW()",
+                ).bind(serde_json::json!(writes)).execute(&mut *conn).await?;
+            }
+        }
+        for (key, hash, files) in batch {
+            if let Some(shape) = shapes.get(&(key.clone(), *hash)) {
+                apply_dir_shape_to_records(files, shape, reviews, &recognizer.words);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 流式分桶同步会话：将全量对账拆分为“按目录桶逐批 UPSERT + PG 临时表反连接删旧”，
@@ -1249,7 +1424,8 @@ impl<'a> SyncStreamSession<'a> {
         })
     }
 
-    pub(super) async fn process_bucket(&mut self, mut records: Vec<ParsedStrmRecord>) -> Result<()> {
+    pub(super) async fn process_bucket(&mut self, mut records: Vec<ParsedStrmRecord>, recognizer: &Recognizer) -> Result<()> {
+        resolve_dir_shapes(&mut self.tx, &mut records, &mut self.reviews, recognizer, !self.truncated).await?;
         // 顶层季目录也可能生成无父目录的逻辑根，需要合并到同一次写入。
         self.root_level_records.extend(records.extract_if(.., |record| {
             let (parent, _) = record.alist_path.rsplit_once('/').unwrap_or(("", ""));
@@ -1274,17 +1450,7 @@ impl<'a> SyncStreamSession<'a> {
         let mut fingerprints = HashMap::new();
         for files in records.chunk_by(|a, b| a.root_dir == b.root_dir) {
             let dir_key = compute_dir_key(&files[0].root_dir);
-            let mut directory = Xxh3::new();
-            directory.update(b"v2");
-            for record in files {
-                directory.update(&record_digest(record).to_le_bytes());
-                if let Some(reason) = self.reviews.get(&record.path_hash) {
-                    directory.update(reason.as_bytes());
-                }
-            }
-            // 0 表示目录尚无可用于完整对账的指纹。
-            let content_hash = directory.digest() as i64;
-            let content_hash = if content_hash == 0 { 1 } else { content_hash };
+            let content_hash = directory_fingerprint(files, &self.reviews);
             if !self.reparse && self.existing_fingerprints.get(&dir_key) == Some(&content_hash) {
                 self.unchanged_dirs.insert(dir_key);
             } else {
@@ -1355,6 +1521,8 @@ impl<'a> SyncStreamSession<'a> {
                     "tmdb_id": group.tmdb_id, "en_title": r.en_title, "imdb_id": group.imdb_id,
                     "parse_confidence": group.confidence, "parse_reason": group.reason,
                     "external_id_conflict": group.external_id_conflict,
+                    "episodes_unresolved": group.episodes_unresolved,
+                    "needs_dir_classify": r.needs_dir_classify && !group.episodes_unresolved,
                     "work_id": group.work_id,
                     "manual_lock": manual_roots.contains(r.root_dir.as_str()),
                     })
@@ -1381,19 +1549,21 @@ impl<'a> SyncStreamSession<'a> {
                 let rows: Vec<(i64, String, bool, Option<i64>)> = sqlx::query_as(
                     r#"INSERT INTO sync_folders (dir_key, content_hash, file_count, root_dir, raw_folder_name, clean_title, year,
                            inferred_media_type, category, parsed_tmdb_id, en_title, parsed_imdb_id,
-                           parse_version, parse_confidence, parse_reason, external_id_conflict, work_id, match_tier, scrape_state, is_locked, conflict_kind)
+                           parse_version, parse_confidence, parse_reason, external_id_conflict, episodes_unresolved, work_id, match_tier, scrape_state, is_locked, conflict_kind)
                        SELECT x.dir_key, x.content_hash, x.file_count, x.root_dir, left(x.raw_folder_name, 255), left(x.clean_title, 255), x.year,
-                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 2, x.parse_confidence, x.parse_reason, x.external_id_conflict, x.work_id,
+                           x.media_type, x.category, x.tmdb_id, left(x.en_title, 255), x.imdb_id, 2, x.parse_confidence, x.parse_reason, x.external_id_conflict, x.episodes_unresolved, x.work_id,
                            CASE WHEN x.work_id IS NULL OR x.manual_lock THEN 0 ELSE 1 END,
-                           CASE WHEN x.work_id IS NULL THEN 'pending'
+                           CASE WHEN x.work_id IS NULL AND x.needs_dir_classify THEN 'pending_classify'
+                                WHEN x.work_id IS NULL THEN 'pending'
                                 WHEN w.metadata_source = 'local' THEN 'local_verified'
                                 ELSE 'verified' END, x.manual_lock, 0::smallint
                        FROM jsonb_to_recordset($1::jsonb) AS x(dir_key bigint, content_hash bigint, file_count int, root_dir text, raw_folder_name text,
                            clean_title text, year smallint, media_type text, category text, tmdb_id int,
-                           en_title text, imdb_id text, parse_confidence smallint, parse_reason text, external_id_conflict boolean, work_id bigint, manual_lock boolean)
+                           en_title text, imdb_id text, parse_confidence smallint, parse_reason text, external_id_conflict boolean, episodes_unresolved boolean, needs_dir_classify boolean, work_id bigint, manual_lock boolean)
                        LEFT JOIN media_works w ON w.id = x.work_id
                        ON CONFLICT (dir_key) DO UPDATE SET
                            content_hash = EXCLUDED.content_hash,
+                           episodes_unresolved = EXCLUDED.episodes_unresolved,
                            raw_folder_name = CASE WHEN sync_folders.is_locked THEN sync_folders.raw_folder_name ELSE EXCLUDED.raw_folder_name END,
                            clean_title = CASE WHEN sync_folders.is_locked THEN sync_folders.clean_title ELSE EXCLUDED.clean_title END,
                            year = CASE WHEN sync_folders.is_locked THEN sync_folders.year ELSE EXCLUDED.year END,
@@ -1415,7 +1585,7 @@ impl<'a> SyncStreamSession<'a> {
                            is_locked = sync_folders.is_locked OR EXCLUDED.is_locked,
                            (scrape_state, conflict_reason, conflict_kind, retry_count, next_retry_at) = (
                                SELECT CASE WHEN sync_folders.is_locked THEN sync_folders.scrape_state
-                                           WHEN EXCLUDED.work_id IS NOT NULL THEN EXCLUDED.scrape_state
+                                           WHEN EXCLUDED.work_id IS NOT NULL OR EXCLUDED.scrape_state = 'pending_classify' THEN EXCLUDED.scrape_state
                                            WHEN reset OR sync_folders.parse_version < 2 THEN 'pending'
                                            ELSE sync_folders.scrape_state END,
                                       CASE WHEN NOT reset THEN sync_folders.conflict_reason END,
@@ -1424,6 +1594,9 @@ impl<'a> SyncStreamSession<'a> {
                                       CASE WHEN NOT reset THEN sync_folders.next_retry_at END
                                FROM (SELECT NOT sync_folders.is_locked AND (
                                    $2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
+                                   OR sync_folders.scrape_state = 'pending_classify' OR EXCLUDED.scrape_state = 'pending_classify'
+                                   OR EXCLUDED.episodes_unresolved
+                                   OR (EXCLUDED.parse_reason = '非影视合集目录') IS TRUE
                                    OR (sync_folders.scrape_state IN ('conflict', 'failed') AND
                                        (sync_folders.parsed_tmdb_id, sync_folders.parsed_imdb_id, sync_folders.parse_confidence,
                                         sync_folders.clean_title, sync_folders.en_title, sync_folders.year,
@@ -1962,7 +2135,7 @@ pub(crate) async fn refresh_work_counts(
     Ok(())
 }
 
-pub(super) async fn refresh_sync_dirs(conn: &mut sqlx::PgConnection, folders: &[i64]) -> Result<()> {
+pub(crate) async fn refresh_sync_dirs(conn: &mut sqlx::PgConnection, folders: &[i64]) -> Result<()> {
     if folders.is_empty() {
         return Ok(());
     }
@@ -2043,6 +2216,10 @@ use crate::sync::parser::ParsedStrmRecord;
             clean_title: "Test".to_string(),
             en_title: None,
             year: Some(2024),
+            file_year: None,
+            needs_dir_classify: false,
+            episodes_unresolved: false,
+            is_non_film: false,
             tmdb_id,
             imdb_id: None,
             air_date: None,
