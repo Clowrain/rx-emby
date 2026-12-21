@@ -666,6 +666,7 @@ pub fn spawn_scrape_worker(
                 while priority_rx.try_recv().is_ok() {}
             }
             if state.scraper.runtime.is_paused() {
+                poll_delay = Duration::ZERO;
                 tokio::select! {
                     _ = state.shutdown_token.cancelled() => {
                         info!("收到停机信号，刮削调度器退出");
@@ -715,6 +716,7 @@ pub fn spawn_scrape_worker(
                 if let Some((t, _)) = task {
                     let _ = state.scraper.priority_tx.try_send(t);
                 }
+                poll_delay = Duration::ZERO;
                 continue;
             }
             let cfg = state.config.load();
