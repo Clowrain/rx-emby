@@ -2775,15 +2775,17 @@ struct DatedEpisode {
 
 async fn align_dated_episodes(state: &AppState, work_id: i64, specials_available: bool) -> Result<()> {
     let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT id FROM media_works WHERE id=$1 FOR NO KEY UPDATE")
-        .bind(work_id).execute(&mut *tx).await?;
-    let files: Vec<DatedFile> = sqlx::query_as(
+    // 与 SyncStreamSession 保持一致的锁序：先按主键序锁 sync_files，再锁 media_works，避免同步与分集对齐 AB-BA 死锁。
+    let mut files: Vec<DatedFile> = sqlx::query_as(
         "SELECT sf.id,sf.file_name,sf.season_number,sf.episode_number,sf.air_date,sf.sub_title,(sf.flags & $2) <> 0 AS is_special
          FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id
          WHERE f.work_id=$1 AND NOT f.is_ignored AND (sf.flags & $3) = 0 AND sf.air_date IS NOT NULL
-         ORDER BY sf.air_date,sf.id FOR UPDATE OF sf",
+         ORDER BY sf.id FOR UPDATE OF sf",
     ).bind(work_id).bind(FLAG_IS_SPECIAL).bind(FLAG_MANUAL_OVERRIDE).fetch_all(&mut *tx).await?;
     if files.is_empty() { return Ok(()); }
+    files.sort_by(|a, b| a.air_date.cmp(&b.air_date).then_with(|| a.id.cmp(&b.id)));
+    sqlx::query("SELECT id FROM media_works WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(work_id).execute(&mut *tx).await?;
     let mut episodes: Vec<DatedEpisode> = sqlx::query_as(
         "SELECT season_number,episode_number,title,air_date FROM work_episodes
          WHERE work_id=$1 AND (season_number=0 OR air_date IS NOT NULL)",
