@@ -102,7 +102,7 @@ use tokio::{
     sync::{mpsc, Notify},
     time::sleep,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 async fn invalidate_work_image_meta(
     cache: &moka::future::Cache<String, Option<(String, String)>>,
@@ -186,6 +186,7 @@ pub struct ScrapeRuntime {
     control_epoch: AtomicU64,
     control_lock: std::sync::Mutex<()>,
     last_finished_unix: AtomicI64,
+    next_poll_unix: AtomicI64,
     batch_total: AtomicUsize,
     batch_done: AtomicUsize,
     batch_succeeded: AtomicUsize,
@@ -213,6 +214,7 @@ impl Drop for ScrapeActivity<'_> {
             self.0
                 .last_finished_unix
                 .store(Utc::now().timestamp(), Ordering::Relaxed);
+            self.0.set_current_item(None);
         }
     }
 }
@@ -531,7 +533,6 @@ impl ScrapeRuntime {
         let batch_succeeded = self.batch_succeeded.load(Ordering::Relaxed);
         let batch_failed = self.batch_failed.load(Ordering::Relaxed);
         let task_name = self.task_name.lock().ok().and_then(|g| g.clone());
-        let current_item = self.current_item.lock().ok().and_then(|g| g.clone());
         let pending_remaining = (pending_db_count + refresh_db_count).max(0);
 
         let batch_active = batch_total > 0 && batch_done < batch_total;
@@ -550,6 +551,20 @@ impl ScrapeRuntime {
         } else {
             "idle"
         };
+
+        let current_item = self.current_item.lock().ok().and_then(|g| g.clone()).or_else(|| {
+            if !active && running {
+                let rem = self.next_poll_unix.load(Ordering::Relaxed) - Utc::now().timestamp();
+                if rem > 0 {
+                    return Some(if rem >= 60 {
+                        format!("等待下轮调度（{} 分 {} 秒后）", rem / 60, rem % 60)
+                    } else {
+                        format!("等待下轮调度（{} 秒后）", rem)
+                    });
+                }
+            }
+            None
+        });
 
         let effective_total = if batch_total > 0 {
             batch_total.max(batch_done + pending_remaining as usize)
@@ -660,8 +675,25 @@ pub fn spawn_scrape_worker(
                     _ = sleep(Duration::from_secs(2)) => continue,
                 }
             }
+            if poll_delay >= Duration::from_secs(2) {
+                let next_unix = Utc::now()
+                    .timestamp()
+                    .saturating_add(poll_delay.as_secs() as i64);
+                state
+                    .scraper
+                    .runtime
+                    .next_poll_unix
+                    .store(next_unix, Ordering::Relaxed);
+            } else {
+                state
+                    .scraper
+                    .runtime
+                    .next_poll_unix
+                    .store(0, Ordering::Relaxed);
+            }
             let task = tokio::select! {
                 _ = state.shutdown_token.cancelled() => {
+                    state.scraper.runtime.next_poll_unix.store(0, Ordering::Relaxed);
                     info!("收到停机信号，刮削调度器退出");
                     break;
                 }
@@ -669,6 +701,11 @@ pub fn spawn_scrape_worker(
                 _ = state.scraper.runtime.wake.notified() => None,
                 _ = sleep(poll_delay) => None,
             };
+            state
+                .scraper
+                .runtime
+                .next_poll_unix
+                .store(0, Ordering::Relaxed);
             if state.scraper.runtime.is_auto_suppressed() {
                 while priority_rx.try_recv().is_ok() {}
                 poll_delay = Duration::from_secs(600);
@@ -690,7 +727,7 @@ pub fn spawn_scrape_worker(
             {
                 let _activity = runtime.begin_task();
                 if let Err(err) = llm::run_llm_batch_once(&state, true).await {
-                    debug!("手动触发目录定性失败: {err:#}");
+                    warn!("手动触发目录定性失败: {err:#}");
                 }
                 poll_delay = Duration::from_millis(200);
                 continue;
@@ -725,7 +762,7 @@ pub fn spawn_scrape_worker(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            debug!("后台 LLM 批量兜底跳过或失败: {e:#}");
+                            warn!("后台 LLM 批量兜底跳过或失败: {e:#}");
                         }
                     }
                 }

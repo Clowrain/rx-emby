@@ -925,6 +925,11 @@ async fn classify_pending_directories(state: &AppState, limit: usize, requested:
     if rows.is_empty() {
         return Ok(None);
     }
+    let _activity = state.scraper.runtime.begin_task();
+    state
+        .scraper
+        .runtime
+        .set_current_item(Some(format!("LLM 目录形态定性（{} 个目录）", rows.len())));
     let input: Vec<_> = rows.iter().enumerate().map(|(i, row)| {
         let samples: Vec<_> = shape_samples(&row.names).into_iter()
             .map(|name| sanitize_sample_cell(name, 80)).collect();
@@ -1267,6 +1272,11 @@ pub async fn run_llm_batch_once(
             skipped_reason: Some("没有待 LLM 处理的未命中目录".into()),
         });
     }
+    let _activity = state.scraper.runtime.begin_task();
+    state
+        .scraper
+        .runtime
+        .set_current_item(Some(format!("LLM 批量语义清洗（{} 个目录）", rows.len())));
 
     let control_epoch_before = state.scraper.runtime.control_epoch();
     let parsed_map = call_llm_batch(state, &rows, true).await?;
