@@ -10,6 +10,26 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "版本号递增方式（日常 push main 自动 patch +1；手动发大/次版本选 minor / major / custom）"
+        type: choice
+        required: true
+        default: minor
+        options:
+          - minor
+          - major
+          - patch
+          - custom
+      custom_version:
+        description: "自定义版本号（仅当 bump=custom 时生效，例如 2.0.0 或 v2.0.0）"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -19,12 +39,103 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          EVENT="${{ github.event_name }}"
+          REF_TYPE="${{ github.ref_type }}"
+          REF_NAME="${{ github.ref_name }}"
+          BUMP="${{ inputs.bump }}"
+          CUSTOM="${{ inputs.custom_version }}"
+
+          if [ "$EVENT" = "pull_request" ]; then
+            PR_NUM="${{ github.event.pull_request.number }}"
+            echo "version=0.0.0-pr.${PR_NUM}" >> "$GITHUB_OUTPUT"
+            echo "minor=0.0" >> "$GITHUB_OUTPUT"
+            echo "should_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            RAW="${REF_NAME#v}"
+            if [[ ! "$RAW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag '${REF_NAME}' 必须符合 vX.Y.Z 语义化版本格式"
+              exit 1
+            fi
+            IFS='.' read -r MAJ MIN PAT <<< "$RAW"
+            echo "version=${RAW}" >> "$GITHUB_OUTPUT"
+            echo "minor=${MAJ}.${MIN}" >> "$GITHUB_OUTPUT"
+            echo "should_tag=false" >> "$GITHUB_OUTPUT"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "Using pushed tag version: v${RAW}"
+            exit 0
+          fi
+
+          LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$BUMP" = "custom" ]; then
+              RAW="${CUSTOM#v}"
+              if [[ ! "$RAW" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::自定义版本号 '${CUSTOM}' 无效，请填写如 2.0.0"
+                exit 1
+              fi
+              if git rev-parse -q --verify "refs/tags/v${RAW}" >/dev/null; then
+                echo "::error::Tag v${RAW} 已存在，请换一个更高的版本号"
+                exit 1
+              fi
+              NEXT="$RAW"
+            elif [ -z "$LATEST_TAG" ]; then
+              NEXT="1.0.0"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "${LATEST_TAG#v}"
+              case "$BUMP" in
+                major) NEXT="$((MAJ + 1)).0.0" ;;
+                minor) NEXT="${MAJ}.$((MIN + 1)).0" ;;
+                patch) NEXT="${MAJ}.${MIN}.$((PAT + 1))" ;;
+                *)
+                  echo "::error::未知 bump 类型: ${BUMP}"
+                  exit 1
+                  ;;
+              esac
+            fi
+            SHOULD_TAG="true"
+          else
+            # push to main: 若当前 commit 已有版本 tag 则复用（防止重跑重复跳号），否则 patch + 1
+            EXISTING_AT_HEAD="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            if [ -n "$EXISTING_AT_HEAD" ]; then
+              NEXT="${EXISTING_AT_HEAD#v}"
+              SHOULD_TAG="false"
+            elif [ -z "$LATEST_TAG" ]; then
+              NEXT="1.0.0"
+              SHOULD_TAG="true"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "${LATEST_TAG#v}"
+              NEXT="${MAJ}.${MIN}.$((PAT + 1))"
+              SHOULD_TAG="true"
+            fi
+          fi
+
+          IFS='.' read -r MAJ MIN PAT <<< "$NEXT"
+          echo "version=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "minor=${MAJ}.${MIN}" >> "$GITHUB_OUTPUT"
+          echo "should_tag=${SHOULD_TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_release=true" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: v${NEXT} (latest_tag=${LATEST_TAG:-none}, should_tag=${SHOULD_TAG})"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -46,12 +157,10 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=ref,event=branch
+            type=raw,value=${{ steps.ver.outputs.version }},enable=${{ steps.ver.outputs.is_release == 'true' }}
+            type=raw,value=${{ steps.ver.outputs.minor }},enable=${{ steps.ver.outputs.is_release == 'true' }}
+            type=raw,value=latest,enable=${{ steps.ver.outputs.is_release == 'true' }}
             type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
@@ -60,11 +169,81 @@ jobs:
           file: ./Dockerfile
           platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
+          provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            APP_VERSION=${{ github.ref_type == 'tag' && github.ref_name || '' }}
+            APP_VERSION=${{ steps.ver.outputs.version }}
             GIT_SHA=${{ github.sha }}
             GIT_BRANCH=${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Create and push Git version tag
+        if: github.event_name != 'pull_request' && steps.ver.outputs.should_tag == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v${{ steps.ver.outputs.version }}"
+          git tag "$TAG" "${{ github.sha }}"
+          git push origin "refs/tags/${TAG}"
+          echo "Created and pushed tag ${TAG}"
+
+      - name: Clean up untagged GHCR versions
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OWNER="${{ github.repository_owner }}"
+          PKG="${{ github.event.repository.name }}"
+          REPO_LOWER="$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
+
+          if gh api "/orgs/${OWNER}/packages/container/${PKG}/versions?per_page=1" >/dev/null 2>&1; then
+            API_BASE="/orgs/${OWNER}/packages/container/${PKG}/versions"
+          else
+            API_BASE="/users/${OWNER}/packages/container/${PKG}/versions"
+          fi
+
+          VERSIONS_JSON="$(gh api --paginate --slurp "${API_BASE}?per_page=100" | jq 'add // []')"
+          TAGGED_COUNT="$(echo "$VERSIONS_JSON" | jq '[.[] | select((.metadata.container.tags // []) | length > 0)] | length')"
+          if [ "$TAGGED_COUNT" -eq 0 ]; then
+            echo "未发现带标签的镜像版本，跳过清理以防误删"
+            exit 0
+          fi
+
+          GHCR_TOKEN="$(curl -fsSL -u "${{ github.actor }}:${GH_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPO_LOWER}:pull" | jq -r '.token')"
+
+          KEEP_FILE="$(mktemp)"
+          trap 'rm -f "$KEEP_FILE"' EXIT
+
+          # 收集所有有标签版本及其多架构子 manifest 的 digest，防止误删活跃子镜像
+          while IFS= read -r DIGEST; do
+            [ -z "$DIGEST" ] && continue
+            echo "$DIGEST" >> "$KEEP_FILE"
+            if ! MANIFEST="$(curl -fsSL \
+              -H "Authorization: Bearer ${GHCR_TOKEN}" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/${REPO_LOWER}/manifests/${DIGEST}")"; then
+              echo "::warning::读取 manifest ${DIGEST} 失败，为避免误删多架构子层，本次跳过清理"
+              exit 0
+            fi
+            echo "$MANIFEST" | jq -r '.manifests[]?.digest // empty' >> "$KEEP_FILE"
+          done < <(echo "$VERSIONS_JSON" | jq -r '.[] | select((.metadata.container.tags // []) | length > 0) | .name')
+
+          DELETED=0
+          SKIPPED_CHILD=0
+          while IFS=$'\t' read -r VER_ID DIGEST; do
+            [ -z "$VER_ID" ] && continue
+            if grep -Fxq "$DIGEST" "$KEEP_FILE"; then
+              SKIPPED_CHILD=$((SKIPPED_CHILD + 1))
+              continue
+            fi
+            gh api -X DELETE "${API_BASE}/${VER_ID}" >/dev/null
+            DELETED=$((DELETED + 1))
+          done < <(echo "$VERSIONS_JSON" | jq -r '.[] | select((.metadata.container.tags // []) | length == 0) | [.id, .name] | @tsv')
+
+          echo "GHCR 悬空镜像清理完成：删除 ${DELETED} 个悬空版本，保留 ${SKIPPED_CHILD} 个活跃多架构子层"
