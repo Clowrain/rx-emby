@@ -721,7 +721,7 @@ async fn load_uncached_no_match_folders(db: &PgPool, limit: usize) -> Result<Vec
             "SELECT id, file_count, root_dir, raw_folder_name FROM sync_folders
              WHERE scrape_state IN ('no_match','conflict') AND NOT is_ignored AND NOT is_locked
                AND parse_reason IS DISTINCT FROM '电影拆分目标冲突'
-               AND NOT episodes_unresolved AND parse_reason IS DISTINCT FROM '非影视合集目录'
+               AND parse_reason IS DISTINCT FROM '非影视合集目录'
                AND (next_retry_at IS NULL OR next_retry_at <= NOW())
                AND work_id IS NULL AND (file_count, id) < ($1, $2)
              ORDER BY file_count DESC, id DESC LIMIT 512",
@@ -742,7 +742,7 @@ async fn load_uncached_no_match_folders(db: &PgPool, limit: usize) -> Result<Vec
                 WHERE f.scrape_state IN ('no_match','conflict') AND NOT f.is_ignored
                   AND f.parse_reason IS DISTINCT FROM '电影拆分目标冲突'
                   AND NOT f.is_locked AND f.work_id IS NULL
-                  AND NOT f.episodes_unresolved AND f.parse_reason IS DISTINCT FROM '非影视合集目录'
+                  AND f.parse_reason IS DISTINCT FROM '非影视合集目录'
                   AND (f.next_retry_at IS NULL OR f.next_retry_at <= NOW())
             ), candidates AS MATERIALIZED (
                 SELECT p.* FROM priced p
@@ -1290,7 +1290,7 @@ pub async fn run_llm_batch_once(
             let current_hash: Option<i64> = sqlx::query_scalar(
                 "SELECT content_hash FROM sync_folders
                  WHERE id=$1 AND work_id IS NULL AND NOT is_locked AND NOT is_ignored
-                   AND NOT episodes_unresolved AND parse_reason IS DISTINCT FROM '非影视合集目录'
+                   AND parse_reason IS DISTINCT FROM '非影视合集目录'
                    AND scrape_state IN ('no_match','conflict')
                  FOR UPDATE",
             )
@@ -1318,7 +1318,7 @@ pub async fn run_llm_batch_once(
         let locked: Option<(i64, String, String, String)> = sqlx::query_as(
             "SELECT content_hash, root_dir, raw_folder_name, inferred_media_type FROM sync_folders
              WHERE id=$1 AND NOT is_locked AND NOT is_ignored AND work_id IS NULL
-               AND NOT episodes_unresolved AND parse_reason IS DISTINCT FROM '非影视合集目录'
+               AND parse_reason IS DISTINCT FROM '非影视合集目录'
                AND scrape_state IN ('no_match','conflict')
              FOR UPDATE",
         )

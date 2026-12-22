@@ -110,7 +110,7 @@ pub(super) async fn test_recognizer(
             };
             if g.is_manual() { "manual" }
             else if g.work_id.is_some() { "reuse" }
-            else if g.is_non_film || g.episodes_unresolved { unmatched }
+            else if g.is_non_film { unmatched }
             else if g.needs_dir_classify { "classify" }
             else if g.confidence == 3 { "verify" }
             else if g.confidence == 2 { "exact" }

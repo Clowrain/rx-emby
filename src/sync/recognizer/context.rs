@@ -482,8 +482,57 @@ fn is_year(name: &str) -> bool {
 }
 
 fn scan_dir(path: &str, rules: &[words::Word]) -> tokens::Tokens {
-    let leaf = path.rsplit('/').next().unwrap_or_default();
-    tokens::scan(&words::apply(rules, leaf, &mut Vec::new()).0)
+    let mut cur = path;
+    let mut first: Option<tokens::Tokens> = None;
+    let mut inherited_season: Option<i32> = None;
+    while let Some(leaf) = cur.rsplit('/').next() {
+        if leaf.is_empty() {
+            break;
+        }
+        let mut token = tokens::scan(&words::apply(rules, leaf, &mut Vec::new()).0);
+        let aux = token.title.is_empty()
+            || parser::is_auxiliary_subdir(leaf)
+            || parser::is_auxiliary_subdir(&token.title);
+        if !aux {
+            if token.season.is_none() {
+                token.season = inherited_season;
+            }
+            // 若当前作品目录缺年份，且直接父目录同名并带年份（如 `死神(2004)/死神366全集`），继承父目录年份。
+            if token.year.is_none() {
+                if let Some((above, _)) = cur.rsplit_once('/') {
+                    let parent_leaf = above.rsplit('/').next().unwrap_or_default();
+                    if !parent_leaf.is_empty()
+                        && !parser::is_category_bucket_dir(parent_leaf)
+                        && !parser::is_collection_or_category_folder(parent_leaf)
+                    {
+                        let parent_tok =
+                            tokens::scan(&words::apply(rules, parent_leaf, &mut Vec::new()).0);
+                        if parent_tok.year.is_some()
+                            && tokens::title_key(&parent_tok.title) == tokens::title_key(&token.title)
+                        {
+                            token.year = parent_tok.year;
+                        }
+                    }
+                }
+            }
+            return token;
+        }
+        inherited_season = inherited_season.or(token.season);
+        first.get_or_insert(token);
+        // 纯版本/语种/正片容器子目录向上继承非合集、非分类的父目录；父目录为合集桶（如 `【合集】迪士尼动画/国语版`、`更新合集11/英语`）时停止。
+        let Some((above, _)) = cur.rsplit_once('/') else {
+            break;
+        };
+        let parent_leaf = above.rsplit('/').next().unwrap_or_default();
+        if parent_leaf.is_empty()
+            || parser::is_category_bucket_dir(parent_leaf)
+            || parser::is_collection_or_category_folder(parent_leaf)
+        {
+            break;
+        }
+        cur = above;
+    }
+    first.unwrap_or_else(|| tokens::scan(""))
 }
 
 fn directory_episode(leaf: &str) -> Option<i32> {

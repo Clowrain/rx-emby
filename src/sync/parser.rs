@@ -305,6 +305,13 @@ pub(super) fn is_auxiliary_subdir(dir_name: &str) -> bool {
             | "tv版"
             | "动画版"
             | "正片"
+            | "高码版"
+            | "修复版"
+            | "重制版"
+            | "总集"
+            | "总集篇"
+            | "双语版"
+            | "收藏版"
     )
 }
 
@@ -444,7 +451,7 @@ pub(super) fn is_category_bucket_dir(seg: &str) -> bool {
 
 pub(super) fn is_collection_or_category_folder(seg: &str) -> bool {
     static COLLECTION: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)(?:^(?:合集|全集|系列|演唱会|collection)$|[【\[（(](?:合集|全集|系列|演唱会|collection)[】\]）)]|(?:合集|全集|系列电影|电影宇宙|漫威宇宙|扩展宇宙|x战警宇宙|招魂宇宙|怪兽宇宙)$|(?:^|[ ._-])collection$)").unwrap()
+        Regex::new(r"(?i)(?:^(?:合集|全集|系列|演唱会|collection)$|[【\[（(](?:合集|全集|系列|演唱会|collection)[】\]）)]|(?:合集\s*[-_]?\s*\d*|全集|系列电影|电影宇宙|漫威宇宙|扩展宇宙|x战警宇宙|招魂宇宙|怪兽宇宙)$|(?:^|[ ._-])collection$)").unwrap()
     });
     let trimmed = seg.trim();
     if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {

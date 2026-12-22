@@ -167,8 +167,8 @@ async fn get_playback_info_inner(
         let sid = raw_sid
             .parse::<i64>()
             .map_err(|_| (StatusCode::BAD_REQUEST, "无效的源 ID".to_string()))?;
-        let src_meta: Option<(i64, i32, i32)> = sqlx::query_as(
-            "SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4 FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
+        let src_meta: Option<(i64, i32, i32, bool)> = sqlx::query_as(
+            "SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4, f.episodes_unresolved FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id WHERE sf.id = $1 AND f.work_id IS NOT NULL AND f.is_ignored = FALSE",
         )
         .bind(sid)
         .fetch_optional(&state.db)
@@ -176,9 +176,9 @@ async fn get_playback_info_inner(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         match src_meta {
-            Some((wid, snum, epnum)) => {
+            Some((wid, snum, epnum, episodes_unresolved)) => {
                 let (_, _, category) = ensure_media_accessible(&state, &user_id, wid).await?;
-                if category == crate::scraper::browse_tree::BROWSE_CATEGORY {
+                if category == crate::scraper::browse_tree::BROWSE_CATEGORY || episodes_unresolved {
                     build_media_sources_for_browse_file(&state, &token, &session_id, wid, sid).await?
                 } else {
                     build_media_sources_for_episode(&state, &token, &session_id, wid, snum, epnum).await?

@@ -118,13 +118,6 @@ async fn invalidate_work_image_meta(
     }
 }
 
-#[derive(sqlx::FromRow)]
-struct PendingFolderTask {
-    #[sqlx(flatten)]
-    folder: PendingFolderRow,
-    episodes_unresolved: bool,
-}
-
 #[derive(sqlx::FromRow, Debug)]
 struct PendingFolderRow {
     id: i64,
@@ -983,6 +976,62 @@ fn normalize_for_match(s: &str) -> String {
     crate::sync::recognizer::title_key(s)
 }
 
+fn strip_tmdb_title_suffix(title: &str) -> &str {
+    let mut cur = title.trim();
+    loop {
+        let next = [
+            "3D动画版", "3d动画版", "TV动画版", "tv动画版", "动画版", "TV版", "tv版",
+            "合集", "全集", "系列",
+        ]
+        .iter()
+        .find_map(|suffix| cur.strip_suffix(suffix))
+        .map(|head| head.trim_end_matches(|c: char| c.is_whitespace() || ":：·-—_.".contains(c)));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() => cur = trimmed,
+            _ => return cur,
+        }
+    }
+}
+
+fn tmdb_id_title_matches(
+    local_title: &str,
+    tmdb_title: &str,
+    tmdb_orig: Option<&str>,
+    alternative_titles: &[String],
+) -> bool {
+    let stripped = strip_tmdb_title_suffix(local_title);
+    let han = |c: char| ('\u{3400}'..='\u{9fff}').contains(&c);
+    let meaningful_overlap = |local: &str, remote: &str| {
+        let l = normalize_for_match(local);
+        let r = normalize_for_match(remote);
+        if l.is_empty() || r.is_empty() {
+            return false;
+        }
+        let shorter = if l.chars().count() <= r.chars().count() { &l } else { &r };
+        let short_ok = shorter.chars().filter(|&c| han(c)).count() >= 2
+            || shorter.chars().filter(char::is_ascii_alphanumeric).count() >= 4;
+        if short_ok && (l.contains(&r) || r.contains(&l)) {
+            return true;
+        }
+        if l.chars().zip(l.chars().skip(1))
+            .any(|(a, b)| han(a) && han(b) && r.contains(&format!("{a}{b}")))
+        {
+            return true;
+        }
+        short_ok && resolver::similarity(local, remote) >= 60
+    };
+    let check_pair = |local: &str, remote: &str| {
+        titles_similar(local, remote, None) || meaningful_overlap(local, remote)
+    };
+    std::iter::once(tmdb_title)
+        .chain(tmdb_orig)
+        .chain(alternative_titles.iter().map(String::as_str))
+        .any(|remote| {
+            check_pair(local_title, remote)
+                || (stripped != local_title && check_pair(stripped, remote))
+        })
+}
+
 fn titles_similar(local_title: &str, tmdb_title: &str, tmdb_orig: Option<&str>) -> bool {
     let threshold = if eligible_yearless_title(local_title) { 90 } else { 100 };
     std::iter::once(tmdb_title).chain(tmdb_orig)
@@ -1182,14 +1231,14 @@ async fn scrape_single_folder_inner(
     reuse_no_match: bool,
 ) -> Result<()> {
     let _activity = state.scraper.runtime.begin_task();
-    let row: Option<PendingFolderTask> = sqlx::query_as(
-        "SELECT id, content_hash, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, parse_reason, external_id_conflict, episodes_unresolved, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
+    let row: Option<PendingFolderRow> = sqlx::query_as(
+        "SELECT id, content_hash, root_dir, raw_folder_name, inferred_media_type, category, parsed_tmdb_id, parsed_imdb_id, parse_reason, external_id_conflict, en_title, clean_title, year::int AS year, parse_confidence, retry_count, scrape_state, work_id, is_locked FROM sync_folders WHERE id = $1",
     )
     .bind(folder_id)
     .fetch_optional(&state.db)
     .await?;
 
-    let Some(PendingFolderTask { mut folder, episodes_unresolved }) = row else {
+    let Some(mut folder) = row else {
         return Ok(());
     };
     state
@@ -1201,12 +1250,7 @@ async fn scrape_single_folder_inner(
         return Ok(());
     }
 
-    if folder.is_locked || (episodes_unresolved && folder.work_id.is_some()
-        && sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM recognition_cache WHERE cache_kind='manual_override'
-             AND lookup_key=$1 AND work_id=$2)",
-        ).bind(&folder.root_dir).bind(folder.work_id).fetch_one(&state.db).await?)
-    {
+    if folder.is_locked {
         if let Some(wid) = folder.work_id {
             if is_p0 {
                 scrape_work_seasons_by_id(state, wid, true).await?;
@@ -1217,7 +1261,7 @@ async fn scrape_single_folder_inner(
     }
 
     // 管理端重刮或恢复暂停会重置为 pending，待定目录仍须先按物理目录定性。
-    if !episodes_unresolved && folder.scrape_state == "pending" && folder.work_id.is_none()
+    if folder.scrape_state == "pending" && folder.work_id.is_none()
         && folder.parse_reason.as_deref() == Some("目录形态待定性")
     {
         sqlx::query(
@@ -1228,13 +1272,14 @@ async fn scrape_single_folder_inner(
         return Ok(());
     }
     let effective_hash = llm::effective_llm_content_hash(&state.db, folder.id, folder.content_hash).await?;
-    if episodes_unresolved || folder.parse_reason.as_deref() == Some("非影视合集目录") {
+    // 集号提取（episodes_unresolved）与作品海报刮削解耦：仅非影视合集直转 Tier 4，同集碰撞目录照常刮削海报并在分集层按文件名展示。
+    if folder.parse_reason.as_deref() == Some("非影视合集目录") {
         let mut tx = state.db.begin().await?;
         if folder.scrape_state == "verified" {
             sqlx::query(
                 "UPDATE sync_folders SET scrape_state='pending'
                  WHERE id=$1 AND scrape_state='verified' AND NOT is_locked AND NOT is_ignored
-                   AND (episodes_unresolved OR parse_reason='非影视合集目录')",
+                   AND parse_reason='非影视合集目录'",
             ).bind(folder.id).execute(&mut *tx).await?;
         }
         return resolver::route_tier4(state, tx, folder.id, effective_hash).await;
@@ -1720,11 +1765,14 @@ async fn resolve_folder(
     if let Some(id) = folder.parsed_tmdb_id {
         let matches = |title: &str, original: Option<&str>, aliases: &[String], year| {
             year_matches(folder.year, year) && titles.iter().any(|name| {
-                !crate::sync::parser::is_generic_non_title(name) && verify_tmdb_match(TmdbMatch {
+                !crate::sync::parser::is_generic_non_title(name) && (verify_tmdb_match(TmdbMatch {
                     clean_title: name, local_year: folder.year, ep_count, max_season,
                     strict_title_check: true, media_type: kind, title, original_title: original,
                     alternative_titles: aliases, year,
                 }).is_ok()
+                    || (folder.year.is_some()
+                        && !((ep_count > 1 || max_season > 0) && kind != "tv")
+                        && tmdb_id_title_matches(name, title, original, aliases)))
             })
         };
         if let Some(work) = reusable_by_tmdb(state, kind, id).await? {
@@ -2469,14 +2517,14 @@ pub async fn scrape_tv_seasons(
     .execute(&state.db)
     .await?;
 
-    // 确保新同步进来的单集占位在 work_episodes 中存在（便于追踪 meta_incomplete）
+    // 确保新同步进来的单集占位在 work_episodes 中存在（仅统计集号已解开的目录，避免碰撞目录的假 S01E01 污染分集占位）
     sqlx::query(
         r#"
         INSERT INTO work_episodes (work_id, season_number, episode_number, meta_incomplete)
         SELECT DISTINCT $1, sf.season_number, sf.episode_number, TRUE
         FROM sync_files sf
         JOIN sync_folders f ON f.id = sf.folder_id
-        WHERE f.work_id = $1 AND f.is_ignored = FALSE
+        WHERE f.work_id = $1 AND f.is_ignored = FALSE AND f.episodes_unresolved = FALSE
           AND (sf.air_date IS NULL OR (sf.flags & 2) <> 0)
           AND ((sf.flags & 1) = 0 OR (sf.flags & 2) <> 0 OR sf.season_number=0)
         ON CONFLICT (work_id, season_number, episode_number) DO NOTHING

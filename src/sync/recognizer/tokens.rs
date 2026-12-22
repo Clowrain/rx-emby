@@ -73,7 +73,7 @@ pattern!(
 );
 pattern!(
     SERIES_HINT,
-    r"(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*[集话期]全|(?:^|[\s._\-\(\[（【])\d{1,4}\s*[-~～–]\s*\d{1,4}\s*[集季全](?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])[一二两三四五六七八九十]+季全(?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])\d{2,4}\s*[集话期](?:$|[\s._\-\)\]）】])|(?i)(?-u:\b)s\d{1,2}\s*[-~～–]\s*s?\d{1,2}(?-u:\b)"
+    r"[\[【]\s*(?:(?:香港|台湾|国产|大陆)?(?:连续剧|系列剧)\s*)?\d{1,4}\s*全集\s*[\]】]|(?:全|共|更新至|至第?)\s*\d{1,4}\s*[集话期]|\d{1,4}\s*(?:[集话期]全|全集)|(?:^|[\s._\-\(\[（【])\d{1,4}\s*[-~～–]\s*\d{1,4}\s*[集季全](?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])[一二两三四五六七八九十]+季全(?:$|[\s._\-\)\]）】])|(?:^|[\s._\-\(\[（【])\d{2,4}\s*[集话期](?:$|[\s._\-\)\]）】])|(?i)(?-u:\b)s\d{1,2}\s*[-~～–]\s*s?\d{1,2}(?-u:\b)"
 );
 pattern!(
     HAN_TRAILING_EP,
@@ -104,11 +104,15 @@ pattern!(TMDB, r"(?i)\{tmdb-(\d+)\}|\[tmdbid[=:\-](\d+)\]");
 pattern!(IMDB, r"(?i)\btt\d{7,9}\b");
 pattern!(
     SPECIAL,
-    r"直拍|纯享|加更|花絮|幕后|未播|先导|彩蛋|番外|特别篇|(?i:(?-u:\b)(?:sp|ova|oad)(?:[ ._-]*\d{1,3})?(?-u:\b)|\bspecials?\b)"
+    r"直拍|纯享|加更|花絮|幕后|未播|先导|彩蛋|番外|特别篇|(?i:(?:(?-u:\b)|(?:19|20)\d{2})(?:sp|ova|oad)(?:[ ._-]*\d{1,3})?(?:$|[^A-Za-z0-9])|\bspecials?\b)"
 );
 pattern!(
     SPECIAL_NUM,
-    r"(?i)(?-u:\b)(?:sp|ova|oad)[ ._-]*(\d{1,3})(?-u:\b)"
+    r"(?i)(?:(?-u:\b)|(?:19|20)\d{2})(?:sp|ova|oad)[ ._-]*(\d{1,3})(?:$|[^A-Za-z0-9])"
+);
+pattern!(
+    YEAR_ATTACHED_SPECIAL,
+    r"(?i)(?:19|20)\d{2}(?:sp|ova|oad)(?:\d{1,3})?(?:$|[^A-Za-z0-9])"
 );
 pattern!(
     OP_ED_SPECIAL,
@@ -295,6 +299,7 @@ pub(super) fn extract_se_season_subdir(s: &str) -> Option<i32> {
 
 pub(super) fn has_special_episode_code(s: &str) -> bool {
     SPECIAL_NUM.is_match(s)
+        || YEAR_ATTACHED_SPECIAL.is_match(s)
         || OP_ED_SPECIAL.is_match(s)
         || s.split(|c: char| !c.is_ascii_alphanumeric())
             .any(|w| matches!(w.to_ascii_lowercase().as_str(), "sp" | "ova" | "oad" | "specials"))
@@ -613,6 +618,7 @@ fn scan_segment(s: &str, file: bool) -> Tokens {
         || s_for_special.contains("花絮")
         || s_for_special.contains("幕后")
         || SPECIAL_NUM.is_match(&s_for_special)
+        || YEAR_ATTACHED_SPECIAL.is_match(&s_for_special)
         || OP_ED_SPECIAL.is_match(&s_for_special)
         || s_for_special
             .split(|c: char| !c.is_ascii_alphanumeric())

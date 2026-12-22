@@ -530,7 +530,7 @@ fn group_links<'a>(
         let Some(link) = links.get(&rec.path_hash) else { continue; };
         let Some(work) = link.work_id else { continue; };
         if link.rank > 2 && (folder.needs_dir_classify || folder.is_non_film
-            || folder.episodes_unresolved || folder.air_dates.len() >= 3) {
+            || folder.air_dates.len() >= 3) {
             continue;
         }
         if link.rank > 2 {
@@ -1613,7 +1613,6 @@ impl<'a> SyncStreamSession<'a> {
                                FROM (SELECT NOT sync_folders.is_locked AND (
                                    $2 OR sync_folders.work_id IS NOT NULL OR EXCLUDED.work_id IS NOT NULL
                                    OR sync_folders.scrape_state = 'pending_classify' OR EXCLUDED.scrape_state = 'pending_classify'
-                                   OR EXCLUDED.episodes_unresolved
                                    OR (EXCLUDED.parse_reason = '非影视合集目录') IS TRUE
                                    OR (sync_folders.scrape_state IN ('conflict', 'failed') AND
                                        (sync_folders.parsed_tmdb_id, sync_folders.parsed_imdb_id, sync_folders.parse_confidence,

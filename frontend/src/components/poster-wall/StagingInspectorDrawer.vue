@@ -21,10 +21,9 @@ export function folderTypeLabel(folder) {
 }
 
 export function quickPublishReason(folder) {
-  if (folder?.scrape_state === 'pending_classify' || (!folder?.work_id && folder?.parse_reason === '目录形态待定性' && !folder.episodes_unresolved)) {
+  if (folder?.scrape_state === 'pending_classify' || (!folder?.work_id && folder?.parse_reason === '目录形态待定性')) {
     return '请先完成目录定性，或手动绑定 TMDB'
   }
-  if (folder?.episodes_unresolved) return '请先解决集号冲突，或手动绑定 TMDB'
   return ''
 }
 
@@ -32,14 +31,9 @@ export function episodeNotice(folder) {
   if (folder.scrape_state === 'local_verified' && folder.is_browse_folder) {
     return { label: '集号未定 · 已归入网盘目录', text: '按原文件名顺序逐文件展示。' }
   }
-  if (['verified', 'local_verified'].includes(folder.scrape_state)) {
-    return { label: '集号未定', text: '请核对文件名和当前绑定的作品。' }
-  }
   return {
-    label: '集号未定 · 禁止直绑海报墙',
-    text: folder.scrape_state === 'no_match'
-      ? '已按未命中策略保留在待处理目录。'
-      : '将按未命中策略归档。'
+    label: '集号未定 · 按文件名展示',
+    text: '作品可正常刮削入海报墙，客户端展开分集时按原文件名逐条展示，不合并冲突集号。'
   }
 }
 </script>

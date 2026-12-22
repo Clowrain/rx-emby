@@ -112,14 +112,14 @@ async fn get_item_detail_inner(
         .strip_prefix("src_")
         .and_then(|id| id.parse::<i64>().ok())
     {
-        let source: Option<(i64, i32, i32, String)> = sqlx::query_as("SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4, w.media_type FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id JOIN media_works w ON w.id=f.work_id WHERE sf.id=$1 AND f.work_id IS NOT NULL AND f.is_ignored=FALSE")
+        let source: Option<(i64, i32, i32, String, bool)> = sqlx::query_as("SELECT f.work_id, sf.season_number::int4, sf.episode_number::int4, w.media_type, f.episodes_unresolved FROM sync_files sf JOIN sync_folders f ON f.id=sf.folder_id JOIN media_works w ON w.id=f.work_id WHERE sf.id=$1 AND f.work_id IS NOT NULL AND f.is_ignored=FALSE")
             .bind(source_id).fetch_optional(&state.db).await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let Some((wid, season, episode, media_type)) = source else {
+        let Some((wid, season, episode, media_type, episodes_unresolved)) = source else {
             return Err((StatusCode::NOT_FOUND, "媒体源不存在或已被屏蔽".into()));
         };
         let (_, _, category) = ensure_media_accessible(state, user_id, wid).await?;
-        if category == crate::scraper::browse_tree::BROWSE_CATEGORY {
+        if category == crate::scraper::browse_tree::BROWSE_CATEGORY || episodes_unresolved {
             state.spawn_prewarm_media_dirs(wid, Some(season));
             let (mut items, _) = super::episodes::browse_file_items(
                 state, wid, None, None, Some(source_id), 0, 1,

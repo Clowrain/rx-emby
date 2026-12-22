@@ -13,7 +13,7 @@ pub(super) async fn enqueue_missing_episode_metadata(state: &AppState, work_id: 
                                          THEN 0 ELSE sf.season_number END
             LEFT JOIN work_episodes we ON we.work_id = f.work_id
               AND we.season_number = sf.season_number AND we.episode_number = sf.episode_number
-            WHERE f.work_id = $1 AND NOT f.is_ignored
+            WHERE f.work_id = $1 AND NOT f.is_ignored AND NOT f.episodes_unresolved
               AND (ws.scrape_attempts IS NULL OR ws.scrape_attempts = 0
                    OR (ws.scrape_attempts > 0 AND (
                        we.meta_incomplete OR (we.work_id IS NULL
@@ -174,14 +174,15 @@ pub(super) async fn browse_file_items(
     start_index: i64,
     limit: i64,
 ) -> Result<(Vec<Value>, i64), (StatusCode, String)> {
-    // 网盘目录中的季集号可能全部相同，展示序号只用于排序，播放始终按文件 ID 寻址。
+    // 网盘目录或集号冲突目录的季集号可能全部相同，展示序号只用于排序，播放始终按文件 ID 寻址。
     let mut sql = DynSql::new(
         "SELECT id, file_name, season, title, file_index FROM (
             SELECT sf.id, sf.file_name, sf.season_number::int4 AS season, m.title,
                    row_number() OVER (ORDER BY sf.file_name, sf.id) AS file_index
             FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
             JOIN media_works m ON m.id = f.work_id
-            WHERE f.work_id = $1 AND NOT f.is_ignored AND m.category = '网盘目录'
+            WHERE f.work_id = $1 AND NOT f.is_ignored
+              AND (m.category = '网盘目录' OR f.episodes_unresolved = TRUE)
         ) files WHERE TRUE",
     );
     sql.bind(work_id)?;
@@ -251,6 +252,16 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     let favorite: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_favorites WHERE user_id=$1 AND (work_id=$2 OR (tmdb_id IS NOT NULL AND tmdb_id=$3 AND media_type=$4)))")
         .bind(user_id).bind(work_id).bind(tmdb_id).bind(&_mtype).fetch_one(&state.db).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
+    let has_unresolved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sync_folders WHERE work_id = $1 AND NOT is_ignored AND episodes_unresolved = TRUE)",
+    )
+    .bind(work_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let req_start = start_index.max(0);
+    let req_limit = limit.clamp(1, 200);
     let search_pattern = build_search_pattern(search_term);
     let mut episodes_sql = DynSql::new(
         r#"
@@ -271,6 +282,9 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     );
     episodes_sql.bind(work_id)?;
     episodes_sql.bind(crate::sync::FLAG_IS_SPECIAL)?;
+    if has_unresolved {
+        episodes_sql.push(" AND f.episodes_unresolved = FALSE");
+    }
     if let Some(season) = season_number {
         let season_param = episodes_sql.bind(season)?;
         episodes_sql.push(&format!(" AND sf.season_number = {season_param}::int4"));
@@ -284,51 +298,73 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     episodes_sql.push(" ORDER BY sf.season_number ASC, sf.episode_number ASC, COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC");
     let total_sql = format!("SELECT COUNT(*) FROM ({}) episodes", episodes_sql.sql);
     let total_args = episodes_sql.args.clone();
-    let total: i64 = sqlx::query_scalar_with::<Postgres, i64, _>(&total_sql, total_args)
+    let normal_total: i64 = sqlx::query_scalar_with::<Postgres, i64, _>(&total_sql, total_args)
         .fetch_one(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    episodes_sql.push_pagination(limit.clamp(1, 200), start_index.max(0))?;
-    let eps: Vec<EpisodeGroupRow> =
-        sqlx::query_as_with::<Postgres, EpisodeGroupRow, _>(&episodes_sql.sql, episodes_sql.args)
-            .fetch_all(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let items: Vec<Value> = eps
-        .into_iter()
-        .map(|ep| {
-            let history = history_map
-                .get(&(ep.season_number, ep.episode_number))
-                .cloned()
-                .unwrap_or_default();
-            build_episode_item_json(EpisodeJsonInput {
-                server_id: cfg.server_id.clone(),
-                work_id,
-                season_number: ep.season_number,
-                episode_number: ep.episode_number,
-                title: ep.title,
-                series_name: Some(series_title.clone()),
-                overview: ep.overview,
-                air_date: ep.air_date,
-                still_path: ep.still_path,
-                poster_path: None,
-                playback_position_ticks: history.position_ticks,
-                duration_ticks: history.duration_ticks,
-                runtime_seconds: ep.runtime,
-                is_played: history.is_played,
-                is_favorite: favorite,
-                play_count: history.play_count,
-                last_played_date: history.last_played_date,
-                media_sources: None,
-                series_primary_image_tag: false,
+    let mut items: Vec<Value> = if req_start < normal_total {
+        episodes_sql.push_pagination(req_limit, req_start)?;
+        let eps: Vec<EpisodeGroupRow> =
+            sqlx::query_as_with::<Postgres, EpisodeGroupRow, _>(&episodes_sql.sql, episodes_sql.args)
+                .fetch_all(&state.db)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        eps.into_iter()
+            .map(|ep| {
+                let history = history_map
+                    .get(&(ep.season_number, ep.episode_number))
+                    .cloned()
+                    .unwrap_or_default();
+                build_episode_item_json(EpisodeJsonInput {
+                    server_id: cfg.server_id.clone(),
+                    work_id,
+                    season_number: ep.season_number,
+                    episode_number: ep.episode_number,
+                    title: ep.title,
+                    series_name: Some(series_title.clone()),
+                    overview: ep.overview,
+                    air_date: ep.air_date,
+                    still_path: ep.still_path,
+                    poster_path: None,
+                    playback_position_ticks: history.position_ticks,
+                    duration_ticks: history.duration_ticks,
+                    runtime_seconds: ep.runtime,
+                    is_played: history.is_played,
+                    is_favorite: favorite,
+                    play_count: history.play_count,
+                    last_played_date: history.last_played_date,
+                    media_sources: None,
+                    series_primary_image_tag: false,
+                })
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut total = normal_total;
+    if has_unresolved {
+        let rem_limit = req_limit.saturating_sub(items.len() as i64);
+        let unres_start = (req_start - normal_total).max(0);
+        let (unres_items, unres_total) = browse_file_items(
+            state,
+            work_id,
+            season_number,
+            search_term,
+            None,
+            unres_start,
+            rem_limit.max(1),
+        )
+        .await?;
+        total += unres_total;
+        if rem_limit > 0 {
+            items.extend(unres_items);
+        }
+    }
 
     Ok(json!({
         "Items": items,
-        "StartIndex": start_index.max(0),
+        "StartIndex": req_start,
         "TotalRecordCount": total
     }))
 }

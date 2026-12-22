@@ -399,16 +399,13 @@ impl Recognizer {
                 .as_ref()
                 .zip(parent_imdb.as_ref())
                 .is_some_and(|(a, b)| a != b);
+        // 作品级（海报刮削）与单集级（季号/多集范围提取）解耦：季号差异或个别多集文件不再降级作品置信度。
         let mut review = if file_parent_tmdb_conflict || file_parent_imdb_conflict {
             Some("目录与文件的外部 ID 冲突")
         } else if file_year.zip(folder_year).is_some_and(|(a, b)| a.abs_diff(b) > 1) {
             Some("目录与文件的发行年份冲突")
         } else if title_conflict {
             Some("目录与文件的片名冲突")
-        } else if file.season.zip(parent_season).is_some_and(|(a, b)| a != b) && !is_special {
-            Some("目录与文件的季号冲突")
-        } else if tokens::episode_bundle(&name) || tokens::range(&name) {
-            Some("文件名包含多集或分段范围")
         } else if range_folder && ambiguous_movie {
             Some("合集目录下缺少明确的单集或电影信息")
         } else if independent_title && ambiguous_movie {
