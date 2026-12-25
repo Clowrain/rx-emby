@@ -37,12 +37,24 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | `/emby/*` 与 `/*` 双前缀 | - | `src/web/emby_api/mod.rs` `router()` | `nest("/emby", core.clone()).merge(core)`，同一套路由同时挂双前缀 |
 | `/Users/:user_id/Views`、`/Users/:user_id/Items`、`/Items`（含 `lib_folders` / `bdir_<node_id>`） | GET | `views::get_user_views`、`items::list::list_browse_nodes_emby`、`items::detail` | 展示媒体库视图与 Tier 4「网盘目录」分层懒加载树（叶节点直接返回 `work_<id>`） |
+| `/Users/:user_id/Configuration` | POST | `auth::post_user_configuration` | 本人或管理员按顶层字段合并用户配置 |
+| `/Items/:item_id/Download`、`/Items/:item_id/File` | GET / HEAD | `playback::download_item` | 下载权限和片源归属校验，HEAD 后台预热，GET 返回 302 |
 | `/Items/:item_id/PlaybackInfo`、`/Users/:user_id/Items/:item_id/PlaybackInfo` | GET / POST | `playback::get_playback_info` / `get_user_playback_info` | 组装 `MediaSources`，触发 3.5s Soft-Await 换链预热 |
 | `/Videos/:item_id/stream`、`/Videos/:item_id/:file_name` | GET / HEAD | `playback::stream_video` / `stream_video_with_file` | HEAD 走快速响应并后台预热，GET 返回 302 直链 |
 | `/d/*alist_path` | GET / HEAD | `playback::stream_by_d_path` | 按逻辑路径直接播放，校验索引与权限后换链 302 |
 | `/Videos/:item_id/:media_source_id/Subtitles/:index/:stream_file`、`/Items/.../Subtitles/...`（含 `:start_position_ticks` 变体） | GET / HEAD | `subtitles::get_subtitle_stream` / `get_subtitle_stream_at` | 服务端代理外挂字幕，支持 SRT 转 VTT |
 | `/Sessions/Playing`、`/Sessions/Playing/Progress`、`/Sessions/Playing/Stopped` | POST | `sessions::session_playing` / `session_progress` / `session_stopped` | 播放进度落库，85% 预热下一集，90% 自动标记已看 |
 | 查询参数与令牌提取 | - | `query::EmbyQuery`、`auth::extract_emby_token` | 参数大小写不敏感、令牌别名去重、固定鉴权优先级 |
+
+### 下载、用户配置与媒体库视图
+
+- 下载与配置路由同时支持 `/emby` 前缀和根路径。下载 GET、HEAD 均使用 `EmbyQuery` 鉴权，无有效凭证返回 401，账号未开启 `can_download` 返回 403。片源必须关联作品且目录未被忽略，下载前必须通过 `ensure_media_accessible`。
+- `work_<id>`、`media_<id>` 按作品寻址，`ep_<wid>_<s>_<e>` 限定作品和季集号，`src_<id>` 与纯数字按单文件寻址。`MediaSourceId` 可用 `src_<id>` 或数字，必须属于目标条目。电影和分集默认按播放优先级选源，电视剧整部未指定片源返回 400。默认优先选择已解析目录，集号冲突目录仍可通过历史分集或指定片源下载。
+- HEAD 立即返回 200 和 `Accept-Ranges: bytes`，已知正数文件大小时返回 `Content-Length`，后台预热直链。GET 透传真实 UA 调用 `resolve_playback_url`，返回 302、`Location` 和 `Cache-Control: no-store`，服务端不转发视频字节。两者均返回文件 MIME 和 RFC 5987 `Content-Disposition`，文件名清除控制字符、引号和路径分隔符，提供 ASCII 文件名及 UTF-8 百分号编码的 `filename*`。
+- `Policy.EnableContentDownloading` 与电影、分集、网盘单文件的 `CanDownload` 取自账号的 `can_download`，剧集合集、季和文件夹返回 false。配置接口只合并 `emby_config`，不能授予下载权限。`user_prefs_cache` 按用户缓存权限与配置 60 秒，配置提交、管理员修改或删除用户后失效对应用户的缓存，批量恢复时清空缓存。
+- `POST /Users/:user_id/Configuration` 将值为 `null` 的视图列表清空为 `[]`。已知布尔字段只接受布尔值，字幕模式和音频、字幕语言偏好接受 `null` 或最多 128 个字符的字符串，类型或长度不符返回 400。
+- `GET /Users/:user_id/Views` 按 `OrderedViews` 排列已指定视图，其他视图保持原有相对顺序。账号访问范围和 `user_hidden_views` 始终生效；`IncludeHidden=true` 或 `1` 仅取消个人 `MyMediaExcludes` 过滤。
+- `LatestItemsExcludes` 可保存任意视图 ID。全局 `Items/Latest` 在 `ParentId` 为空时将 `LatestItemsExcludes` 中的基础库 ID 映射为分类，作品与分集查询均在排序、分页和计数前排除这些分类。指定父级的最近添加和普通 Items 查询不套用该偏好。
 
 ---
 

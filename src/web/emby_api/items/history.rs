@@ -17,23 +17,21 @@ pub async fn get_latest_items(
     if latest_query.sort_order.is_none() {
         latest_query.sort_order = Some("Descending".to_string());
     }
-    let mut res = if latest_query.sort_by.is_none() {
-        super::list::get_user_items_with_default_sort(
-            &state,
-            &user_id,
-            &headers,
-            &latest_query,
-            "DateLastContentAdded",
-        )
-        .await?
-    } else {
-        get_user_items_inner(&state, &user_id, &headers, &latest_query).await?
-    };
-    // 直接取出 Items 数组，避免整份响应 JSON 深拷贝
-    let items = res
-        .get_mut("Items")
-        .map(Value::take)
-        .unwrap_or_else(|| json!([]));
+    let mut exclude_categories = Vec::new();
+    if latest_query.parent_id.as_deref().unwrap_or("").trim().is_empty() {
+        let (_, config) = super::super::auth::load_user_prefs(&state, &user_id).await?;
+        exclude_categories = config["LatestItemsExcludes"]
+            .as_array().into_iter().flatten()
+            .filter_map(Value::as_str)
+            .filter_map(super::super::views::base_library_category)
+            .map(str::to_owned)
+            .collect();
+    }
+    let default_sort = if latest_query.sort_by.is_none() { "DateLastContentAdded" } else { "" };
+    let mut res = super::list::get_user_items_with_default_sort(
+        &state, &user_id, &headers, &latest_query, default_sort, &exclude_categories,
+    ).await?;
+    let items = res.get_mut("Items").map(Value::take).unwrap_or_else(|| json!([]));
     Ok(Json(items))
 }
 
@@ -306,6 +304,7 @@ async fn batch_build_history_items(
     }
 
     let favorites = load_user_favorite_keys(state, user_id).await?;
+    let (can_download, _) = super::super::auth::load_user_prefs(state, user_id).await?;
     let n = histories.len();
     let hidx: Vec<i64> = (0..n as i64).collect();
     let wids: Vec<i64> = histories.iter().map(|h| h.work_id.unwrap_or(0)).collect();
@@ -445,6 +444,7 @@ async fn batch_build_history_items(
                 "Name": media.title,
                 "ServerId": server_id,
                 "Type": "Movie",
+                "CanDownload": can_download,
                 "IsFolder": false,
                 "ProductionYear": media.year,
                 "Overview": media.overview,
@@ -479,7 +479,7 @@ async fn batch_build_history_items(
         } else {
             h.is_played
         };
-        items.push(build_episode_item_json(EpisodeJsonInput {
+        items.push(super::episodes::episode_with_download(can_download, EpisodeJsonInput {
             server_id: server_id.to_string(),
             work_id: wid,
             season_number: episode.season_number,

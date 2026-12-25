@@ -101,6 +101,12 @@
                   <User class="w-3 h-3" aria-hidden="true" />
                   <span>家庭成员</span>
                 </span>
+                <span
+                  v-if="u.can_download === false"
+                  class="inline-block ml-1.5 px-2 py-0.5 rounded-md text-xs bg-rose-950/40 border border-rose-500/30 text-rose-200"
+                >
+                  禁止下载
+                </span>
               </td>
               <td class="px-4 py-3.5 text-xs whitespace-nowrap">
                 <span v-if="u.has_password" class="text-emerald-400 inline-flex items-center gap-1.5">
@@ -287,6 +293,20 @@
               授予系统管理员权限（拥有全库访问权）
             </label>
           </div>
+          <div class="space-y-1">
+            <label class="flex items-center gap-2 text-slate-200 font-medium cursor-pointer">
+              <input
+                v-model="modal.canDownload"
+                type="checkbox"
+                aria-describedby="user-download-hint"
+                class="rounded bg-slate-900 border-slate-700"
+              />
+              允许客户端下载
+            </label>
+            <p id="user-download-hint" class="text-[11px] leading-relaxed text-slate-400">
+              关闭后，该账号无法在 VidHub、SenPlayer、Yamby 等客户端下载视频，不影响在线播放。
+            </p>
+          </div>
           <fieldset class="space-y-2">
             <legend class="block text-slate-300">该用户不可见的视图（勾选即隐藏）</legend>
             <p class="text-[11px] leading-relaxed text-slate-500">
@@ -437,6 +457,7 @@ const modal = reactive({
   username: '',
   password: '',
   isAdmin: false,
+  canDownload: true,
   hiddenViews: [],
   allowedCategories: ['*']
 })
@@ -465,6 +486,7 @@ function openModal(u = null) {
   modal.username = u ? u.username : ''
   modal.password = ''
   modal.isAdmin = u ? u.is_admin : false
+  modal.canDownload = u?.can_download ?? true
   modal.hiddenViews = u
     ? [...(u.hidden_views || [])]
     : smartViewOptions.value.filter(view => view.assigned).map(view => view.value)
@@ -482,6 +504,7 @@ async function submitUser() {
       username: modal.username.trim(),
       password: modal.password !== '' ? modal.password : null,
       is_admin: modal.isAdmin,
+      can_download: modal.canDownload,
       allowed_categories: modal.allowedCategories.length ? modal.allowedCategories : ['*'],
       hidden_views: [...modal.hiddenViews]
     })

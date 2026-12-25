@@ -139,6 +139,7 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
                 "ServerId": cfg.server_id,
                 "SeriesId": format!("work_{}", work_id),
                 "Type": "Season",
+                "CanDownload": false,
                 "IsFolder": true,
                 "IndexNumber": snum,
                 "Overview": row.overview,
@@ -165,8 +166,15 @@ pub(in crate::web::emby_api) async fn get_seasons_for_media(
     }))
 }
 
+pub(super) fn episode_with_download(can_download: bool, input: EpisodeJsonInput) -> Value {
+    let mut item = build_episode_item_json(input);
+    item["CanDownload"] = json!(can_download);
+    item
+}
+
 pub(super) async fn browse_file_items(
     state: &AppState,
+    can_download: bool,
     work_id: i64,
     season_number: Option<i32>,
     search_term: Option<&str>,
@@ -211,7 +219,7 @@ pub(super) async fn browse_file_items(
         "Id": format!("src_{id}"), "Name": name, "ServerId": cfg.server_id,
         "SeriesId": format!("work_{work_id}"), "SeriesName": title,
         "SeasonId": format!("season_{work_id}_{season}"), "ParentId": format!("season_{work_id}_{season}"),
-        "Type": "Episode", "MediaType": "Video", "LocationType": "FileSystem", "IsFolder": false,
+        "Type": "Episode", "CanDownload": can_download, "MediaType": "Video", "LocationType": "FileSystem", "IsFolder": false,
         "ParentIndexNumber": season, "IndexNumber": file_index
     })).collect();
     Ok((items, total))
@@ -229,6 +237,7 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
     limit: i64,
 ) -> Result<Value, (StatusCode, String)> {
     let cfg = state.config.load();
+    let (can_download, _) = super::super::auth::load_user_prefs(state, user_id).await?;
     let media_meta: Option<(Option<i32>, String, String, String)> =
         sqlx::query_as("SELECT tmdb_id, media_type, title, category FROM media_works WHERE id = $1")
             .bind(work_id)
@@ -239,7 +248,7 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
         media_meta.unwrap_or((None, "tv".to_string(), String::new(), String::new()));
     if category == crate::scraper::browse_tree::BROWSE_CATEGORY {
         let (items, total) = browse_file_items(
-            state, work_id, season_number, search_term, None, start_index, limit,
+            state, can_download, work_id, season_number, search_term, None, start_index, limit,
         ).await?;
         return Ok(json!({ "Items": items, "StartIndex": start_index.max(0), "TotalRecordCount": total }));
     }
@@ -315,7 +324,7 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
                     .get(&(ep.season_number, ep.episode_number))
                     .cloned()
                     .unwrap_or_default();
-                build_episode_item_json(EpisodeJsonInput {
+                episode_with_download(can_download, EpisodeJsonInput {
                     server_id: cfg.server_id.clone(),
                     work_id,
                     season_number: ep.season_number,
@@ -348,6 +357,7 @@ pub(in crate::web::emby_api) async fn get_episodes_for_media(
         let unres_start = (req_start - normal_total).max(0);
         let (unres_items, unres_total) = browse_file_items(
             state,
+            can_download,
             work_id,
             season_number,
             search_term,
@@ -383,6 +393,7 @@ struct EpisodeGroupRow {
 /// 全局单集列表（IncludeItemTypes=Episode 且无剧集父级）：
 /// 从 sync_files + media_works + work_episodes 分页查询，搜索覆盖分集标题与剧名
 pub(in crate::web::emby_api) struct EpisodeListingOptions {
+    pub(super) exclude_categories: Vec<String>,
     pub(super) category_filter: Option<String>,
     pub(super) access_scope: Arc<crate::web::emby_api::views::UserAccessScope>,
     pub(super) vlib_rule: Option<VirtualLibraryRule>,
@@ -396,7 +407,9 @@ pub(in crate::web::emby_api) async fn get_episodes_listing(
     q: &ItemsQuery,
     options: EpisodeListingOptions,
 ) -> Result<Value, (StatusCode, String)> {
+    let (can_download, _) = super::super::auth::load_user_prefs(state, user_id).await?;
     let EpisodeListingOptions {
+        exclude_categories,
         category_filter,
         access_scope,
         vlib_rule,
@@ -432,6 +445,7 @@ pub(in crate::web::emby_api) async fn get_episodes_listing(
             "#,
         );
         push_metadata_query_filters(state, user_id, q, &mut sql).await?;
+        super::list::push_category_exclusions(&mut sql, &exclude_categories)?;
         if let Some(cat) = &category_filter {
             sql.push_bind_push(" AND m.category = ", cat.clone(), "")?;
         }
@@ -541,7 +555,7 @@ pub(in crate::web::emby_api) async fn get_episodes_listing(
             };
             let (position, duration, played, play_count, last_played_date) =
                 history.unwrap_or((0, 0, false, 0, None));
-            build_episode_item_json(EpisodeJsonInput {
+            episode_with_download(can_download, EpisodeJsonInput {
                 server_id: cfg.server_id.clone(),
                 work_id: r.work_id,
                 season_number: ep.season_number,

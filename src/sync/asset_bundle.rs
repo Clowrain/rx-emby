@@ -482,22 +482,48 @@ pub async fn apply_import_asset_bundle(
         );
     }
 
-    // 同名账号以目标库 ID 为准；不同名账号若 ID 冲突，整包回滚。
-    imported.insert(
-        "users",
-        upsert(
-            &mut tx,
-            "users",
-            &bundle.users,
-            "id,username,password_hash,is_admin,allowed_categories,created_at",
-            "(username)",
-            "password_hash,is_admin,allowed_categories,created_at",
+    for row in &bundle.users {
+        ensure!(row.is_object(), "无效的用户记录");
+        ensure!(
+            row["can_download"].is_null() || row["can_download"].is_boolean(),
+            "用户 can_download 必须是布尔值"
+        );
+        ensure!(
+            row["emby_config"].is_null() || row["emby_config"].is_object(),
+            "用户 emby_config 必须是 JSON 对象"
+        );
+    }
+
+    // 旧包缺失的字段只在新建时取默认值。同名账号沿用目标 ID，其他 ID 冲突整包回滚。
+    let result = sqlx::query(
+        r#"
+        WITH incoming AS (
+            SELECT * FROM jsonb_populate_recordset(NULL::users, $1)
         )
-        .await?,
-    );
+        INSERT INTO users (id, username, password_hash, is_admin, allowed_categories,
+                           created_at, can_download, emby_config)
+        SELECT id, username, password_hash, is_admin, allowed_categories, created_at,
+               COALESCE(can_download, TRUE), COALESCE(emby_config, '{}'::jsonb)
+        FROM incoming
+        ON CONFLICT (username) DO UPDATE SET
+            password_hash = EXCLUDED.password_hash,
+            is_admin = EXCLUDED.is_admin,
+            allowed_categories = EXCLUDED.allowed_categories,
+            created_at = EXCLUDED.created_at,
+            (can_download, emby_config) = (
+                SELECT COALESCE(i.can_download, users.can_download),
+                       COALESCE(i.emby_config, users.emby_config)
+                FROM incoming i WHERE i.username = EXCLUDED.username
+            )
+        "#,
+    )
+    .bind(sqlx::types::Json(&bundle.users))
+    .execute(&mut *tx)
+    .await?;
+    imported.insert("users", result.rows_affected());
     let users: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "SELECT s.id, u.id FROM jsonb_populate_recordset(NULL::users, $1) s
-         JOIN users u ON u.username = s.username",
+        "SELECT e->>'id', u.id FROM jsonb_array_elements($1) e
+         JOIN users u ON u.username = e->>'username'",
     )
     .bind(sqlx::types::Json(&bundle.users))
     .fetch_all(&mut *tx)

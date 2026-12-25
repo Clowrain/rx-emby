@@ -70,6 +70,7 @@ struct AdminUserRow {
     username: String,
     has_password: bool,
     is_admin: bool,
+    can_download: bool,
     allowed_categories: Vec<String>,
     hidden_views: Vec<String>,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -95,7 +96,7 @@ pub(super) async fn list_users_and_sessions(
         r#"
         SELECT u.id, u.username,
                (u.password_hash <> '') AS has_password,
-               u.is_admin, u.allowed_categories, u.created_at,
+               u.is_admin, u.can_download, u.allowed_categories, u.created_at,
                ARRAY(
                    SELECT h.view_id::text FROM user_hidden_views h WHERE h.user_id = u.id
                    UNION
@@ -237,6 +238,7 @@ pub(super) struct SaveUserReq {
     password: Option<String>,
     #[serde(default)]
     is_admin: bool,
+    can_download: Option<bool>,
     #[serde(default)]
     allowed_categories: Vec<String>,
     hidden_views: Option<Vec<String>>,
@@ -285,12 +287,14 @@ pub(super) async fn save_user(
             .ok_or((StatusCode::NOT_FOUND, "用户不存在".to_string()))?;
         sqlx::query(
             "UPDATE users SET username = $1, password_hash = COALESCE($2, password_hash),
-                              is_admin = $3, allowed_categories = $4 WHERE id = $5",
+                              is_admin = $3, allowed_categories = $4,
+                              can_download = COALESCE($5, can_download) WHERE id = $6",
         )
         .bind(uname)
         .bind(password_hash.as_deref())
         .bind(payload.is_admin)
         .bind(&cats)
+        .bind(payload.can_download)
         .bind(&uid)
         .execute(&mut *tx)
         .await
@@ -311,13 +315,15 @@ pub(super) async fn save_user(
     } else {
         let uid = Uuid::new_v4().simple().to_string()[..16].to_string();
         sqlx::query(
-            "INSERT INTO users (id, username, password_hash, is_admin, allowed_categories) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO users (id, username, password_hash, is_admin, allowed_categories, can_download)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(&uid)
         .bind(uname)
         .bind(password_hash.unwrap_or_default())
         .bind(payload.is_admin)
         .bind(&cats)
+        .bind(payload.can_download.unwrap_or(true))
         .execute(&mut *tx)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("创建用户失败: {}", e)))?;
@@ -331,6 +337,7 @@ pub(super) async fn save_user(
     state.caches.enabled_vlibs_cache.invalidate_all();
     state.caches.admin_stats_cache.invalidate_all();
     state.caches.user_hidden_views_cache.invalidate(&uid).await;
+    state.caches.user_prefs_cache.invalidate(&uid).await;
     if revoke_sessions {
         crate::web::emby_api::invalidate_token_cache(&state, &tokens).await;
         state.sessions.retain(|_, session| session.user_id != uid);
@@ -406,6 +413,7 @@ pub(super) async fn delete_user(
     }
     state.caches.enabled_vlibs_cache.invalidate_all();
     state.caches.user_hidden_views_cache.invalidate(&uid).await;
+    state.caches.user_prefs_cache.invalidate(&uid).await;
     crate::web::emby_api::invalidate_token_cache(&state, &user_tokens).await;
     state
         .session_hub

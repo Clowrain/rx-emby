@@ -150,14 +150,14 @@ pub(super) async fn authenticate_by_name(
     }
 
     // PBKDF2 runs before acquiring the bootstrap lock or opening a transaction.
-    let user_row: Option<(String, String, bool)> =
-        sqlx::query_as("SELECT id, password_hash, is_admin FROM users WHERE username = $1")
+    let user_row: Option<(String, String, bool, bool, Value)> =
+        sqlx::query_as("SELECT id, password_hash, is_admin, can_download, emby_config FROM users WHERE username = $1")
             .bind(username)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let prepared = match user_row {
-        Some((uid, stored_pw, admin)) => {
+        Some((uid, stored_pw, admin, can_download, emby_config)) => {
             if (admin && stored_pw.is_empty())
                 || (!stored_pw.is_empty()
                     && !crate::web::password::verify_password_blocking(
@@ -175,7 +175,7 @@ pub(super) async fn authenticate_by_name(
             } else {
                 None
             };
-            Some((uid, admin, upgraded))
+            Some((uid, admin, upgraded, can_download, emby_config))
         }
         None => None,
     };
@@ -193,8 +193,8 @@ pub(super) async fn authenticate_by_name(
         .begin()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (user_id, is_admin) = match prepared {
-        Some((uid, admin, upgraded)) => {
+    let (user_id, is_admin, can_download, emby_config) = match prepared {
+        Some((uid, admin, upgraded, can_download, emby_config)) => {
             if let Some(hash) = upgraded {
                 sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
                     .bind(hash)
@@ -203,7 +203,7 @@ pub(super) async fn authenticate_by_name(
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             }
-            (uid, admin)
+            (uid, admin, can_download, emby_config)
         }
         None => return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string())),
     };
@@ -243,7 +243,8 @@ pub(super) async fn authenticate_by_name(
             "Id": user_id,
             "Name": username,
             "ServerId": cfg.server_id,
-            "Policy": { "IsAdministrator": is_admin }
+            "Policy": build_user_policy(is_admin, can_download),
+            "Configuration": build_user_configuration(&emby_config)
         },
         "SessionInfo": {
             "Id": format!("{}:{}", device_id, user_id),
@@ -373,6 +374,158 @@ pub(super) fn parse_emby_client_identity(headers: &HeaderMap) -> (String, String
     (stable_device_id, device_name, client_name)
 }
 
+pub(in crate::web::emby_api) async fn load_user_prefs(
+    state: &AppState,
+    user_id: &str,
+) -> Result<(bool, Value), (StatusCode, String)> {
+    state.caches.user_prefs_cache
+        .try_get_with(user_id.to_string(), async {
+            sqlx::query_as("SELECT can_download, emby_config FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "用户不存在".to_string()))
+        })
+        .await
+        .map_err(|e| (*e).clone())
+}
+
+const VIEW_LISTS: [&str; 4] = [
+    "OrderedViews", "MyMediaExcludes", "LatestItemsExcludes", "GroupedFolders",
+];
+
+fn normalize_view_list(value: &Value) -> Option<Vec<String>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for entry in value.as_array()? {
+        let id = entry.as_str()?.trim();
+        if id.is_empty() || id.chars().count() > 128 {
+            return None;
+        }
+        if ids.len() < 200 && !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    Some(ids)
+}
+
+fn build_user_configuration(raw: &Value) -> Value {
+    let mut config = json!({
+        "PlayDefaultAudioTrack": true,
+        "DisplayMissingEpisodes": false,
+        "SubtitleMode": "Default",
+        "DisplayCollectionsView": false,
+        "EnableLocalPassword": false,
+        "HidePlayedInLatest": true,
+        "RememberAudioSelections": true,
+        "RememberSubtitleSelections": true,
+        "EnableNextEpisodeAutoPlay": true
+    });
+    if let Some(fields) = raw.as_object() {
+        config.as_object_mut().unwrap().extend(fields.clone());
+    }
+    for key in VIEW_LISTS {
+        config[key] = json!(normalize_view_list(&config[key]).unwrap_or_default());
+    }
+    config
+}
+
+fn build_user_policy(is_admin: bool, can_download: bool) -> Value {
+    json!({
+        "IsAdministrator": is_admin,
+        "IsHidden": false,
+        "IsDisabled": false,
+        "EnableAllFolders": true,
+        "EnableMediaPlayback": true,
+        "EnableContentDownloading": can_download,
+        "EnableAudioPlaybackTranscoding": false,
+        "EnableVideoPlaybackTranscoding": false,
+        "EnablePlaybackRemuxing": false,
+        "EnableRemoteAccess": true
+    })
+}
+
+pub(super) async fn post_user_configuration(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(path_user_id): Path<String>,
+    Query(q): Query<AuthQuery>,
+    Json(payload): Json<Value>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (caller_uid, caller_is_admin) =
+        resolve_valid_user_and_admin_with_query(&state, None, &headers, q.api_key.as_deref()).await?;
+    if caller_uid != path_user_id && !caller_is_admin {
+        return Err((StatusCode::FORBIDDEN, "无权修改其他用户配置".into()));
+    }
+    const MAX_BYTES: usize = 64 * 1024;
+    if !payload.is_object() || payload.to_string().len() > MAX_BYTES {
+        return Err((StatusCode::BAD_REQUEST, "配置必须是 64 KB 以内的 JSON 对象".into()));
+    }
+    for key in [
+        "PlayDefaultAudioTrack",
+        "DisplayMissingEpisodes",
+        "DisplayCollectionsView",
+        "EnableLocalPassword",
+        "HidePlayedInLatest",
+        "RememberAudioSelections",
+        "RememberSubtitleSelections",
+        "EnableNextEpisodeAutoPlay",
+    ] {
+        if payload.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err((StatusCode::BAD_REQUEST, format!("{key} 必须是布尔值")));
+        }
+    }
+    for key in ["SubtitleMode", "AudioLanguagePreference", "SubtitleLanguagePreference"] {
+        match &payload[key] {
+            Value::Null => {}
+            Value::String(text) if text.chars().count() <= 128 => {}
+            _ => return Err((StatusCode::BAD_REQUEST, format!("{key} 必须为 null 或最多 128 个字符的字符串"))),
+        }
+    }
+    let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let mut tx = state.db.begin().await.map_err(db_error)?;
+    // 串行合并同一用户的局部更新，避免多台设备互相覆盖。
+    let mut config: Value = sqlx::query_scalar("SELECT emby_config FROM users WHERE id = $1 FOR UPDATE")
+        .bind(&path_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "用户不存在".to_string()))?;
+    if !config.is_object() {
+        config = json!({});
+    }
+    if let Value::Object(fields) = payload {
+        for (key, value) in fields {
+            config[key] = value;
+        }
+    }
+    for key in VIEW_LISTS {
+        if let Some(value) = config.get_mut(key) {
+            let ids = normalize_view_list(value)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("{key} 必须是非空字符串组成的数组，每项最多 128 个字符")))?;
+            *value = json!(ids);
+        }
+    }
+    if config.to_string().len() > MAX_BYTES {
+        return Err((StatusCode::BAD_REQUEST, "合并后的配置超过 64 KB".into()));
+    }
+    let result = sqlx::query("UPDATE users SET emby_config = $1 WHERE id = $2")
+        .bind(config)
+        .bind(&path_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+    if result.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "用户不存在".into()));
+    }
+    tx.commit().await.map_err(db_error)?;
+    state.caches.user_prefs_cache.invalidate(&path_user_id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn get_user_info(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -383,13 +536,13 @@ pub(super) async fn get_user_info(
         resolve_valid_user_id_with_query(&state, Some(&user_id), &headers, q.api_key.as_deref())
             .await?;
     let cfg = state.config.load();
-    let user_row: Option<(String, bool, bool)> =
-        sqlx::query_as("SELECT username, is_admin, password_hash <> '' FROM users WHERE id = $1")
+    let user_row: Option<(String, bool, bool, bool, Value)> =
+        sqlx::query_as("SELECT username, is_admin, password_hash <> '', can_download, emby_config FROM users WHERE id = $1")
             .bind(&valid_uid)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let (username, is_admin, has_password) =
+    let (username, is_admin, has_password, can_download, emby_config) =
         user_row.ok_or_else(|| (StatusCode::NOT_FOUND, "用户不存在".to_string()))?;
 
     Ok(Json(json!({
@@ -400,7 +553,8 @@ pub(super) async fn get_user_info(
         "HasConfiguredPassword": has_password,
         "EnableAutoLogin": !has_password,
         "PrimaryImageTag": "default-user-avatar-v1",
-        "Policy": { "IsAdministrator": is_admin }
+        "Policy": build_user_policy(is_admin, can_download),
+        "Configuration": build_user_configuration(&emby_config)
     })))
 }
 

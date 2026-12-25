@@ -168,7 +168,7 @@ async fn run_smart_view_end_to_end(db: sqlx::PgPool) {
         State(state.clone()),
         viewer_headers(),
         Path("viewer".into()),
-        Query(PlaybackQuery::default()),
+        Query(views::ViewsQuery::default()),
     )
     .await
     .unwrap();

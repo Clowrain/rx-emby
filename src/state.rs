@@ -305,6 +305,7 @@ pub struct CacheLayer {
     #[cfg(test)]
     pub user_categories_cache: Cache<String, Option<Vec<String>>>,
     pub user_hidden_views_cache: Cache<String, Vec<String>>,
+    pub user_prefs_cache: Cache<String, (bool, serde_json::Value)>,
     /// 启用的虚拟媒体库缓存（全局短 TTL）。
     pub enabled_vlibs_cache: Cache<String, Vec<EnabledVirtualLibrary>>,
     /// 智能视图列表页短时缓存与并发合并（Singleflight）：吸收客户端双发与重复 TOAST 扫描。
@@ -339,6 +340,7 @@ impl CacheLayer {
         #[cfg(test)]
         self.user_categories_cache.run_pending_tasks().await;
         self.user_hidden_views_cache.run_pending_tasks().await;
+        self.user_prefs_cache.run_pending_tasks().await;
         self.enabled_vlibs_cache.run_pending_tasks().await;
         self.vlib_list_cache.run_pending_tasks().await;
         self.season_scrape_debounce.run_pending_tasks().await;
@@ -499,6 +501,11 @@ impl AppState {
             .time_to_live(Duration::from_secs(60))
             .build();
 
+        let user_prefs_cache = Cache::builder()
+            .max_capacity(2_000)
+            .time_to_live(Duration::from_secs(60))
+            .build();
+
         let enabled_vlibs_cache = Cache::builder()
             .max_capacity(1)
             .time_to_live(Duration::from_secs(30))
@@ -562,6 +569,7 @@ impl AppState {
                 #[cfg(test)]
                 user_categories_cache: Cache::new(16),
                 user_hidden_views_cache,
+                user_prefs_cache,
                 enabled_vlibs_cache,
                 vlib_list_cache,
                 season_scrape_debounce,

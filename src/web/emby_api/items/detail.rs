@@ -1,4 +1,4 @@
-use super::episode_json::{build_episode_item_json, EpisodeJsonInput};
+use super::episode_json::EpisodeJsonInput;
 use super::sql::*;
 use serde_json::json;
 pub async fn get_item_detail(
@@ -56,13 +56,15 @@ async fn get_item_detail_inner(
     item_id: &str,
 ) -> Result<Value, (StatusCode, String)> {
     if item_id.starts_with("pl_") || item_id.starts_with("col_") {
-        return crate::web::emby_api::playlists::list_detail(
+        let mut item = crate::web::emby_api::playlists::list_detail(
             state,
             user_id,
             item_id,
             item_id.starts_with("col_"),
         )
-        .await;
+        .await?;
+        item["CanDownload"] = json!(false);
+        return Ok(item);
     }
     if item_id == "lib_folders" {
         let cfg = state.config.load();
@@ -71,6 +73,7 @@ async fn get_item_detail_inner(
             "Name": crate::scraper::browse_tree::BROWSE_CATEGORY,
             "ServerId": cfg.server_id,
             "Type": "CollectionFolder",
+            "CanDownload": false,
             "CollectionType": "folders",
             "IsFolder": true,
             "UserData": { "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false }
@@ -102,12 +105,14 @@ async fn get_item_detail_inner(
             "Name": name,
             "ServerId": cfg.server_id,
             "Type": "Folder",
+            "CanDownload": false,
             "IsFolder": true,
             "ChildCount": child_dir_count,
             "Overview": format!("{} 个视频文件", file_count),
             "UserData": { "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false }
         }));
     }
+    let (can_download, _) = super::super::auth::load_user_prefs(state, user_id).await?;
     if let Some(source_id) = item_id
         .strip_prefix("src_")
         .and_then(|id| id.parse::<i64>().ok())
@@ -122,7 +127,7 @@ async fn get_item_detail_inner(
         if category == crate::scraper::browse_tree::BROWSE_CATEGORY || episodes_unresolved {
             state.spawn_prewarm_media_dirs(wid, Some(season));
             let (mut items, _) = super::episodes::browse_file_items(
-                state, wid, None, None, Some(source_id), 0, 1,
+                state, can_download, wid, None, None, Some(source_id), 0, 1,
             ).await?;
             let mut item = items.pop().ok_or((StatusCode::NOT_FOUND, "媒体源不存在或已被屏蔽".into()))?;
             let token = extract_emby_token(headers, q.api_key.as_deref()).unwrap_or_default();
@@ -266,6 +271,7 @@ async fn get_item_detail_inner(
             "OriginalTitle": work.original_title,
             "SortName": work.sort_title.as_deref().filter(|name| !name.is_empty()).unwrap_or(&work.title),
             "ServerId": cfg.server_id,
+            "CanDownload": can_download && work.media_type == "movie",
             "Type": if work.media_type == "movie" { "Movie" } else { "Series" },
             "ProductionYear": work.year,
             "Overview": work.overview,
@@ -377,7 +383,7 @@ async fn get_item_detail_inner(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let sources =
             build_media_sources_for_episode(state, &token, &session_id, wid, snum, epnum).await?;
-        return Ok(build_episode_item_json(EpisodeJsonInput {
+        return Ok(super::episodes::episode_with_download(can_download, EpisodeJsonInput {
             server_id: cfg.server_id.clone(),
             work_id: wid,
             season_number: snum,
@@ -489,6 +495,7 @@ async fn get_season_detail(
         "SeriesId": format!("work_{}", wid),
         "SeriesName": series_title,
         "Type": "Season",
+        "CanDownload": false,
         "IsFolder": true,
         "IndexNumber": snum,
         "Overview": overview,
@@ -531,6 +538,7 @@ async fn get_view_detail(
             "Name": cat,
             "ServerId": server_id,
             "Type": "CollectionFolder",
+            "CanDownload": false,
             "CollectionType": collection_type,
             "IsFolder": true
         }));
@@ -568,6 +576,7 @@ async fn get_view_detail(
         "Name": name,
         "ServerId": server_id,
         "Type": "CollectionFolder",
+        "CanDownload": false,
         "CollectionType": collection_type,
         "IsFolder": true
     }))

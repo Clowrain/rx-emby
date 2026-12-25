@@ -571,6 +571,135 @@ pub(super) async fn stream_video_with_file(
     stream_video(state, Path(item_id), q, headers, method).await
 }
 
+fn download_disposition(file_name: &str, container: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    const DOWNLOAD_ENCODE_SET: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'!').remove(b'#').remove(b'$').remove(b'&').remove(b'+')
+        .remove(b'-').remove(b'.').remove(b'^').remove(b'_').remove(b'\x60')
+        .remove(b'|').remove(b'~');
+    let mut name: String = file_name.trim().chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '"' | '\\' | '/'))
+        .collect();
+    if name.trim().is_empty() || matches!(name.as_str(), "." | "..") {
+        let ext: String = container.chars().filter(char::is_ascii_alphanumeric).collect();
+        name = format!("video.{}", if ext.is_empty() { "bin" } else { &ext });
+    }
+    let ascii: String = name.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    let encoded = utf8_percent_encode(&name, DOWNLOAD_ENCODE_SET);
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+pub(super) async fn download_item(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Query(q): Query<PlaybackQuery>,
+    method: Method,
+) -> Result<Response, (StatusCode, String)> {
+    let user_id =
+        resolve_valid_user_id_with_query(&state, None, &headers, q.api_key.as_deref()).await?;
+    let (can_download, _) = super::auth::load_user_prefs(&state, &user_id).await?;
+    if !can_download {
+        return Err((StatusCode::FORBIDDEN, "当前账号未开启下载权限".into()));
+    }
+
+    let parse_source = |id: &str| {
+        id.strip_prefix("src_").unwrap_or(id).parse::<i64>()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "无效的源 ID".to_string()))
+    };
+    let requested = q.media_source_id.as_deref().map(parse_source).transpose()?;
+    let (work_id, season, episode, source_id) = if item_id.starts_with("ep_") {
+        let (wid, sn, ep) = parse_episode_id(&item_id)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "无效的分集 ID".to_string()))?;
+        (Some(wid), Some(sn), Some(ep), requested)
+    } else if item_id.starts_with("work_") || item_id.starts_with("media_") {
+        let wid = super::ids::parse_work_id(&item_id)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "无效的作品 ID".to_string()))?;
+        (Some(wid), None, None, requested)
+    } else {
+        let sid = parse_source(&item_id)?;
+        if requested.is_some_and(|id| id != sid) {
+            return Err((StatusCode::BAD_REQUEST, "片源与条目不匹配".into()));
+        }
+        (None, None, None, Some(sid))
+    };
+    if let Some(wid) = work_id {
+        let (media_type, _, _) = ensure_media_accessible(&state, &user_id, wid).await?;
+        if media_type == "tv" && episode.is_none() && source_id.is_none() {
+            return Err((StatusCode::BAD_REQUEST, "请指定具体剧集或片源下载".into()));
+        }
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct DownloadSource {
+        work_id: i64,
+        file_name: String,
+        container: String,
+        alist_path: String,
+        path_hash: i64,
+        file_size_bytes: Option<i64>,
+    }
+    let source = sqlx::query_as::<_, DownloadSource>(
+        r#"
+        SELECT f.work_id, sf.file_name, sf.container, sf.path_hash, sf.file_size_bytes,
+               regexp_replace('/' || concat_ws('/', CASE WHEN left(sf.sub_dir, 1) <> '/' THEN NULLIF(trim(both '/' from regexp_replace(f.root_dir, '^(.*)::.*$', chr(92) || '1')), '') END, NULLIF(trim(both '/' from sf.sub_dir), ''), sf.file_name), '/+', '/', 'g') AS alist_path
+        FROM sync_files sf JOIN sync_folders f ON f.id = sf.folder_id
+        WHERE f.is_ignored = FALSE AND f.work_id IS NOT NULL
+          AND ($1::bigint IS NULL OR f.work_id = $1)
+          AND ($2::int IS NULL OR (sf.season_number = $2 AND sf.episode_number = $3::int))
+          AND ($4::bigint IS NULL OR sf.id = $4)
+        ORDER BY f.episodes_unresolved ASC,
+                 COALESCE(sf.priority_override, sf.priority_score + f.priority_boost) DESC, sf.id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(work_id)
+    .bind(season)
+    .bind(episode)
+    .bind(source_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "未找到对应的下载片源".to_string()))?;
+    if work_id.is_none() {
+        ensure_media_accessible(&state, &user_id, source.work_id).await?;
+    }
+
+    let client_ua = headers.get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let ext = source.file_name.rsplit_once('.').map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty()).unwrap_or(&source.container);
+    let mime = match ext.to_ascii_lowercase().as_str() {
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "mp4" | "m4v" => "video/mp4",
+        "ts" | "m2ts" | "mts" => "video/MP2T",
+        _ => "application/octet-stream",
+    };
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_DISPOSITION, download_disposition(&source.file_name, &source.container));
+    if method == Method::HEAD {
+        response = response.status(StatusCode::OK).header(header::ACCEPT_RANGES, "bytes");
+        if let Some(size) = source.file_size_bytes.filter(|size| *size > 0) {
+            response = response.header(header::CONTENT_LENGTH, size);
+        }
+        tokio::spawn(async move {
+            let _ = state.resolve_playback_url(source.path_hash, &source.alist_path, &client_ua).await;
+        });
+    } else {
+        let resolved = state.resolve_playback_url(source.path_hash, &source.alist_path, &client_ua)
+            .await.map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        response = response.status(StatusCode::FOUND)
+            .header(header::LOCATION, validated_redirect_url(&resolved.redirect_url)?)
+            .header(header::CACHE_CONTROL, "no-store");
+    }
+    response.body(axum::body::Body::empty())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 pub(super) async fn stream_video(
     State(state): State<Arc<AppState>>,
     Path(item_id): Path<String>,

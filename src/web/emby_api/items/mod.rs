@@ -16,6 +16,7 @@ pub(in crate::web::emby_api) use episodes::{
 };
 pub(in crate::web::emby_api) use history::get_resume_items_inner;
 pub(in crate::web::emby_api) use history::{get_latest_items, get_next_up_items, get_resume_items};
+#[cfg(test)]
 pub(in crate::web::emby_api) use list::get_user_items_inner;
 pub(in crate::web::emby_api) use list::{get_items_unscoped, get_root_folder, get_user_items};
 pub(in crate::web::emby_api) use sql::*;

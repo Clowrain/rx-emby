@@ -39,6 +39,7 @@ pub async fn get_root_folder(
         "Name": "Root",
         "ServerId": cfg.server_id,
         "Type": "Folder",
+        "CanDownload": false,
         "IsFolder": true,
         "UserData": {
             "PlaybackPositionTicks": 0,
@@ -71,7 +72,7 @@ pub(in crate::web::emby_api) async fn get_user_items_inner(
     headers: &HeaderMap,
     q: &ItemsQuery,
 ) -> Result<Value, (StatusCode, String)> {
-    get_user_items_with_default_sort(state, user_id, headers, q, "").await
+    get_user_items_with_default_sort(state, user_id, headers, q, "", &[]).await
 }
 
 pub(super) async fn get_user_items_with_default_sort(
@@ -80,6 +81,7 @@ pub(super) async fn get_user_items_with_default_sort(
     headers: &HeaderMap,
     q: &ItemsQuery,
     default_sort: &str,
+    exclude_categories: &[String],
 ) -> Result<Value, (StatusCode, String)> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.start_index.max(0);
@@ -124,7 +126,7 @@ pub(super) async fn get_user_items_with_default_sort(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        return list_browse_nodes_emby(
+        let mut page = list_browse_nodes_emby(
             state,
             &cfg.server_id,
             parent_node_id,
@@ -132,7 +134,15 @@ pub(super) async fn get_user_items_with_default_sort(
             limit,
             search.as_deref(),
         )
-        .await;
+        .await?;
+        // 目录缓存由所有账号共享，下载权限只写入当前响应。
+        let (can_download, _) = super::super::auth::load_user_prefs(state, user_id).await?;
+        if let Some(items) = page["Items"].as_array_mut() {
+            for item in items {
+                item["CanDownload"] = json!(can_download && item["Type"] == "Movie");
+            }
+        }
+        return Ok(page);
     }
 
     let merge_discovery = discovery_merge_allowed(q);
@@ -307,6 +317,7 @@ pub(super) async fn get_user_items_with_default_sort(
             q,
             EpisodeListingOptions {
                 category_filter: category_filter.map(str::to_string),
+                exclude_categories: exclude_categories.to_vec(),
                 access_scope: access_scope.clone(),
                 vlib_rule: vlib_rule.clone(),
                 limit,
@@ -423,6 +434,7 @@ pub(super) async fn get_user_items_with_default_sort(
            WHERE "#,
     );
     push_media_filters(&mut sql, &filters)?;
+    push_category_exclusions(&mut sql, exclude_categories)?;
     sql.push(" ORDER BY ");
 
     // DatePlayed / PlayCount 排序子查询需要 user_id：预占下一个参数编号
@@ -478,6 +490,7 @@ pub(super) async fn get_user_items_with_default_sort(
         } else {
             let mut count_sql = DynSql::new("SELECT COUNT(*) FROM media_works m LEFT JOIN media_work_details d ON d.work_id = m.id WHERE ");
             push_media_filters(&mut count_sql, &filters)?;
+            push_category_exclusions(&mut count_sql, exclude_categories)?;
             sqlx::query_scalar_with::<Postgres, i64, _>(&count_sql.sql, count_sql.args)
                 .fetch_one(&state.db)
                 .await
@@ -626,6 +639,7 @@ pub(super) async fn get_user_items_with_default_sort(
                 .push(history);
         }
     }
+    let (can_download, _) = super::super::auth::load_user_prefs(state, user_id).await?;
     let mut items: Vec<Value> = rows
         .into_iter()
         .map(|r| {
@@ -674,6 +688,7 @@ pub(super) async fn get_user_items_with_default_sort(
                 "OriginalTitle": r.original_title,
                 "ServerId": cfg.server_id,
                 "Type": emby_type,
+                "CanDownload": can_download && r.media_type == "movie",
                 "IsFolder": is_folder,
                 "ProductionYear": r.year,
                 "DateCreated": r.created_at.to_rfc3339(),
@@ -773,6 +788,16 @@ pub(super) async fn get_user_items_with_default_sort(
         q,
     )
     .await
+}
+
+pub(super) fn push_category_exclusions(
+    sql: &mut DynSql,
+    categories: &[String],
+) -> Result<(), (StatusCode, String)> {
+    if !categories.is_empty() {
+        sql.push_bind_push(" AND m.category <> ALL(", categories.to_vec(), ")")?;
+    }
+    Ok(())
 }
 
 fn discovery_merge_allowed(q: &ItemsQuery) -> bool {

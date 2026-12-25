@@ -65,6 +65,15 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/Users/:user_id", get(auth::get_user_info))
         .route("/Users/:user_id/Views", get(views::get_user_views))
+        .route("/Users/:user_id/Configuration", post(auth::post_user_configuration))
+        .route(
+            "/Items/:item_id/Download",
+            get(playback::download_item).head(playback::download_item),
+        )
+        .route(
+            "/Items/:item_id/File",
+            get(playback::download_item).head(playback::download_item),
+        )
         .route("/Users/:user_id/Items", get(items::get_user_items))
         .route("/Users/:user_id/Items/Resume", get(items::get_resume_items))
         .route("/Users/:user_id/Items/Latest", get(items::get_latest_items))

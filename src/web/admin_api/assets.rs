@@ -116,6 +116,7 @@ pub(super) async fn apply_import_assets(
     state.caches.vlib_count_cache.invalidate_all();
     state.caches.smart_view_options_cache.invalidate_all();
     state.caches.user_hidden_views_cache.invalidate_all();
+    state.caches.user_prefs_cache.invalidate_all();
 
     state
         .caches

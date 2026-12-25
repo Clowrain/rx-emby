@@ -1,6 +1,5 @@
 use super::auth::resolve_valid_user_id_with_query;
 use super::images::compute_cover_image_tag;
-use super::playback::PlaybackQuery;
 use super::query::EmbyQuery as Query;
 use crate::smart_views::VirtualLibraryRule;
 use crate::state::{AppState, EnabledVirtualLibrary};
@@ -10,7 +9,7 @@ use axum::{
     Json,
 };
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub(crate) struct AccessibleVirtualLibrary {
@@ -41,11 +40,18 @@ pub(crate) async fn user_access_scope(
     }))
 }
 
+#[derive(Default, serde::Deserialize)]
+pub(super) struct ViewsQuery {
+    api_key: Option<String>,
+    #[serde(rename = "IncludeHidden", alias = "includeHidden")]
+    include_hidden: Option<String>,
+}
+
 pub(super) async fn get_user_views(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(path_user_id): Path<String>,
-    Query(q): Query<PlaybackQuery>,
+    Query(q): Query<ViewsQuery>,
 ) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
     let cfg = state.config.load();
     let user_id = resolve_valid_user_id_with_query(
@@ -55,6 +61,16 @@ pub(super) async fn get_user_views(
         q.api_key.as_deref(),
     )
     .await?;
+
+    let include_hidden = q.include_hidden.as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (_, emby_config) = super::auth::load_user_prefs(&state, &user_id).await?;
+    let view_ids = |key: &str| {
+        emby_config[key].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(str::to_owned)
+    };
+    let ordered_views: Vec<String> = view_ids("OrderedViews").collect();
+    let my_media_excludes: HashSet<String> = view_ids("MyMediaExcludes").collect();
 
     let hidden_views = state
         .caches
@@ -188,6 +204,13 @@ pub(super) async fn get_user_views(
             }));
         }
     }
+
+    if !include_hidden {
+        items.retain(|item| !my_media_excludes.contains(item["Id"].as_str().unwrap()));
+    }
+    items.sort_by_key(|item| {
+        ordered_views.iter().position(|id| item["Id"] == id.as_str()).unwrap_or(usize::MAX)
+    });
 
     Ok(Json(json!({
         "Items": items,
