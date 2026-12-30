@@ -652,7 +652,7 @@ pub fn spawn_scrape_worker(
     mut priority_rx: mpsc::Receiver<ScrapeTask>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        info!("TMDB 智能刮削调度器已启动（支持 Staging 校验、P0 实时插队与分集追更补齐）");
+        info!("TMDB 智能刮削调度器已启动（支持 Staging 校验、P0 实时插队与按需分集刮削）");
         let mut poll_delay = Duration::from_millis(200);
         loop {
             if state.scraper.runtime.is_auto_suppressed() {
@@ -781,8 +781,7 @@ pub fn spawn_scrape_worker(
                     scrape_single_folder_inner(&state, fid, false, false).await
                 }
                 ScrapeTask::WorkSeasons(wid) => {
-                    let fetch_seasons = priority || state.scraper.runtime.manual_sweep.load(Ordering::Relaxed);
-                    scrape_work_by_id(&state, wid, priority, fetch_seasons).await
+                    scrape_work_by_id(&state, wid, priority, priority).await
                 }
             };
             state
@@ -887,86 +886,6 @@ async fn fetch_next_pending_task_with_mode(
     .await?;
     if let Some(fid) = retry_fid {
         return Ok(Some(ScrapeTask::Folder(fid)));
-    }
-
-    if !has_tmdb || !manual_sweep { return Ok(None); }
-
-    // 3a. 存在未刮削季（直接命中 idx_work_seasons_pending 部分索引）
-    let pending_season_wid: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT ws.work_id
-        FROM work_seasons ws
-        JOIN media_works w ON w.id = ws.work_id
-        WHERE ws.scrape_attempts = 0
-          AND w.media_type = 'tv'
-          AND w.tmdb_id IS NOT NULL
-          AND EXISTS (
-              SELECT 1 FROM sync_folders f
-              WHERE f.work_id = w.id AND f.is_ignored = FALSE
-          )
-        ORDER BY ws.work_id DESC
-        LIMIT 1
-        "#,
-    )
-    .fetch_optional(&state.db)
-    .await?;
-    if let Some(wid) = pending_season_wid {
-        return Ok(Some(ScrapeTask::WorkSeasons(wid)));
-    }
-
-    // 3b. 存在已过冷却期的残缺分集（直接命中 idx_work_episodes_incomplete 部分索引）
-    let cooldown_cutoff = Utc::now() - ChronoDuration::hours(24);
-    let incomplete_ep_wid: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT we.work_id
-        FROM work_episodes we
-        JOIN work_seasons ws ON ws.work_id = we.work_id AND ws.season_number = we.season_number
-        JOIN media_works w ON w.id = we.work_id
-        WHERE we.meta_incomplete = TRUE
-          AND we.updated_at <= $1
-          AND ws.scrape_attempts BETWEEN 1 AND 4
-          AND w.media_type = 'tv'
-          AND w.tmdb_id IS NOT NULL
-          AND EXISTS (
-              SELECT 1 FROM sync_folders f
-              WHERE f.work_id = w.id AND f.is_ignored = FALSE
-          )
-        ORDER BY we.work_id DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(cooldown_cutoff)
-    .fetch_optional(&state.db)
-    .await?;
-    if let Some(wid) = incomplete_ep_wid {
-        return Ok(Some(ScrapeTask::WorkSeasons(wid)));
-    }
-
-    // 3c. 手动扫库时补齐尚未建季的作品。
-    let missing_season_wid: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT w.id
-        FROM media_works w
-        WHERE w.media_type = 'tv'
-          AND w.tmdb_id IS NOT NULL
-          AND EXISTS (
-              SELECT 1 FROM sync_files sf
-              JOIN sync_folders f ON f.id = sf.folder_id
-              WHERE f.work_id = w.id AND f.is_ignored = FALSE
-                AND NOT EXISTS (
-                    SELECT 1 FROM work_seasons ws
-                    WHERE ws.work_id = w.id
-                      AND ws.season_number = CASE WHEN (sf.flags & 1) <> 0 AND (sf.flags & 2) = 0 THEN 0 ELSE sf.season_number END
-                )
-          )
-        ORDER BY w.id DESC
-        LIMIT 1
-        "#,
-    )
-    .fetch_optional(&state.db)
-    .await?;
-    if let Some(wid) = missing_season_wid {
-        return Ok(Some(ScrapeTask::WorkSeasons(wid)));
     }
 
     Ok(None)
