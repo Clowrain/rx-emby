@@ -2,6 +2,7 @@ mod adapters;
 mod admin;
 mod assets;
 mod image_service;
+mod p115;
 mod sync_runner;
 
 use adapters::{open_db, Repositories};
@@ -55,6 +56,7 @@ async fn main() -> Result<()> {
 fn load_config() -> Result<BootstrapFileConfig> {
     let path = env::var_os("RX_EMBY_CONFIG").unwrap_or_else(|| "config.toml".into());
     let mut config = BootstrapFileConfig::load_with_env(path)?;
+    p115::apply_env(&mut config.p115)?;
     if config.server.db_path == Path::new("rx-emby.sqlite3") && env::var_os("DB_PATH").is_none() {
         config.server.db_path = "data/app.db".into();
     }
@@ -85,6 +87,8 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
         Arc::clone(&session_hub),
     ));
     let shutdown = CancellationToken::new();
+    let mut providers = providers(&config)?;
+    let vault = p115::VaultWorker::new(db.clone(), &config, &mut providers, session_hub.clone())?;
     let state = Arc::new(EmbyApiState {
         media: Arc::new(db.clone()),
         folders: Arc::new(db.clone()),
@@ -93,7 +97,7 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
         catalog: repos.clone(),
         user_data: repos.clone(),
         playlists: repos.clone(),
-        providers: Arc::new(providers(&config)?),
+        providers: Arc::new(providers),
         indexed_path_provider: ProviderKind::XiaoyaStrm,
         session_hub,
         sessions: SessionStore::default(),
@@ -114,6 +118,7 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
         .with_state(state.clone())
         .merge(admin::router(repos.clone(), sync.clone(), state, config))
         .fallback(assets::serve);
+    let vault = vault.map(|worker| worker.spawn(shutdown.clone()));
     let schedule = sync.schedule(shutdown.clone());
     let maintenance = maintain_accounts(repos, shutdown.clone());
     tracing::info!(address = %listener.local_addr()?, "RX-Emby 已开始监听");
@@ -126,6 +131,9 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
     shutdown.cancel();
     schedule.await?;
     maintenance.await?;
+    if let Some(vault) = vault {
+        vault.await?;
+    }
     sync.wait().await;
     service?;
     Ok(())

@@ -4,6 +4,7 @@ members = [
     "crates/rx-core",
     "crates/rx-provider",
     "crates/rx-provider-xiaoya",
+    "crates/rx-provider-p115",
     "crates/rx-db",
     "crates/rx-recognizer",
     "crates/rx-emby-api",

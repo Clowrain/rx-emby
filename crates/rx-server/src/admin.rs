@@ -1,3 +1,5 @@
+mod p115;
+
 use crate::{adapters::Repositories, sync_runner::SyncRunner};
 use axum::{
     extract::{ConnectInfo, Query, State},
@@ -32,6 +34,12 @@ pub(crate) fn router(
     emby: Arc<EmbyApiState>,
     config: BootstrapFileConfig,
 ) -> Router {
+    let state = AdminState {
+        repos,
+        sync,
+        emby,
+        config: Arc::new(config),
+    };
     Router::new()
         .nest(
             "/api/admin",
@@ -43,14 +51,10 @@ pub(crate) fn router(
                 .route("/media", get(media))
                 .route("/auth/login", post(login))
                 .route("/auth/me", get(me))
-                .route("/auth/logout", post(logout)),
+                .route("/auth/logout", post(logout))
+                .nest("/p115", p115::router(&state)),
         )
-        .with_state(AdminState {
-            repos,
-            sync,
-            emby,
-            config: Arc::new(config),
-        })
+        .with_state(state)
 }
 
 async fn health(State(state): State<AdminState>) -> AdminResult<Json<Value>> {

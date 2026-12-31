@@ -14,6 +14,7 @@ import {
   Server,
   Cpu,
   ListTodo,
+  CloudDownload,
   Menu,
   Search
 } from 'lucide-vue-next'
@@ -41,6 +42,7 @@ const BaseCoversTab = defineAsyncComponent(() => import('./components/BaseCovers
 const ActiveSessionsTab = defineAsyncComponent(() => import('./components/ActiveSessionsTab.vue'))
 const UsersAndSessionsTab = defineAsyncComponent(() => import('./components/UsersAndSessionsTab.vue'))
 const TaskCenterTab = defineAsyncComponent(() => import('./components/TaskCenterTab.vue'))
+const P115ImportTab = defineAsyncComponent(() => import('./components/P115ImportTab.vue'))
 const SyncAndScrapeTab = defineAsyncComponent(() => import('./components/SyncAndScrapeTab.vue'))
 const ImageCacheTab = defineAsyncComponent(() => import('./components/ImageCacheTab.vue'))
 const HotConfigTab = defineAsyncComponent(() => import('./components/HotConfigTab.vue'))
@@ -88,6 +90,10 @@ const tabMetas = {
   tasks: {
     title: '任务中心',
     subtitle: '执行增量同步、全量原地重解析与增量刮削，实时跟踪后台任务进度与日志'
+  },
+  p115: {
+    title: '115 导入',
+    subtitle: '批量提交 115 分享、磁力或 ED2K 链接，管理直挂分享与观察期删源任务'
   },
   sync: {
     title: '识别与过滤',
@@ -143,6 +149,7 @@ const navGroups = computed(() => [
     title: '入库与识别',
     items: [
       { key: 'tasks', label: '任务中心', icon: ListTodo },
+      { key: 'p115', label: '115 导入', icon: CloudDownload },
       { key: 'sync', label: '识别与过滤', icon: SlidersHorizontal }
     ]
   },
@@ -474,6 +481,7 @@ onUnmounted(() => {
         <ActiveSessionsTab v-else-if="activeTab === 'sessions'" />
         <UsersAndSessionsTab v-else-if="activeTab === 'users'" />
         <TaskCenterTab v-else-if="activeTab === 'tasks'" />
+        <P115ImportTab v-else-if="activeTab === 'p115'" />
         <SyncAndScrapeTab v-else-if="activeTab === 'sync'" @saved="fetchOverview" />
         <ImageCacheTab v-else-if="activeTab === 'cache'" @saved="fetchOverview" />
         <ResourceMonitorTab v-else-if="activeTab === 'resources'" />

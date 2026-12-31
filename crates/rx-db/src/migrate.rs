@@ -4,6 +4,7 @@ use sqlx::{migrate::Migrator, SqlitePool};
 
 use crate::pool::connect_writer;
 
+// Embed the entire directory so 002_p115_vault.sql runs after the base schema.
 static APP: Migrator = sqlx::migrate!("./migrations/app");
 static CATALOG: Migrator = sqlx::migrate!("./migrations/catalog");
 

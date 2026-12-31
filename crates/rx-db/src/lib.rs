@@ -6,6 +6,7 @@ mod repo_recognition;
 mod repo_source;
 mod repo_sync;
 mod repo_user;
+mod repo_vault;
 
 pub use pool::SqliteDatabase;
 pub use repo_source::provider_name;

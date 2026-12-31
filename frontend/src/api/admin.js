@@ -36,7 +36,7 @@ export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = handler
 }
 
-async function requestJson(url, options = {}) {
+export async function requestJson(url, options = {}) {
   const token = getAdminToken()
   const headers = new Headers(options.headers || {})
   if (token) {

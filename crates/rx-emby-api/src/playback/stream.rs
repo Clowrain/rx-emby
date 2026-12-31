@@ -12,7 +12,7 @@ use axum::{
     http::{header, HeaderMap, Method, StatusCode},
     response::Response,
 };
-use rx_core::models::MediaSource;
+use rx_core::models::{MediaSource, ProviderKind};
 use std::sync::Arc;
 
 fn video_mime(extension: &str) -> &'static str {
@@ -207,15 +207,23 @@ pub(crate) async fn stream_by_d_path(
     let identity = authenticate(&state, &headers, query.api_key.as_deref()).await?;
     let path = canonical_path(&path)?;
     let hash = xxhash_rust::xxh3::xxh3_64(path.as_bytes()) as i64;
-    let source = state
-        .media
-        .find_source_by_path_hash(state.indexed_path_provider, hash)
-        .await
-        .map_err(repository)?
-        .filter(|source| source.path == path)
-        .ok_or_else(|| missing("未找到已索引的播放源"))?;
-    let source = checked_source(&state, &identity.user, ItemId::Source(source.id), source).await?;
-    stream_response(state, &source, &method, user_agent(&headers)).await
+    let indexed_provider = state.indexed_path_provider;
+    let share_provider = (path.starts_with("/115/") && indexed_provider != ProviderKind::P115Share)
+        .then_some(ProviderKind::P115Share);
+    for provider in share_provider.into_iter().chain([indexed_provider]) {
+        let source = state
+            .media
+            .find_source_by_path_hash(provider, hash)
+            .await
+            .map_err(repository)?
+            .filter(|source| source.path == path);
+        if let Some(source) = source {
+            let source =
+                checked_source(&state, &identity.user, ItemId::Source(source.id), source).await?;
+            return stream_response(state, &source, &method, user_agent(&headers)).await;
+        }
+    }
+    Err(missing("未找到已索引的播放源"))
 }
 
 fn canonical_path(path: &str) -> ApiResult<String> {

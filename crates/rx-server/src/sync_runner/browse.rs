@@ -78,7 +78,7 @@ async fn refresh_missing_paths(conn: &mut SqliteConnection, provider: &str) -> R
     }
 }
 
-async fn upsert_path(
+pub(crate) async fn upsert_path(
     conn: &mut SqliteConnection,
     folder_id: i64,
     root: &str,

@@ -23,6 +23,7 @@ rx-core = { path = "../rx-core" }
 rx-db = { path = "../rx-db" }
 rx-emby-api = { path = "../rx-emby-api" }
 rx-provider = { path = "../rx-provider" }
+rx-provider-p115 = { path = "../rx-provider-p115" }
 rx-provider-xiaoya = { path = "../rx-provider-xiaoya" }
 rx-recognizer = { path = "../rx-recognizer" }
 serde.workspace = true

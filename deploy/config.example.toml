@@ -45,6 +45,19 @@ path_prefix = ""
 # 302 直链内存缓存有效期（秒）
 direct_url_ttl_sec = 600
 
+[p115]
+enabled = false
+cookie = ""
+# 可选。浏览分享时优先使用此账号。
+browse_cookie = ""
+# 收件目录和播放周转目录须使用不同的 115 目录 ID。
+inbox_cid = ""
+temp_play_cid = ""
+observe_minutes = 10
+temp_file_ttl_sec = 1800
+rate_limit_per_sec = 2
+cooldown_sec = 900
+
 [tmdb]
 api_key = "your_tmdb_api_key"
 # 访问 TMDB 使用的代理地址（如 http://127.0.0.1:7890），直连留空

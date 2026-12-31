@@ -1,0 +1,23 @@
+[package]
+name = "rx-provider-p115"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rx-core = { path = "../rx-core" }
+rx-provider = { path = "../rx-provider" }
+
+async-trait.workspace = true
+chrono.workspace = true
+governor.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+xxhash-rust.workspace = true
+
+driver115 = "=0.2.2"
+
+[lints]
+workspace = true

@@ -5,6 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod p115;
+
+pub use p115::P115Section;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BootstrapFileConfig {
@@ -14,6 +18,7 @@ pub struct BootstrapFileConfig {
     pub tmdb: TmdbSection,
     pub scraper: ScraperSection,
     pub image_cache: ImageCacheSection,
+    pub p115: P115Section,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +215,7 @@ impl BootstrapFileConfig {
         config.apply_alist_env();
         config.apply_tmdb_env();
         config.apply_image_cache_env();
+        config.p115.apply_env();
         Ok(config)
     }
 

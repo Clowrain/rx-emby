@@ -1,10 +1,12 @@
 mod media;
 mod recognition;
 mod user;
+mod vault;
 
 pub use media::*;
 pub use recognition::*;
 pub use user::*;
+pub use vault::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Page {

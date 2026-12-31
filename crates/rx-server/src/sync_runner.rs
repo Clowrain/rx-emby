@@ -1,4 +1,4 @@
-mod browse;
+pub(crate) mod browse;
 mod input;
 
 use crate::adapters::{provider_sync::SyncStore, storage};
