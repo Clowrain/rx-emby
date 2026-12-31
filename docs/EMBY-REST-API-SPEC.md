@@ -1,6 +1,7 @@
-# Emby Server REST API 接口规范与待完成接口文档
+# Emby Server REST API 接口规范与实现对照
 
-> 本文档整理自 [Emby Developer 官方文档](https://dev.emby.media/doc/index.html) 与 [Emby Server REST API 参考手册](https://dev.emby.media/reference/RestAPI.html)，包含 Emby Dev 协议规范、待实现的 P0–P3 接口详细定义，以及全量 70 个官方 Service 清单。
+> 本文档整理自 [Emby Developer 官方文档](https://dev.emby.media/doc/index.html) 与 [Emby Server REST API 参考手册](https://dev.emby.media/reference/RestAPI.html)。
+> **2.0 实现真源**：`crates/rx-emby-api/src/routes.rs` 已完成下文 P0–P3 全部核心路由（认证与系统、媒体库与分层目录、播放/下载/字幕、会话与 WebSocket、分类检索、播放列表与合集、视图偏好与最小降级桩），并同时挂载 `/emby/*` 与 `/*` 双前缀。下文保留协议参数定义供联调对照。
 
 ---
 
@@ -15,9 +16,9 @@
 
 ---
 
-## 二、待完成核心 REST API 接口详细定义（按优先级）
+## 二、核心 REST API 接口定义（按优先级分组，均已在 `crates/rx-emby-api/src/routes.rs` 实现）
 
-> 以下列出 `rx-emby` 尚未实现或需补齐的重点兼容接口，供开发与联调直接对照使用。
+> 以下定义供客户端抓包、联调与回归测试直接对照使用。
 
 ### P0：握手、认证与流媒体探测
 

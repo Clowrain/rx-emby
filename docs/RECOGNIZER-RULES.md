@@ -1,10 +1,10 @@
-# RX-Emby 媒体识别、入库与刮削规则规范
+# RX-Emby 媒体识别、入库与匹配规则规范
 
-修改 `src/sync/recognizer/`、`src/sync/parser.rs`、`src/sync/batch_db.rs` 或 `src/scraper/` 时，按以下 4 步闭环执行：
+修改 `crates/rx-recognizer/src/`、`crates/rx-server/src/sync_runner/` 或 `crates/rx-db/src/` 识别相关逻辑时，按以下 4 步闭环执行：
 
-1. 改动前核对本文档的 6 阶段解析流水线、4 级识别漏斗与逐模块护栏。
-2. 将新增正例与防误伤反例补入 `src/sync/recognizer/tests.rs`（或对应 `scraper::*` 测试模块）。
-3. 运行文末回归测试命令（必要时附带 `audit-parse --diff-snapshot` 离线全库对比），确认全部通过。
+1. 改动前核对本文档的 6 阶段解析流水线、4 级分层匹配与逐模块护栏。
+2. 将新增正例与防误伤反例补入 `crates/rx-recognizer/` 对应测试模块。
+3. 运行文末回归测试命令与静态门禁，确认全部通过。
 4. 同步更新本文档对应条目，保持代码、测试与文档一致。
 
 ---
@@ -13,18 +13,18 @@
 
 | 阶段 | 源码位置 | 职责 |
 | :--- | :--- | :--- |
-| 1. 过滤与乱码还原 | `src/sync/recognizer/filter.rs`, `mojibake.rs` | 排除路径前缀（`sync.path_exclude_prefixes`）、非视频后缀与样本词；还原 7 国编码乱码 |
-| 2. 自定义识别词 | `src/sync/recognizer/words.rs` | 应用用户配置的替换、屏蔽与集数偏移规则 |
-| 3. 单项 Token 扫描 | `src/sync/recognizer/tokens.rs` | 提取 `tmdb`、`imdb`、`date`、`season`、`episode`、`special`、`year`、`title`、`english` |
-| 4. 目录回溯与归属 | `src/sync/recognizer/mod.rs` | 向上跳过辅助、纯年份、年份区间、单字母与国别分类桶目录，输出 `is_special`、`is_tv`、`root_dir`、`year` 与路径冲突原因 |
-| 5. 批处理上下文收敛 | `src/sync/recognizer/context.rs` | 按物理目录区分剧集、电影、附加内容和待定目录，折叠季集目录，剥离索引前缀，拆分叠集并标记碰撞 |
-| 6. 打分、入库与 4 级漏斗刮削 | `src/sync/parser.rs`, `batch_db.rs`, `src/scraper/` | 画质版本打分、`dated_episode_numbers` 对齐、策略 A `updated_at` 推进、Tier 1~4 漏斗解析与校验 |
+| 1. 过滤与乱码还原 | `crates/rx-recognizer/src/filter.rs`, `mojibake.rs` | 排除路径前缀（`sync.path_exclude_prefixes`）、非视频后缀与样本词；还原 7 国编码乱码 |
+| 2. 自定义识别词 | `crates/rx-recognizer/src/words.rs` | 应用用户配置的替换、屏蔽与集数偏移规则 |
+| 3. 单项 Token 扫描 | `crates/rx-recognizer/src/tokens/` | 提取 `tmdb`、`imdb`、`date`、`season`、`episode`、`special`、`year`、`title`、`english` |
+| 4. 目录回溯与归属 | `crates/rx-recognizer/src/recognizer/` | 向上跳过辅助、纯年份、年份区间、单字母与国别分类桶目录，输出 `is_special`、`is_tv`、`root_dir`、`year` 与路径冲突原因 |
+| 5. 批处理上下文收敛 | `crates/rx-recognizer/src/context/`, `classify.rs` | 按物理目录区分剧集、电影、附加内容和待定目录，折叠季集目录，剥离索引前缀，拆分叠集并标记碰撞 |
+| 6. 打分、入库与分层匹配 | `crates/rx-recognizer/src/{scoring.rs,path.rs,sync/}`, `crates/rx-server/src/sync_runner/` | 画质版本打分、`dated_episode_numbers` 对齐、策略 A `updated_at` 推进、1~4 级分层匹配与校验 |
 
 ---
 
 ## 二、逐模块规则与护栏
 
-### 1. Token 扫描（`src/sync/recognizer/tokens.rs`）
+### 1. Token 扫描（`crates/rx-recognizer/src/tokens/`）
 
 1. **入口校验与过滤**
    - `parse_with_review` 按首个 `#` 分隔索引与物理路径，无分隔符时整行作为物理路径。默认 `sync.ignore_left_path = true`，只使用右侧，左侧不提供片名、年份、外部 ID 或冲突证据。右侧去掉查询串并去除首尾空白后，拒绝以 `/` 结尾的目录或截断路径 以及无 `#`、无前导 `/`、无 `://` 且无有效扩展名的截断文本（返回 `invalid_path`）。
@@ -61,7 +61,7 @@
    - `title_key` 按内置字符表归一常见繁简字（如「愛、劇、臺」），用于片名比较和分组。中英文拆分时若左段以 ASCII 字母结尾，放弃此次拆分，保留混合片名中的 `High Kick` 等完整短语。
    - `TITLES` 支持英文侧包含全角冒号 `：`（`猫和老鼠：魔法戒指 Tom and Jerry：The Magic Ring`）。
 
-### 2. 目录回溯与归属（`src/sync/recognizer/mod.rs`, `src/sync/parser.rs`）
+### 2. 目录回溯与归属（`crates/rx-recognizer/src/recognizer/`, `path.rs`）
 
 1. **分类与辅助目录跳过**
    - 单字母索引与国别、分类目录按整段匹配。合集标记须为独立目录、括号标签或明确后缀（如「【合集】爷青回」「1-12合集」「系列电影」）。保留片名内部的「宇宙」「系列」等字样，例如《数码宝贝07宇宙：应用怪兽》。
@@ -81,7 +81,7 @@
    - `is_bare_or_tech_filename` 区分剧集集号前缀（`S01E01`/`EP01`/`第08集`，允许后接分集副标题）与电影分段/光盘前缀（`CD1`/`DISC 1`/`PART 1`）；后者剥离后若仍有独立有效片名（如 `CD1.星际穿越.mkv`），不得吞掉片名并误归并父目录，应保留片名冲突证据交由 LLM 裁决。
    - 纯 `{tmdb-xxx}` / `tt...` 目录配合纯技术/裸文件名（如 `/电影/{tmdb-27205}/1080p.mkv`）在具备唯一合法外部 ID 且无冲突时不得返回 `unrecognized_title` 丢弃，而是保留占位片名并记为低置信度复核，确保安全进入后续链路或 Tier 4。历史占位片名通过同一套 Token 规则补提，已有年份优先，年份冲突不覆盖，补名不提升置信度或清除冲突。
 
-### 3. 批处理上下文收敛（`src/sync/recognizer/context.rs`）
+### 3. 批处理上下文收敛（`crates/rx-recognizer/src/context/`）
 
 1. **目录树与三类确定结果**
    - `refine` 按物理父目录聚合直接文件，另建子目录集合。子树文件不计入父目录的文件数。判定依据是结构和同级证据，无需写死片库路径或作品名。下列大写名称表示规则类别，实际返回值见括号。
@@ -107,7 +107,7 @@
    - `mark_collisions` 只统计已定性剧集中无日期、无显式集号、无裸集号且落在 S00E01 或 S01E01 的文件。同物理目录、同季至少有 3 个不同非空片名键时，标记该物理目录的剧集记录，按逻辑目录汇总写入 `sync_folders.episodes_unresolved`。
    - **海报刮削与集数提取解耦**：`episodes_unresolved` 不再强制直转 Tier 4，也不阻断自动复用、Tier 1~3 刮削或人工采纳；仅「非影视合集目录」直转 Tier 4。带 `episodes_unresolved` 的目录照常绑定正式海报墙作品，但跳过 `work_episodes` 占位写入；在 Emby 客户端展开分集与点播时，该目录文件按原文件名顺序以独立 `src_<id>` 逐条展示与播放，不与正常目录按碰撞 `(S,E)` 合并吞文件。
 
-### 4. 目录定性与入库契约（`src/sync/batch_db.rs`, `src/scraper/llm.rs`）
+### 4. 目录定性与入库契约（`crates/rx-recognizer/src/classify.rs`, `crates/rx-server/src/sync_runner/`）
 
 1. **同步定性**。按去除空路径段的物理目录生成 `dir_shape:<xxh3_64 十六进制>`，查询 `recognition_cache.cache_kind = 'dir_shape'`，仅复用 `content_hash` 一致的三种合法结果。未命中时用目录名查剧集，按路径排序取首、中、末文件名查电影。`catalog_titles` 须类型和规范片名完全相同，双方有年份时最多相差 1 年。命中至少两部电影且至少两个不同片名时拆电影，仅命中一部剧且无电影时判剧。同步缓存判定结果，未定性且未绑定的目录写入 `pending_classify`。
    - 沙盒按路径去重后只读复用目录缓存和本地词典，按路径还原样本顺序。沙盒与同步按逻辑目录汇总非影视与待定性标记（`episodes_unresolved` 照常参与海报刮削预判，仅标记提示分集将按文件名展示）。
@@ -117,7 +117,7 @@
    - `movie_bucket` 按电影键拆分并迁移文件，移除旧网盘叶子，仅在原目录无剩余文件时删除原目录。
    - `non_film` 标记「非影视合集目录」并直接调用 `route_tier4`。
 
-### 5. 版本打分与入库契约（`src/sync/parser.rs`, `src/sync/batch_db.rs`）
+### 5. 版本打分与入库契约（`crates/rx-recognizer/src/scoring.rs`, `crates/rx-server/src/sync_runner/`）
 
 1. **画质打分与标签**
    - `4K` 识别 `2160P`、`UHD`、`ULTRAHD` 及后接非英文字母的 `4K`（支持 `UHD原盘` 拿 400 分，排除 `4kyu.cc`）；介质来源识别 `原盘`。
@@ -133,18 +133,20 @@
 
 ---
 
-## 三、4 级媒体识别漏斗（`migrations/002_recognition_funnel.sql`, `src/scraper/`）
+## 三、4 级媒体识别分层（`crates/rx-db/migrations/app/001_schema.sql`, `crates/rx-db/migrations/catalog/001_schema.sql`）
 
-| 层级 | 模块 | 触发条件 | 落库状态与 `match_tier` |
+> 在管理后台面向用户展示时，内部 `match_tier = 1..4` 分别对应「文件名自动识别 / 离线片名库匹配 / AI 辅助纠偏（可选）/ 未归类目录」。
+
+| 层级 | 模块 / 数据源 | 触发条件 | 落库状态与 `match_tier` |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 · 极简规则** | `sync/recognizer/`, `scraper/mod.rs` | 高置信度可复用或搜索，中置信度仅精确搜索 | 命中记 `match_tier = 1` |
-| **Tier 2 · 离线词典** | `scraper/catalog_matcher.rs` | 中、高置信度的 TMDB 片名搜索无结果且没有歧义 | PostgreSQL 查 `catalog_titles` 后再经 TMDB 校验；命中记 `match_tier = 2` |
-| **Tier 3 · LLM 批量** | `scraper/llm.rs` | `scraper.llm_enabled = true` 且目录置信度低、存在歧义或常规搜索未命中 | 结果按内容指纹和格式版本写入 `recognition_cache('llm_parse')`；`eligible=true` 经 TMDB 校验记 `match_tier = 3` |
-| **Tier 4 · 网盘目录树** | `scraper/browse_tree.rs`, `resolver.rs` | `scraper.no_match_policy = 'browse_folder'` 且前 3 级未命中或 LLM 判定 `eligible=false` | 挂入 `category = '网盘目录'` 的 `local` 作品并写入 `browse_nodes`，记 `match_tier = 4` |
+| **Tier 1 · 文件名自动识别** | `crates/rx-recognizer/` | 高置信度可复用或搜索，中置信度仅精确搜索 | 命中记 `match_tier = 1` |
+| **Tier 2 · 离线片名库** | `data/catalog.db`（只读 SQLite `catalog_titles`） | 中、高置信度的 TMDB 片名搜索无结果且没有歧义 | 查 `catalog_titles` 后再经 TMDB 校验；命中记 `match_tier = 2` |
+| **Tier 3 · AI 辅助纠偏** | OpenAI 兼容网关 | `scraper.llm_enabled = true` 且目录置信度低、存在歧义或常规搜索未命中 | 结果按内容指纹和格式版本写入 `recognition_cache('llm_parse')`；`eligible=true` 经 TMDB 校验记 `match_tier = 3` |
+| **Tier 4 · 未归类目录树** | `browse_nodes`、`crates/rx-emby-api/` | `scraper.no_match_policy = 'browse_folder'` 且前 3 级未命中或 LLM 判定 `eligible=false` | 挂入 `category = '网盘目录'` 的 `local` 作品并写入 `browse_nodes`，记 `match_tier = 4` |
 
 ### 逐层关键护栏
 
-1. **Tier 1 刮削校验（`src/scraper/mod.rs`, `douban.rs`）**
+1. **Tier 1 匹配校验**
    - 高置信度（3）要求目录证据一致，并具备外部 ID 或可用片名和年份。ID 直查仍校验年份及可用片名。仅单集且最多第 1 季的目录允许尝试电影类型。目录内出现 IMDb ID 时，自动复用须经 TMDB 同类型唯一反查。若同时有 TMDB ID，两者必须一致。
    - 路径 `{tmdb-xxx}` 直查须核对 ID、类型、年份及有效片名。本地译名和原名不能通过时，远端详情还核对 `alternative_titles` 的电影 `titles` 或剧集 `results`；当同时具备本地年份且与远端年份差 ≤ 1、类型与多集结构无冲突时，允许剥除 `合集/全集/3D动画版/动画版/TV动画版/TV版/系列` 尾缀或凭有效前缀/包含重叠（至少 2 个汉字或 4 个 ASCII 字符）及 ≥ 60% 相似度通过，仍拒绝零重叠错标 ID。详情不符或 404 时，若片名有效且无 IMDb 约束，本轮清除候选 TMDB ID，按原有搜索权限降级，后续 LLM 也不沿用错 ID。泛名或另有 IMDb 约束时返回 `NoMatch`，其他请求错误向上传递。
    - 按年分目录的日播节目可能跨季。允许片名搜索且有年份的剧集先取最早 10 个不同 `air_date`，至少 3 个有效日期且其中一个落在目录年份时，按剧名不限年份查 TMDB。仅处理单页完整结果，候选和详情的译名或原名均须精确匹配。每个日期取不晚于当天的最近开季日对应的所有正季，核对分集 `air_date`。至少命中两个不同日期且作品唯一才绑定，多部通过视为歧义，无命中继续常规搜索。
@@ -153,11 +155,11 @@
    - 「识别与过滤 → 沙盒与预演」按输入样本和本地库预判处理方式，使用与同步相同的目录评分和复用条件。「已解析」表示提取到了文件信息。低置信度显示复核原因，人工绑定优先。建议同时粘贴同级文件，沙盒不会调用 LLM 或外部刮削接口。
    - 自动搜索时，本地有年份则候选也须有年份且相差至多 1 年。高置信度长片名相似度至少 90%，短片名须完全相同。无年份时跳过纯数字、少于 6 个字符的 ASCII 片名及不足 3 个字符的非 ASCII 片名。保留片名末尾数字，合并中英文查询后同分的不同作品留待复核。TMDB 搜索保留 `total_pages`/`total_results` 并在多页时继续检查后续页（上限 3 页），无法证明全局唯一时保守返回 `Ambiguous`；有年份查询完整遍历 `y / y-1 / y+1` 不提前中断。豆瓣与 Bangumi 搜索沿用同样的条件，且自动刮削链中仅作为桥接 TMDB 的线索：若通过 IMDb 与别名仍无法命中可校验的 TMDB 作品，则返回 `NoMatch` 交给 LLM 或 Tier 4（人工绑定仍可直接指定豆瓣/Bangumi）。
    - 豆瓣 `/j/subject_suggest` 过滤 `celebrity` 影人条目，JSON-LD 解析前清理未转义 ASCII 控制字符。
-2. **Tier 2 离线词典（`src/scraper/catalog_matcher.rs`, `.github/workflows/build-catalog.yml`）**
-   - 词典仅来自外部数据源：GitHub Actions 每月由 `docs/sql/build_imdb_catalog.py` 合并 IMDb（`basics + akas + ratings`）与 TMDB 每日导出生成 `catalog_titles.tsv.gz` 发布到 `catalog-latest` Release；服务端启动 15 秒后及每 24 小时检查一次，空库或满 30 天时流式下载（支持 ETag `304`、`tmdb.proxy_url`、`.tsv.gz`/`.zip`/`.tsv` 魔数识别，批大小 3000 行）。亦可通过 `rx-emby import-catalog` 命令行导入。
-   - 查询在 PostgreSQL 内使用 `idx_catalog_titles_exact` 与 `idx_catalog_titles_norm_trgm` 执行，不常驻应用内存。
+2. **Tier 2 离线片名库（`.github/workflows/build-catalog.yml`, `crates/rx-db/migrations/catalog/001_schema.sql`）**
+   - 词典仅来自外部数据源：GitHub Actions 每月由 `docs/sql/build_imdb_catalog.py` 合并 IMDb（`basics + akas + ratings`）与 TMDB 每日导出，构建 `catalog.db.gz`（SQLite 只读库）与 `catalog_titles.tsv.gz` 发布到 `catalog-latest` Release。2.0 部署将 `catalog.db.gz` 解压至 `data/catalog.db`，服务启动时自动以只读方式挂载。
+   - 查询在只读 SQLite `catalog.db` 的 `catalog_titles` 索引上执行，不常驻应用内存。
    - 无年份仅用完整清洗片名精确匹配。有年份才允许片段或子串反查，候选年份须在前后 1 年内。无年份且带 TMDB ID 的导出词条可参与候选选择，正式作品仍须通过本地年份校验。子串边界重试按 UTF-8 字符推进。不同作品同等匹配或单次查询超过 12 条候选时停止自动绑定。热度不能消除歧义。词典生成和导入均按外部 ID 区分同名作品。
-3. **Tier 3 LLM 片名清洗（`src/scraper/llm.rs`）**
+3. **Tier 3 LLM 片名清洗**
    - 以紧凑 TSV（默认每批 60 目录）调用 OpenAI 兼容接口（兼容 CPAMC、`gpt-6-luna` / `gpt-5-mini`、SSE 与非流式响应、`reasoning_effort` 留空时不传字段）。
    - 按文件数和目录 ID 分页。路径由物理根目录和首条正片的子目录还原，去掉下载地址、签名和逻辑分组后缀。常规路径保留全部层级，超过 6 级保留前 2 级和末 4 级。单段超过 48 字符或路径超过 240 字符时保留各段首尾。竖线、制表符和换行替换为空格。
    - 正片排在 S00 前，按季、集、文件名和 ID 排序。最多发送 10 条含子目录的样本，优先覆盖不同子目录，剩余位置按全组顺序等距抽取。样本合计最多 600 字符，每条超长样本保留首尾。只读试跑 `POST /api/admin/llm/dry-run` 展示相同的路径和样本。
@@ -169,43 +171,31 @@
      1. 有已核定的目标 TMDB ID，或归一化片名完整出现在物理根路径、原目录名、按季集和文件名排序的前 10 条子路径样本之一，才可直接复用库内作品或精确搜索 TMDB。歧义即停止，指定 ID 未命中时不放宽约束。
      2. 无目标 ID 时，用第一通道片名和非泛词的中文清洗名按分类及配置精确查豆瓣或 Bangumi，经 IMDb 或别名回查 TMDB。外部库条目不能直接绑定。
      3. 路径外的 `title_en`、`title_alt` 仅供精确检索。候选须唯一，译名或原名还须与本地清洗名、原目录名或有本地依据的中文清洗名强匹配。双方归一后均至少两个字符，且一个包含另一个或共享连续两个汉字。零交集的英文译名不能单独绑定。
-4. **Tier 4 网盘目录树（`src/scraper/browse_tree.rs`, `src/web/emby_api/{views,items/list,items/detail,items/episodes,search,metadata_lists}.rs`）**
+4. **Tier 4 未归类目录树（`browse_nodes`, `crates/rx-emby-api/src/{views,items/,search,metadata_lists}.rs`）**
    - 自动未命中通道彻底关闭绕过 TMDB 直接创建正式 `local_verified` 海报墙作品的路径：`browse_folder` 与历史 `auto_local` 均路由至 Tier 4 网盘目录，`archive` 保留待处理；仅保留人工手动转正为本地作品（`promote-local` / `convert_folder_to_local_work`）入口。
    - `browse_nodes` 预计算物理目录祖先链与叶子节点，目录节点与叶节点使用分离前缀哈希（`d:` / `f:`）防路径碰撞。
    - 严格隔离海报墙：后台「海报墙 → 全部媒体」、总览统计 `refresh_stats_snapshot()`、Emby 首页最近添加/全局列表/全局单集列表/搜索提示 `/Search/Hints`、元数据与计数发现接口及智能视图均过滤 `category <> '网盘目录'`（保留 `bdir_<node_id>` 目录树及显式 `work_id`/`item_id` 详情和播放）。
    - Emby 侧暴露独立视图 `lib_folders`（「网盘目录」）与 `bdir_<node_id>`，按 `idx_browse_nodes_parent` 分页查询并配 512 容量 Moka `browse_node_cache`。
    - 叶节点支持两种方式转正入海报墙：`POST /api/admin/browse-nodes/:id/promote`（绑定 TMDB/豆瓣/Bangumi 并记 `manual_override`）或 `POST /api/admin/browse-nodes/:id/promote-local`（无 TMDB 条目直接转为指定分类的锁定本地作品），以及 `POST /api/admin/browse-nodes/:id/ignore`；三者在最终写事务内均须锁行校验 Tier 4、网盘分类、本地来源与关联叶节点，忽略时同步重置 `scrape_state`/`match_tier` 并统一刷新 `active_*` 与 `version_flags`，取消忽略时恢复队列或重建叶子。人工转正或重绑将 `match_tier` 重置为 0。同步换绑与人工转正均移除旧叶子、裁剪空祖先并使目录缓存失效。级联删除后即使父目录仍有子项，也要按存活叶子重算各级文件数。
 
-### 升级与旧库处理
+### SQLite 2.0 架构与迁移说明
 
-- 启动时依次应用迁移 `004_recognition_review.sql` 与 `005_external_id_conflict.sql`（PostgreSQL 15 及以上）：为 `sync_folders` 新增 `external_id_conflict` 独立冲突列并回填历史外部 ID 冲突记录，同时修正未挂网盘叶子却残留 `match_tier = 4` 的历史行。同一来源、类型、规范片名和外部 ID 的无年份重复词条只保留热度最高的一条。未绑定、未锁定且未忽略的旧片名冲突目录重新排队。
-- 后续迁移 `migrations/006_dir_shape_and_pipeline.sql` 扩展缓存类型，新增默认值为 `false` 的 `episodes_unresolved` 和待定目录部分索引。迁移重建并立即调用 `refresh_stats_snapshot()`，每次刷新补建缺失的 `id=1` 快照行并锁行重算。未忽略的 `pending_classify` 与 `pending` 合计，作品数和分类统计只计有活跃目录的非网盘作品。
-- 重新生成并同步词典包，补回旧包合并掉的同名候选。对已有库执行全量重新解析，使未锁定目录按新规则重新判断。普通增量同步会跳过指纹未变的目录。
-- 新配置默认使用 `scraper.no_match_policy=browse_folder`，已有配置保持原值。配置模型并同时开启 `scraper.llm_enabled` 和 `scraper.auto_background` 后，后台自动复核待处理目录。
+- 2.0 起应用数据统一存储在 `data/app.db`，启动时自动按序应用 `crates/rx-db/migrations/app/`（`001_schema.sql`、`002_p115_vault.sql`、`003_ingest_subscriptions.sql`），内置 `external_id_conflict`、`episodes_unresolved`、`browse_nodes` 与 `recognition_cache` 结构。
+- 离线片名库独立为只读 SQLite 文件 `data/catalog.db`（Schema 见 `crates/rx-db/migrations/catalog/001_schema.sql`），由 `.github/workflows/build-catalog.yml` 每月构建发布 `catalog.db.gz`，解压即用。
+- 新配置默认使用 `scraper.no_match_policy=browse_folder`，未归类目录可通过后台「目录与识别」查看、忽略或手动绑定 TMDB。
 
 ---
 
 ## 四、回归测试命令
 
 ```bash
-# 识别与 4 级漏斗单元测试（每次改动后必跑）
-cargo test --bin rx-emby sync::recognizer::tests
-cargo test --bin rx-emby scraper::title_search_tests
-cargo test --bin rx-emby scraper::catalog_matcher::tests
-cargo test --bin rx-emby scraper::llm::tests
-cargo test --bin rx-emby scraper::browse_tree::tests
-cargo test --bin rx-emby sync::batch_db
-cargo test --bin rx-emby sync::parser
+# 识别与批处理上下文单元测试
+cargo test -p rx-recognizer
 
-# 设置 TEST_DATABASE_URL 后用单连接临时表验证抽样、缓存与目录计数
-cargo test --bin rx-emby scraper::llm::tests -- --ignored
-cargo test --bin rx-emby scraper::browse_tree::tests -- --ignored
-
-# 70 万行级离线全库解析对比审计
-cargo run --release -- audit-parse <strm.txt> --diff-snapshot <baseline.tsv>
-
-# 全量编译校验
-cargo check
+# 全仓编译与静态门禁
+bash scripts/check_line_limits.sh
+cargo check --workspace
+cargo clippy --workspace -- -D warnings
 ```
 
-每新增或调整一条规则，在对应测试模块同步补充至少 1 条正例与 1 条防误伤反例。
+每新增或调整一条规则，在 `crates/rx-recognizer` 对应测试模块同步补充至少 1 条正例与 1 条防误伤反例。

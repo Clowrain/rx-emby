@@ -1,6 +1,8 @@
-# RX-Emby 兼容 Emby API 服务实施方案
+# RX-Emby 兼容 Emby API 服务实施方案（历史归档）
 
-> 本文档基于 [Emby Developer 官方文档](https://dev.emby.media/doc/index.html) 与 [Emby Server REST API 参考手册](https://dev.emby.media/reference/RestAPI.html) 编写，结合 `rx-emby` 当前代码基线（`src/web/emby_api/`、`src/web/mod.rs`、`Cargo.toml`），制定分阶段、可落地的全量 Emby 协议兼容实施路线。
+> **归档说明**：本文档为 0.x 阶段（单体 `src/web/emby_api/` + PostgreSQL）的兼容实施计划，所列 P0–P3 能力均已落地并迁移至 2.0 独立协议层 `crates/rx-emby-api/` 与 SQLite `crates/rx-db/`。当前路由与契约请以 `crates/rx-emby-api/src/routes.rs` 及 [PLAYBACK-RULES.md](PLAYBACK-RULES.md) 为准。
+
+> 本文档基于 [Emby Developer 官方文档](https://dev.emby.media/doc/index.html) 与 [Emby Server REST API 参考手册](https://dev.emby.media/reference/RestAPI.html) 编写，结合当时代码基线制定分阶段兼容实施路线。
 
 ---
 
