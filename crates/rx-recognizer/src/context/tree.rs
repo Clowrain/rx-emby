@@ -27,10 +27,7 @@ pub(super) struct GroupRootInput<'dir, 'a> {
 }
 
 pub(super) fn effective_series_root(mut path: &str) -> &str {
-    loop {
-        let Some((above, leaf)) = path.rsplit_once('/') else {
-            break;
-        };
+    while let Some((above, leaf)) = path.rsplit_once('/') {
         if above.is_empty() {
             break;
         }
