@@ -36,7 +36,30 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Rust file line limits
+        run: bash scripts/check_line_limits.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace check and Clippy
+        run: |
+          cargo check --workspace
+          cargo clippy --workspace -- -D warnings
+
   docker:
+    needs: lint
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -65,9 +65,70 @@ jobs:
             --min-votes "${MIN_VOTES}" \
             --output /tmp/catalog/catalog_titles.tsv.gz
 
+          python3 - <<'PY'
+          import gzip
+          import pathlib
+          import sqlite3
+          import sys
+
+          sys.path.insert(0, "docs/sql")
+          from build_imdb_catalog import normalize_title
+
+          db_path = pathlib.Path("/tmp/catalog/catalog.db")
+          if db_path.exists():
+              db_path.unlink()
+
+          schema = pathlib.Path("crates/rx-db/migrations/catalog/001_schema.sql").read_text(encoding="utf-8")
+          conn = sqlite3.connect(db_path)
+          conn.executescript(schema)
+
+          batch = []
+          with gzip.open("/tmp/catalog/catalog_titles.tsv.gz", "rt", encoding="utf-8") as fh:
+              for line in fh:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) != 7:
+                      continue
+                  source, media_type, title, year, tmdb_id, imdb_id, pop = parts
+                  norm = normalize_title(title)
+                  if not norm:
+                      continue
+                  batch.append((
+                      source,
+                      int(tmdb_id) if tmdb_id else None,
+                      imdb_id or None,
+                      media_type,
+                      title,
+                      norm,
+                      int(year) if year else None,
+                      float(pop) if pop else 0.0,
+                  ))
+                  if len(batch) >= 20000:
+                      conn.executemany(
+                          "INSERT OR IGNORE INTO catalog_titles "
+                          "(source, tmdb_id, imdb_id, media_type, title, norm_title, year, popularity) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          batch,
+                      )
+                      batch.clear()
+          if batch:
+              conn.executemany(
+                  "INSERT OR IGNORE INTO catalog_titles "
+                  "(source, tmdb_id, imdb_id, media_type, title, norm_title, year, popularity) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                  batch,
+              )
+          conn.commit()
+          conn.execute("VACUUM")
+          conn.close()
+          PY
+
+          gzip -9 -c /tmp/catalog/catalog.db > /tmp/catalog/catalog.db.gz
+
           ROWS=$(gzip -dc /tmp/catalog/catalog_titles.tsv.gz | wc -l | tr -d ' ')
           BYTES=$(stat -c%s /tmp/catalog/catalog_titles.tsv.gz)
           SHA256=$(sha256sum /tmp/catalog/catalog_titles.tsv.gz | awk '{print $1}')
+          DB_BYTES=$(stat -c%s /tmp/catalog/catalog.db.gz)
+          DB_SHA256=$(sha256sum /tmp/catalog/catalog.db.gz | awk '{print $1}')
           BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           cat <<EOF > /tmp/catalog/catalog_manifest.json
           {
@@ -75,6 +136,8 @@ jobs:
             "rows": ${ROWS},
             "size_bytes": ${BYTES},
             "sha256": "${SHA256}",
+            "db_size_bytes": ${DB_BYTES},
+            "db_sha256": "${DB_SHA256}",
             "min_votes": ${MIN_VOTES}
           }
           EOF
@@ -85,22 +148,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="catalog-latest"
-          NOTES="自动构建的 Tier 2 离线权威片名词典包（IMDb 中/港/台/日/韩/英美官方片名与别名 + TMDB 官方每日导出）。
+          NOTES="自动构建的 Tier 2 离线片名词典包（IMDb 官方片名与别名 + TMDB 每日导出）。
 
           \`\`\`json
           $(cat /tmp/catalog/catalog_manifest.json)
           \`\`\`
 
-          RX-Emby 默认自动拉取此 Release 的 \`catalog_titles.tsv.gz\`，无需手工运行 Python。"
+          - 新版 SQLite 架构：下载 \`catalog.db.gz\` 解压到 \`./data/catalog.db\`，服务启动时自动只读挂载。
+          - 旧版 0.x（PostgreSQL）：继续使用 \`catalog_titles.tsv.gz\`。"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" \
+              /tmp/catalog/catalog.db.gz \
               /tmp/catalog/catalog_titles.tsv.gz \
               /tmp/catalog/catalog_manifest.json \
               --clobber
             gh release edit "${TAG}" --notes "${NOTES}"
           else
             gh release create "${TAG}" \
+              /tmp/catalog/catalog.db.gz \
               /tmp/catalog/catalog_titles.tsv.gz \
               /tmp/catalog/catalog_manifest.json \
               --title "Tier-2 Prebuilt Offline Catalog (Latest)" \
