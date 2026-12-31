@@ -2,6 +2,7 @@
 name = "rx-provider-p115"
 version.workspace = true
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 rx-core = { path = "../rx-core" }

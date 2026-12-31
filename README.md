@@ -143,3 +143,9 @@ cargo clippy --workspace -- -D warnings
 - [媒体识别与匹配规则](docs/RECOGNIZER-RULES.md)：6 阶段解析流水线、目录定性、分层匹配护栏与测试命令。
 - [Emby REST 协议参考](docs/EMBY-REST-API-SPEC.md)：Emby 协议规范与 `crates/rx-emby-api` 路由实现对照。
 - [开发约定（AGENTS.md）](AGENTS.md)：常用检查命令、代码门禁与仓库约定。
+
+---
+
+## 开源协议
+
+本项目基于 [Apache-2.0](LICENSE) 协议开源。
