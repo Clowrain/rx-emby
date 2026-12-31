@@ -101,7 +101,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    for chunk in padded.chunks_exact(SHA1_BLOCK_SIZE) {
+    for chunk in padded.as_chunks::<SHA1_BLOCK_SIZE>().0 {
         compress_sha1_block(&mut state, chunk);
     }
 
