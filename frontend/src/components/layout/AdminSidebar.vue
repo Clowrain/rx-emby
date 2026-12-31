@@ -5,14 +5,14 @@ import BuildVersionBadge from './BuildVersionBadge.vue'
 import ThemeDockControl from './ThemeDockControl.vue'
 
 defineProps({
-  navGroups: { type: Array, required: true },
-  activeTab: { type: String, required: true },
+  navItems: { type: Array, required: true },
+  activeWorkspace: { type: String, required: true },
   mobileOpen: { type: Boolean, default: false },
   currentUser: { type: Object, default: null },
   overview: { type: Object, default: null }
 })
 
-const emit = defineEmits(['switch-tab', 'close', 'logout'])
+const emit = defineEmits(['navigate', 'close', 'logout'])
 
 const isDesktop = ref(typeof window === 'undefined' ? true : window.innerWidth >= 1024)
 let desktopMql = null
@@ -32,8 +32,8 @@ onBeforeUnmount(() => {
   desktopMql?.removeEventListener?.('change', updateIsDesktop)
 })
 
-function handleSelectTab(key) {
-  emit('switch-tab', key)
+function handleSelect(target) {
+  emit('navigate', target)
   emit('close')
 }
 </script>
@@ -56,7 +56,7 @@ function handleSelectTab(key) {
     :class="mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0'"
   >
     <!-- 品牌 Logo 区 -->
-    <div class="px-4 lg:px-4 py-4 border-b border-[var(--rx-border)] flex items-center justify-between gap-3 shrink-0">
+    <div class="px-4 py-4 border-b border-[var(--rx-border)] flex items-center justify-between gap-3 shrink-0">
       <div class="flex items-center gap-3 min-w-0">
         <div class="rx-brand-icon w-9 h-9 rounded-[11px] flex items-center justify-center shrink-0">
           <Play class="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
@@ -65,7 +65,7 @@ function handleSelectTab(key) {
           <div class="flex items-center gap-1.5">
             <span class="font-extrabold text-[15px] tracking-tight rx-ink">RX-Emby</span>
             <span class="rx-badge-primary px-1.5 py-0.5 text-[9.5px] font-bold font-mono rounded-md leading-none">
-              PRO
+              2.0
             </span>
           </div>
           <p class="text-[10.5px] rx-ink-3 mt-0.5 truncate">多源直链媒体库</p>
@@ -86,7 +86,7 @@ function handleSelectTab(key) {
     <div class="lg:hidden px-3.5 py-3 border-b border-[var(--rx-border)] grid grid-cols-2 gap-2 shrink-0">
       <button
         type="button"
-        @click="handleSelectTab('sessions')"
+        @click="handleSelect({ workspace: 'users', subTab: 'sessions' })"
         class="rx-well cursor-pointer flex items-center gap-2 px-3 py-2 text-xs text-left tabular-nums hover:border-[var(--rx-primary-border)] transition-colors"
       >
         <Activity
@@ -102,7 +102,7 @@ function handleSelectTab(key) {
 
       <button
         type="button"
-        @click="handleSelectTab('cache')"
+        @click="handleSelect({ workspace: 'system', subTab: 'cache' })"
         class="rx-well cursor-pointer flex items-center gap-2 px-3 py-2 text-xs text-left tabular-nums hover:border-[var(--rx-primary-border)] transition-colors"
       >
         <HardDrive class="w-3.5 h-3.5 rx-accent-2-text shrink-0" aria-hidden="true" />
@@ -115,45 +115,39 @@ function handleSelectTab(key) {
       </button>
     </div>
 
-    <!-- 分组菜单 -->
-    <nav aria-label="主导航" class="flex-1 p-3 space-y-3.5 overflow-y-auto overscroll-contain">
-      <div v-for="group in navGroups" :key="group.title" class="space-y-1">
-        <div class="px-2.5 flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider rx-ink-3 mb-1">
-          <span class="shrink-0">{{ group.title }}</span>
-          <span class="h-px flex-1 bg-[var(--rx-border)]" aria-hidden="true"></span>
-        </div>
-        <button
-          v-for="item in group.items"
-          :key="item.key"
-          type="button"
-          @click="handleSelectTab(item.key)"
-          :aria-current="activeTab === item.key ? 'page' : undefined"
-          class="rx-nav-item"
-          :class="{ 'rx-nav-item-active': activeTab === item.key }"
+    <!-- 6 个高频工作台主入口 -->
+    <nav aria-label="主导航" class="flex-1 p-3 space-y-1.5 overflow-y-auto overscroll-contain">
+      <button
+        v-for="item in navItems"
+        :key="item.key"
+        type="button"
+        @click="handleSelect(item.key)"
+        :aria-current="activeWorkspace === item.key ? 'page' : undefined"
+        class="rx-nav-item py-2.5"
+        :class="{ 'rx-nav-item-active': activeWorkspace === item.key }"
+      >
+        <span class="flex items-center gap-3 min-w-0">
+          <component
+            :is="item.icon"
+            class="w-[18px] h-[18px] shrink-0 transition-colors"
+            :class="activeWorkspace === item.key ? 'rx-primary-text' : 'rx-ink-3'"
+            :stroke-width="activeWorkspace === item.key ? 2.1 : 1.85"
+            aria-hidden="true"
+          />
+          <span class="truncate text-[13px]">{{ item.label }}</span>
+        </span>
+        <span
+          v-if="item.badge !== undefined && item.badge !== null"
+          class="px-1.5 py-0.5 text-[10px] rounded-full font-mono tabular-nums shrink-0"
+          :class="
+            item.badgeActive
+              ? 'rx-badge-primary'
+              : 'bg-[var(--rx-surface-well)] text-[var(--rx-ink-3)] border border-[var(--rx-border)]'
+          "
         >
-          <span class="flex items-center gap-2.5 min-w-0">
-            <component
-              :is="item.icon"
-              class="w-4 h-4 shrink-0 transition-colors"
-              :class="activeTab === item.key ? 'rx-primary-text' : 'rx-ink-3'"
-              :stroke-width="1.9"
-              aria-hidden="true"
-            />
-            <span class="truncate">{{ item.label }}</span>
-          </span>
-          <span
-            v-if="item.badge !== undefined && item.badge !== null"
-            class="px-1.5 py-0.5 text-[10px] rounded-full font-mono tabular-nums shrink-0"
-            :class="
-              item.badgeActive
-                ? 'rx-badge-primary'
-                : 'bg-[var(--rx-surface-well)] text-[var(--rx-ink-3)] border border-[var(--rx-border)]'
-            "
-          >
-            {{ item.badge }}
-          </span>
-        </button>
-      </div>
+          {{ item.badge }}
+        </span>
+      </button>
     </nav>
 
     <!-- 左下角单行紧凑外观栏：取色盘触发球 + 自动/深色/浅色切换 -->

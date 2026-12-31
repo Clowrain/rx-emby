@@ -1,27 +1,27 @@
 <script setup>
 import { computed } from 'vue'
-import { LayoutDashboard, Film, ListTodo, SlidersHorizontal, Menu } from 'lucide-vue-next'
+import { LayoutDashboard, Film, CloudDownload, FolderSearch, Menu } from 'lucide-vue-next'
 
 const props = defineProps({
-  activeTab: { type: String, required: true },
+  activeWorkspace: { type: String, required: true },
   menuOpen: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['switch-tab', 'open-menu'])
+const emit = defineEmits(['navigate', 'open-menu'])
 
 const shortcuts = [
   { key: 'overview', label: '总览', icon: LayoutDashboard },
-  { key: 'poster', label: '海报', icon: Film },
-  { key: 'tasks', label: '同步', icon: ListTodo },
-  { key: 'sync', label: '识别', icon: SlidersHorizontal }
+  { key: 'library', label: '片库', icon: Film },
+  { key: 'sources', label: '接入', icon: CloudDownload },
+  { key: 'directory', label: '识别', icon: FolderSearch }
 ]
 
 const shortcutKeys = new Set(shortcuts.map((s) => s.key))
-const isMoreActive = computed(() => props.menuOpen || !shortcutKeys.has(props.activeTab))
+const isMoreActive = computed(() => props.menuOpen || !shortcutKeys.has(props.activeWorkspace))
 </script>
 
 <template>
-  <!-- 方案 A: MP-V3 4+1 分离式悬浮液态玻璃导航 -->
+  <!-- 4+1 分离式悬浮液态玻璃导航 -->
   <nav
     aria-label="移动端快捷导航"
     class="lg:hidden fixed bottom-0 inset-x-0 z-30 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] pointer-events-none"
@@ -33,15 +33,15 @@ const isMoreActive = computed(() => props.menuOpen || !shortcutKeys.has(props.ac
           v-for="item in shortcuts"
           :key="item.key"
           type="button"
-          @click="emit('switch-tab', item.key)"
-          :aria-current="activeTab === item.key && !menuOpen ? 'page' : undefined"
+          @click="emit('navigate', item.key)"
+          :aria-current="activeWorkspace === item.key && !menuOpen ? 'page' : undefined"
           class="rx-mobile-tab cursor-pointer active:scale-95"
-          :class="{ 'rx-mobile-tab-active': activeTab === item.key && !menuOpen }"
+          :class="{ 'rx-mobile-tab-active': activeWorkspace === item.key && !menuOpen }"
         >
           <component
             :is="item.icon"
             class="w-[18px] h-[18px] shrink-0"
-            :stroke-width="activeTab === item.key && !menuOpen ? 2.2 : 1.85"
+            :stroke-width="activeWorkspace === item.key && !menuOpen ? 2.2 : 1.85"
             aria-hidden="true"
           />
           <span class="truncate max-w-full leading-none">{{ item.label }}</span>
@@ -53,7 +53,7 @@ const isMoreActive = computed(() => props.menuOpen || !shortcutKeys.has(props.ac
         type="button"
         @click="emit('open-menu')"
         :aria-expanded="menuOpen"
-        aria-label="展开更多菜单"
+        aria-label="展开更多工作台"
         class="rx-mobile-capsule w-[54px] h-[54px] rounded-full flex items-center justify-center shrink-0 cursor-pointer active:scale-95 transition-colors"
         :class="isMoreActive ? 'text-[var(--rx-primary)] border-[var(--rx-primary-border)]' : 'rx-ink'"
       >

@@ -1,4 +1,5 @@
 mod accounts;
+pub(crate) mod admin;
 pub(crate) mod catalog;
 mod history;
 mod playlists;

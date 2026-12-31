@@ -1,21 +1,10 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
 import {
-  LayoutDashboard,
-  Film,
-  Sparkles,
-  Users,
   RefreshCw,
-  SlidersHorizontal,
-  Activity,
   HardDrive,
   LogOut,
-  Image as ImageIcon,
   Server,
-  Cpu,
-  ListTodo,
-  CloudDownload,
-  Compass,
   Menu,
   Search
 } from 'lucide-vue-next'
@@ -35,25 +24,28 @@ import ToastContainer from './components/layout/ToastContainer.vue'
 import ConfirmModal from './components/layout/ConfirmModal.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import OverviewDashboard from './components/OverviewDashboard.vue'
+import {
+  WORKSPACES,
+  DEFAULT_SUB_TABS,
+  COMMAND_PALETTE_ENTRIES,
+  resolveNavigationTarget,
+  parseHashRoute,
+  formatHashRoute,
+  getActiveMeta
+} from './components/workspaces/workspaceConfig'
 
-const PosterWallTab = defineAsyncComponent(() => import('./components/PosterWallTab.vue'))
-const MediaDetailDrawer = defineAsyncComponent(() => import('./components/MediaDetailDrawer.vue'))
-const VirtualLibrariesTab = defineAsyncComponent(() => import('./components/VirtualLibrariesTab.vue'))
-const BaseCoversTab = defineAsyncComponent(() => import('./components/BaseCoversTab.vue'))
-const ActiveSessionsTab = defineAsyncComponent(() => import('./components/ActiveSessionsTab.vue'))
-const UsersAndSessionsTab = defineAsyncComponent(() => import('./components/UsersAndSessionsTab.vue'))
-const TaskCenterTab = defineAsyncComponent(() => import('./components/TaskCenterTab.vue'))
-const P115ImportTab = defineAsyncComponent(() => import('./components/P115ImportTab.vue'))
-const IngestDiscoveryTab = defineAsyncComponent(() => import('./components/IngestDiscoveryTab.vue'))
+const LibraryWorkspace = defineAsyncComponent(() => import('./components/workspaces/LibraryWorkspace.vue'))
+const SourcesWorkspace = defineAsyncComponent(() => import('./components/workspaces/SourcesWorkspace.vue'))
+const UsersWorkspace = defineAsyncComponent(() => import('./components/workspaces/UsersWorkspace.vue'))
+const SystemWorkspace = defineAsyncComponent(() => import('./components/workspaces/SystemWorkspace.vue'))
 const SyncAndScrapeTab = defineAsyncComponent(() => import('./components/SyncAndScrapeTab.vue'))
-const ImageCacheTab = defineAsyncComponent(() => import('./components/ImageCacheTab.vue'))
-const HotConfigTab = defineAsyncComponent(() => import('./components/HotConfigTab.vue'))
-const ResourceMonitorTab = defineAsyncComponent(() => import('./components/ResourceMonitorTab.vue'))
+const MediaDetailDrawer = defineAsyncComponent(() => import('./components/MediaDetailDrawer.vue'))
 
 const authChecking = ref(true)
 const currentUser = ref(null)
 const authNotice = ref('')
-const activeTab = ref('overview')
+const activeWorkspace = ref('overview')
+const subTabs = reactive({ ...DEFAULT_SUB_TABS })
 const mobileMenuOpen = ref(false)
 const commandPaletteOpen = ref(false)
 const drawerMediaId = ref(null)
@@ -64,140 +56,98 @@ const posterInitialCategory = ref('')
 const posterInitialStatus = ref('')
 const posterInitialVlibId = ref(null)
 
-const tabMetas = {
-  overview: {
-    title: '数据总览',
-    subtitle: '查看总作品、片源数、目录进度与当前播放状态'
-  },
-  poster: {
-    title: '海报墙',
-    subtitle: '浏览已入库作品、查看片源版本、修正片名匹配或屏蔽条目'
-  },
-  vlib: {
-    title: '自定义栏目',
-    subtitle: '按评分、地区、平台或类型组合条件，在客户端首页生成专属栏目'
-  },
-  covers: {
-    title: '库封面',
-    subtitle: '自定义电影、电视剧、动漫、纪录片与综艺的客户端首页封面'
-  },
-  sessions: {
-    title: '实时会话',
-    subtitle: '查看正在播放的设备、播放进度与下一集直链预热状态'
-  },
-  users: {
-    title: '用户与设备',
-    subtitle: '管理家庭成员账号、分类访问权限与已登录客户端设备'
-  },
-  tasks: {
-    title: '小雅同步',
-    subtitle: '同步小雅索引（strm.txt）、重解析片名与跟踪待匹配目录进度'
-  },
-  p115: {
-    title: '115 导入',
-    subtitle: '提交 115 分享、磁力或 ED2K 链接，管理直挂分享与观察期删源任务'
-  },
-  discovery: {
-    title: '发现与订阅',
-    subtitle: '搜索 115、磁力与 ED2K 资源，管理追剧订阅与频道自动入库规则'
-  },
-  sync: {
-    title: '识别与未归类目录',
-    subtitle: '排除不需要的目录、维护自定义识别词，并处理未归类目录'
-  },
-  cache: {
-    title: '图片缓存',
-    subtitle: '查看本地海报缓存占用、清理过期图片并设置空间上限'
-  },
-  resources: {
-    title: '资源监控',
-    subtitle: '查看服务进程 CPU、内存、内嵌 SQLite 与磁盘占用，按日记录峰值场景'
-  },
-  config: {
-    title: '系统设置',
-    subtitle: '配置小雅 / AList 网关、TMDB 密钥与代理，以及数据备份与迁移'
-  }
-}
+const currentSubTab = computed(() => subTabs[activeWorkspace.value] || null)
 
-const currentTabMeta = computed(() => tabMetas[activeTab.value] || tabMetas.overview)
+const currentMeta = computed(() => getActiveMeta(activeWorkspace.value, currentSubTab.value))
 
 watch(
-  [currentTabMeta, currentUser],
+  [currentMeta, currentUser],
   ([meta, user]) => {
     document.title = user
-      ? `${meta.title} | RX-Emby 管理后台`
+      ? `${meta.documentTitle} | RX-Emby 管理后台`
       : '登录 | RX-Emby 管理后台'
   },
   { immediate: true }
 )
 
-const navGroups = computed(() => [
-  {
-    title: '媒体库',
-    items: [
-      { key: 'overview', label: '数据总览', icon: LayoutDashboard },
-      {
-        key: 'poster',
-        label: '海报墙',
-        icon: Film,
+const navItems = computed(() =>
+  WORKSPACES.map((ws) => {
+    if (ws.key === 'library') {
+      return {
+        ...ws,
         badge: overview.value?.media?.total_media ?? null
-      },
-      {
-        key: 'vlib',
-        label: '自定义栏目',
-        icon: Sparkles,
-        badge: overview.value?.system?.vlib_count ?? null
-      },
-      { key: 'covers', label: '库封面', icon: ImageIcon }
-    ]
-  },
-  {
-    title: '资源接入',
-    items: [
-      { key: 'tasks', label: '小雅同步', icon: ListTodo },
-      { key: 'p115', label: '115 导入', icon: CloudDownload },
-      { key: 'discovery', label: '发现与订阅', icon: Compass },
-      { key: 'sync', label: '识别与未归类目录', icon: SlidersHorizontal }
-    ]
-  },
-  {
-    title: '用户与播放',
-    items: [
-      {
-        key: 'sessions',
-        label: '实时会话',
-        icon: Activity,
-        badge: overview.value?.system?.active_sessions || null,
-        badgeActive: (overview.value?.system?.active_sessions || 0) > 0
-      },
-      { key: 'users', label: '用户与设备', icon: Users }
-    ]
-  },
-  {
-    title: '系统运维',
-    items: [
-      { key: 'cache', label: '图片缓存', icon: HardDrive },
-      { key: 'resources', label: '资源监控', icon: Cpu },
-      { key: 'config', label: '系统设置', icon: Server }
-    ]
-  }
-])
+      }
+    }
+    if (ws.key === 'users') {
+      const activeSessions = overview.value?.system?.active_sessions || 0
+      return {
+        ...ws,
+        badge: activeSessions > 0 ? activeSessions : null,
+        badgeActive: activeSessions > 0
+      }
+    }
+    return ws
+  })
+)
 
-function switchTab(key) {
-  if (key !== 'poster') {
-    posterInitialCategory.value = ''
-    posterInitialStatus.value = ''
-    posterInitialVlibId.value = null
+function syncHash(workspace, subTab) {
+  if (typeof window === 'undefined') return
+  const nextHash = formatHashRoute(workspace, subTab)
+  if (window.location.hash !== nextHash) {
+    window.history.replaceState(null, '', nextHash)
   }
-  activeTab.value = key
-  fetchOverview()
 }
 
-function handleDashboardNavigate({ tab, category = '', status = '', vlibId = null }) {
-  posterInitialCategory.value = category
-  posterInitialStatus.value = status
-  posterInitialVlibId.value = vlibId
-  activeTab.value = tab
+function applyHashRoute() {
+  if (typeof window === 'undefined') return
+  const parsed = parseHashRoute(window.location.hash, subTabs)
+  if (!parsed) return
+  activeWorkspace.value = parsed.workspace
+  if (parsed.subTab) {
+    subTabs[parsed.workspace] = parsed.subTab
+  }
+}
+
+function clearPosterFilters() {
+  posterInitialCategory.value = ''
+  posterInitialStatus.value = ''
+  posterInitialVlibId.value = null
+}
+
+function navigateTo(target, { refresh = true } = {}) {
+  const resolved = resolveNavigationTarget(target, subTabs)
+  const isPosterTarget = resolved.workspace === 'library' && resolved.subTab === 'poster'
+  const hasFilters =
+    target &&
+    typeof target === 'object' &&
+    (target.category !== undefined || target.status !== undefined || target.vlibId !== undefined)
+
+  if (isPosterTarget && hasFilters) {
+    posterInitialCategory.value = target.category || ''
+    posterInitialStatus.value = target.status || ''
+    posterInitialVlibId.value = target.vlibId ?? null
+  } else if (!isPosterTarget || !hasFilters) {
+    clearPosterFilters()
+  }
+
+  const workspaceChanged = activeWorkspace.value !== resolved.workspace
+  activeWorkspace.value = resolved.workspace
+  if (resolved.subTab) {
+    subTabs[resolved.workspace] = resolved.subTab
+  }
+  syncHash(resolved.workspace, resolved.subTab)
+
+  if (refresh && workspaceChanged) {
+    fetchOverview()
+  }
+}
+
+function handleSubTabChange(workspaceKey, nextSubTab) {
+  if (workspaceKey === 'library' && nextSubTab !== 'poster') {
+    clearPosterFilters()
+  }
+  subTabs[workspaceKey] = nextSubTab
+  syncHash(workspaceKey, nextSubTab)
 }
 
 async function fetchOverview() {
@@ -248,6 +198,8 @@ async function verifySession() {
     if (res?.user?.is_admin) {
       currentUser.value = res.user
       authNotice.value = ''
+      applyHashRoute()
+      syncHash(activeWorkspace.value, currentSubTab.value)
       fetchOverview()
     } else {
       clearAdminToken()
@@ -271,7 +223,12 @@ function userInitials(username) {
 function handleLoggedIn(user) {
   currentUser.value = user
   authNotice.value = ''
-  activeTab.value = 'overview'
+  const parsed = parseHashRoute(window.location.hash, subTabs)
+  if (parsed) {
+    navigateTo(parsed, { refresh: false })
+  } else {
+    navigateTo('overview', { refresh: false })
+  }
   fetchOverview()
 }
 
@@ -299,7 +256,7 @@ watch(
 )
 
 onMounted(() => {
-  setUnauthorizedHandler(msg => {
+  setUnauthorizedHandler((msg) => {
     currentUser.value = null
     overview.value = null
     drawerMediaId.value = null
@@ -307,13 +264,16 @@ onMounted(() => {
     commandPaletteOpen.value = false
     authNotice.value = msg || '登录已失效，请重新登录'
   })
+  applyHashRoute()
   verifySession()
   window.addEventListener('keydown', handleGlobalKeydown)
+  window.addEventListener('hashchange', applyHashRoute)
 })
 
 onUnmounted(() => {
   document.body.style.overflow = ''
   window.removeEventListener('keydown', handleGlobalKeydown)
+  window.removeEventListener('hashchange', applyHashRoute)
 })
 </script>
 
@@ -336,17 +296,17 @@ onUnmounted(() => {
     @logged-in="handleLoggedIn"
   />
 
-  <!-- 3. 已登录系统管理员 · 方案 A 悬浮液态玻璃壳层 -->
+  <!-- 3. 已登录系统管理员 · 6 工作台悬浮液态玻璃壳层 -->
   <div v-else class="min-h-dvh flex lg:p-3 lg:gap-3">
     <a href="#main-workspace" class="skip-link visually-hidden">跳转到主工作区</a>
 
     <AdminSidebar
-      :nav-groups="navGroups"
-      :active-tab="activeTab"
+      :nav-items="navItems"
+      :active-workspace="activeWorkspace"
       :mobile-open="mobileMenuOpen"
       :current-user="currentUser"
       :overview="overview"
-      @switch-tab="switchTab"
+      @navigate="navigateTo"
       @close="mobileMenuOpen = false"
       @logout="handleLogout"
     />
@@ -354,7 +314,7 @@ onUnmounted(() => {
     <!-- 右侧主工作区 -->
     <div class="flex-1 flex flex-col min-w-0 lg:gap-3">
       <!-- 悬浮液态玻璃顶栏 -->
-      <header class="rx-topbar rounded-none lg:rounded-[18px] border-x-0 border-t-0 lg:border px-4 sm:px-5 lg:px-5 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 lg:py-3 flex items-center justify-between gap-3 sticky top-0 lg:top-3 z-20">
+      <header class="rx-topbar rounded-none lg:rounded-[18px] border-x-0 border-t-0 lg:border px-4 sm:px-5 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] lg:py-3 flex items-center justify-between gap-3 sticky top-0 lg:top-3 z-20">
         <div class="flex items-center gap-3 min-w-0">
           <button
             type="button"
@@ -365,16 +325,20 @@ onUnmounted(() => {
             <Menu class="w-5 h-5" aria-hidden="true" />
           </button>
           <div class="min-w-0">
-            <h1 id="main-workspace" tabindex="-1" class="text-[15px] sm:text-base font-extrabold rx-ink tracking-tight outline-none truncate">
-              {{ currentTabMeta.title }}
+            <h1
+              id="main-workspace"
+              tabindex="-1"
+              class="text-[15px] sm:text-base font-extrabold rx-ink tracking-tight outline-none truncate"
+            >
+              {{ currentMeta.title }}
             </h1>
-            <p class="hidden xl:block text-[11px] rx-ink-3 mt-0.5 truncate max-w-[360px]">
-              {{ currentTabMeta.subtitle }}
+            <p class="hidden xl:block text-[11px] rx-ink-3 mt-0.5 truncate max-w-[400px]">
+              {{ currentMeta.subtitle }}
             </p>
           </div>
         </div>
 
-        <!-- ⌘K 全局直达触发胶囊（加宽参考 MoviePilot v3 顶栏搜索条） -->
+        <!-- ⌘K 全局直达搜索触发条 -->
         <button
           type="button"
           @click="commandPaletteOpen = true"
@@ -382,7 +346,7 @@ onUnmounted(() => {
         >
           <span class="flex items-center gap-2.5 truncate">
             <Search class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span class="truncate">搜索作品名称或切换页面…</span>
+            <span class="truncate">搜作品名，或直达 115、PanSou、图片缓存…</span>
           </span>
           <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[var(--rx-surface-solid)] border border-[var(--rx-border)] rx-ink-3 shrink-0">
             ⌘K
@@ -392,7 +356,7 @@ onUnmounted(() => {
         <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
-            @click="switchTab('sessions')"
+            @click="navigateTo({ workspace: 'users', subTab: 'sessions' })"
             class="hidden lg:inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[var(--rx-surface-well)] border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] text-[11px] rx-ink-2 transition-colors tabular-nums"
           >
             <span
@@ -405,7 +369,7 @@ onUnmounted(() => {
 
           <button
             type="button"
-            @click="switchTab('cache')"
+            @click="navigateTo({ workspace: 'system', subTab: 'cache' })"
             class="hidden 2xl:inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[var(--rx-surface-well)] border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] text-[11px] rx-ink-2 transition-colors tabular-nums"
           >
             <HardDrive class="w-3.5 h-3.5 rx-accent-2-text" aria-hidden="true" />
@@ -440,9 +404,9 @@ onUnmounted(() => {
           >
             <button
               type="button"
-              @click="switchTab('users')"
+              @click="navigateTo({ workspace: 'users', subTab: 'accounts' })"
               class="inline-flex items-center gap-2 pr-1.5 rounded-full hover:text-[var(--rx-primary)] transition-colors cursor-pointer"
-              :title="`当前管理员：${currentUser.username}（点击管理用户与设备）`"
+              :title="`当前管理员：${currentUser.username}（点击管理用户与权限）`"
             >
               <span class="rx-brand-icon w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0">
                 {{ userInitials(currentUser.username) }}
@@ -464,42 +428,60 @@ onUnmounted(() => {
         </div>
       </header>
 
-      <ScrapeTaskBanner @completed="fetchOverview" @open-tasks="switchTab('tasks')" />
+      <ScrapeTaskBanner
+        @completed="fetchOverview"
+        @open-tasks="navigateTo({ workspace: 'sources', subTab: 'xiaoya' })"
+      />
 
       <main class="flex-1 px-4 py-4 sm:px-6 lg:px-0.5 lg:py-0.5 pb-[calc(6rem+env(safe-area-inset-bottom))] lg:pb-2 max-w-[1600px] w-full mx-auto min-w-0">
         <OverviewDashboard
-          v-if="activeTab === 'overview'"
+          v-if="activeWorkspace === 'overview'"
           :overview="overview"
           :loading="refreshingOverview"
           :error="overviewError"
-          @navigate="handleDashboardNavigate"
+          @navigate="navigateTo"
           @refresh="fetchOverview"
           @open-detail="drawerMediaId = $event"
         />
-        <PosterWallTab
-          v-else-if="activeTab === 'poster'"
-          :initial-category="posterInitialCategory"
-          :initial-status="posterInitialStatus"
-          :initial-vlib-id="posterInitialVlibId"
+        <LibraryWorkspace
+          v-else-if="activeWorkspace === 'library'"
+          :active-sub-tab="subTabs.library"
+          :poster-initial-category="posterInitialCategory"
+          :poster-initial-status="posterInitialStatus"
+          :poster-initial-vlib-id="posterInitialVlibId"
+          :media-count="overview?.media?.total_media ?? null"
+          :vlib-count="overview?.system?.vlib_count ?? null"
+          @update:active-sub-tab="handleSubTabChange('library', $event)"
           @open-detail="drawerMediaId = $event"
+          @open-xiaoya="navigateTo({ workspace: 'sources', subTab: 'xiaoya' })"
         />
-        <VirtualLibrariesTab v-else-if="activeTab === 'vlib'" @open-tasks="switchTab('tasks')" />
-        <BaseCoversTab v-else-if="activeTab === 'covers'" />
-        <ActiveSessionsTab v-else-if="activeTab === 'sessions'" />
-        <UsersAndSessionsTab v-else-if="activeTab === 'users'" />
-        <TaskCenterTab v-else-if="activeTab === 'tasks'" />
-        <P115ImportTab v-else-if="activeTab === 'p115'" />
-        <IngestDiscoveryTab v-else-if="activeTab === 'discovery'" />
-        <SyncAndScrapeTab v-else-if="activeTab === 'sync'" @saved="fetchOverview" />
-        <ImageCacheTab v-else-if="activeTab === 'cache'" @saved="fetchOverview" />
-        <ResourceMonitorTab v-else-if="activeTab === 'resources'" />
-        <HotConfigTab v-else-if="activeTab === 'config'" @saved="fetchOverview" />
+        <SourcesWorkspace
+          v-else-if="activeWorkspace === 'sources'"
+          :active-sub-tab="subTabs.sources"
+          @update:active-sub-tab="handleSubTabChange('sources', $event)"
+        />
+        <SyncAndScrapeTab
+          v-else-if="activeWorkspace === 'directory'"
+          @saved="fetchOverview"
+        />
+        <UsersWorkspace
+          v-else-if="activeWorkspace === 'users'"
+          :active-sub-tab="subTabs.users"
+          :active-sessions-count="overview?.system?.active_sessions || 0"
+          @update:active-sub-tab="handleSubTabChange('users', $event)"
+        />
+        <SystemWorkspace
+          v-else-if="activeWorkspace === 'system'"
+          :active-sub-tab="subTabs.system"
+          :cache-used-mb="overview?.cache?.used_mb ?? null"
+          @update:active-sub-tab="handleSubTabChange('system', $event)"
+          @saved="fetchOverview"
+        />
       </main>
 
       <!-- 悬浮液态玻璃底栏 -->
       <footer class="hidden lg:block rx-footer rounded-[16px] px-5 py-3">
         <div class="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-          <!-- 左侧：302 直链转发引擎运行态（仅 7px 绿色语义状态圆点） -->
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs font-mono tabular-nums rx-ink-3 min-w-0">
             <span class="inline-flex items-center gap-2 rx-ink font-sans font-semibold">
               <span class="rx-pulse-dot" aria-hidden="true"></span>
@@ -532,23 +514,22 @@ onUnmounted(() => {
             </span>
           </div>
 
-          <!-- 右侧：版本号、GitHub Commit 链接与构建时间 -->
           <BuildVersionBadge variant="footer" />
         </div>
       </footer>
     </div>
 
     <MobileBottomNav
-      :active-tab="activeTab"
+      :active-workspace="activeWorkspace"
       :menu-open="mobileMenuOpen"
-      @switch-tab="switchTab"
+      @navigate="navigateTo"
       @open-menu="mobileMenuOpen = true"
     />
     <CommandPalette
       :open="commandPaletteOpen"
-      :nav-groups="navGroups"
+      :entries="COMMAND_PALETTE_ENTRIES"
       @close="commandPaletteOpen = false"
-      @switch-tab="switchTab"
+      @navigate="navigateTo"
       @open-media="drawerMediaId = $event"
     />
     <MediaDetailDrawer :media-id="drawerMediaId" @close="drawerMediaId = null" />

@@ -1,0 +1,16 @@
+[package]
+name = "rx-admin-api"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-core = "0.3"
+rx-core = { path = "../rx-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

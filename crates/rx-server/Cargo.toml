@@ -12,6 +12,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64 = "0.22"
+bytes.workspace = true
 chrono.workspace = true
 futures-util = "0.3"
 governor = "0.7"
@@ -19,6 +20,7 @@ mime_guess = "2"
 reqwest.workspace = true
 ring = "0.17"
 rust-embed = "8.5"
+rx-admin-api = { path = "../rx-admin-api" }
 rx-core = { path = "../rx-core" }
 rx-db = { path = "../rx-db" }
 rx-emby-api = { path = "../rx-emby-api" }

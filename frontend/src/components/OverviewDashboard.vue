@@ -39,7 +39,7 @@
       </div>
       <button
         type="button"
-        @click="$emit('navigate', { tab: 'sessions' })"
+        @click="$emit('navigate', { workspace: 'users', subTab: 'sessions' })"
         class="text-[11px] font-semibold rx-primary-text hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
       >
         <span>实时会话</span>
@@ -54,7 +54,7 @@
       <!-- KPI 1: 总作品 -->
       <button
         type="button"
-        @click="$emit('navigate', { tab: 'poster' })"
+        @click="$emit('navigate', { workspace: 'library', subTab: 'poster' })"
         class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
       >
         <div class="flex items-center justify-between gap-2 w-full">
@@ -78,7 +78,7 @@
       <!-- KPI 2: 片源数 -->
       <button
         type="button"
-        @click="$emit('navigate', { tab: 'poster' })"
+        @click="$emit('navigate', { workspace: 'library', subTab: 'poster' })"
         class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
       >
         <div class="flex items-center justify-between gap-2 w-full">
@@ -102,7 +102,7 @@
       <!-- KPI 3: 目录数与匹配进度 -->
       <button
         type="button"
-        @click="$emit('navigate', { tab: 'poster', status: scrapeTarget })"
+        @click="$emit('navigate', { workspace: 'library', subTab: 'poster', status: scrapeTarget })"
         class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
       >
         <div class="flex items-center justify-between gap-2 w-full">
@@ -141,7 +141,7 @@
       <!-- KPI 4: 服务与缓存 -->
       <button
         type="button"
-        @click="$emit('navigate', { tab: 'resources' })"
+        @click="$emit('navigate', { workspace: 'system', subTab: 'resources' })"
         class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
       >
         <div class="flex items-center justify-between gap-2 w-full">
@@ -164,13 +164,13 @@
       </button>
     </div>
 
-    <!-- 资源接入快捷入口：小雅同步 / 115 导入 / 发现与订阅 -->
+    <!-- 片源接入快捷入口：直达片源接入对应子页 -->
     <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
       <button
         v-for="entry in sourceQuickEntries"
-        :key="entry.tab"
+        :key="entry.subTab"
         type="button"
-        @click="$emit('navigate', { tab: entry.tab })"
+        @click="$emit('navigate', { workspace: 'sources', subTab: entry.subTab })"
         class="rx-card rx-card-interactive px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer group"
       >
         <div class="flex items-center gap-3 min-w-0">
@@ -238,7 +238,7 @@
 
         <button
           type="button"
-          @click="$emit('navigate', { tab: mediaShelfTab === 'base' ? 'covers' : 'vlib' })"
+          @click="$emit('navigate', { workspace: 'library', subTab: mediaShelfTab === 'base' ? 'covers' : 'vlib' })"
           class="text-xs font-semibold rx-primary-text hover:underline inline-flex items-center gap-1 cursor-pointer"
         >
           <span>{{ mediaShelfTab === 'base' ? '封面设置' : '管理栏目' }}</span>
@@ -255,7 +255,7 @@
           v-for="lib in baseLibraryCards"
           :key="lib.id"
           type="button"
-          @click="$emit('navigate', { tab: 'poster', category: lib.name })"
+          @click="$emit('navigate', { workspace: 'library', subTab: 'poster', category: lib.name })"
           class="group relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] transition-all text-left cursor-pointer rx-on-dark"
         >
           <img
@@ -290,7 +290,7 @@
             v-for="v in featuredVirtualLibraries"
             :key="v.id"
             type="button"
-            @click="$emit('navigate', { tab: 'poster', vlibId: v.id })"
+            @click="$emit('navigate', { workspace: 'library', subTab: 'poster', vlibId: v.id })"
             class="group relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-[var(--rx-border)] hover:border-[var(--rx-primary-border)] transition-all text-left cursor-pointer rx-on-dark"
           >
             <img
@@ -329,7 +329,7 @@
         <h2 class="text-sm font-bold rx-ink">近期入库</h2>
         <button
           type="button"
-          @click="$emit('navigate', { tab: 'poster' })"
+          @click="$emit('navigate', { workspace: 'library', subTab: 'poster' })"
           class="text-xs font-semibold rx-primary-text hover:underline inline-flex items-center gap-1 cursor-pointer"
         >
           <span>查看全部</span>
@@ -400,7 +400,7 @@
           </div>
           <button
             type="button"
-            @click="$emit('navigate', { tab: 'users' })"
+            @click="$emit('navigate', { workspace: 'users', subTab: 'accounts' })"
             class="text-xs font-semibold rx-primary-text hover:underline inline-flex items-center gap-0.5 cursor-pointer shrink-0"
           >
             <span>管理</span>
@@ -416,7 +416,7 @@
             v-for="dev in recentDevices"
             :key="dev.token_id"
             type="button"
-            @click="$emit('navigate', { tab: 'users' })"
+            @click="$emit('navigate', { workspace: 'users', subTab: 'accounts' })"
             class="w-full py-2.5 first:pt-0.5 last:pb-0.5 flex items-center justify-between gap-3 text-xs text-left cursor-pointer group tabular-nums"
           >
             <div class="flex items-center gap-2.5 min-w-0">
@@ -472,7 +472,7 @@
             </button>
             <button
               type="button"
-              @click="$emit('navigate', { tab: 'tasks' })"
+              @click="$emit('navigate', { workspace: 'sources', subTab: 'xiaoya' })"
               class="text-xs font-semibold rx-primary-text hover:underline inline-flex items-center gap-0.5 cursor-pointer"
             >
               <span>小雅同步</span>
@@ -694,25 +694,25 @@ onBeforeUnmount(() => {
 
 const sourceQuickEntries = [
   {
-    tab: 'tasks',
-    title: '小雅同步',
-    desc: '同步小雅索引与处理待匹配目录',
-    icon: ListTodo,
-    iconClass: 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary-border)] rx-primary-text'
-  },
-  {
-    tab: 'p115',
+    subTab: 'p115',
     title: '115 导入',
     desc: '提交 115 分享、磁力或 ED2K 链接入库',
     icon: CloudDownload,
     iconClass: 'bg-[var(--rx-signal-soft)] border-[var(--rx-signal-border)] rx-signal-text'
   },
   {
-    tab: 'discovery',
+    subTab: 'discovery',
     title: '发现与订阅',
-    desc: '搜索资源，管理追剧与频道订阅',
+    desc: '搜索 PanSou 资源，管理追剧与频道订阅',
     icon: Compass,
     iconClass: 'bg-[var(--rx-warn-soft)] border-[var(--rx-warn-border)] rx-warn-text'
+  },
+  {
+    subTab: 'xiaoya',
+    title: '小雅同步',
+    desc: '同步小雅索引并跟踪待匹配目录进度',
+    icon: ListTodo,
+    iconClass: 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary-border)] rx-primary-text'
   }
 ]
 

@@ -1990,6 +1990,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rx-admin-api"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures-core",
+ "rx-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rx-core"
 version = "2.0.0"
 dependencies = [
@@ -2142,6 +2155,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "futures-util",
  "governor",
@@ -2149,6 +2163,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rust-embed",
+ "rx-admin-api",
  "rx-core",
  "rx-db",
  "rx-emby-api",

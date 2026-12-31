@@ -204,7 +204,7 @@ async function handlePause() {
     const res = await adminApi.pauseScrapeTask()
     applyStatus(res)
     prevStatus = res.status
-    toast.info(res.message || '已暂停刮削任务')
+    toast.info(res.message || '已暂停匹配任务')
   } catch (err) {
     toast.error('暂停失败：' + err.message)
   } finally {
@@ -219,7 +219,7 @@ async function handleResume() {
     const res = await adminApi.resumeScrapeTask()
     applyStatus(res)
     prevStatus = res.status
-    toast.success(res.message || '已恢复刮削任务')
+    toast.success(res.message || '已恢复匹配任务')
   } catch (err) {
     toast.error('恢复失败：' + err.message)
   } finally {
@@ -242,7 +242,7 @@ async function handleCancel() {
     applyStatus(res)
     prevStatus = res.status
     prevBatchTotal = 0
-    toast.info(res.message || '已取消当前刮削队列')
+    toast.info(res.message || '已取消当前匹配队列')
     emit('completed')
   } catch (err) {
     toast.error('取消失败：' + err.message)

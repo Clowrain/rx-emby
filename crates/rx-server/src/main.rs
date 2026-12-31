@@ -1,5 +1,4 @@
 mod adapters;
-mod admin;
 mod assets;
 mod image_service;
 mod ingest;
@@ -116,15 +115,16 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
         system: sync.clone(),
         shutdown: shutdown.clone(),
     });
+    let admin = adapters::admin::state(
+        repos.clone(),
+        sync.clone(),
+        state.clone(),
+        config,
+        ingest.clone(),
+    );
     let app = rx_emby_api::router()
-        .with_state(state.clone())
-        .merge(admin::router(
-            repos.clone(),
-            sync.clone(),
-            state,
-            config,
-            ingest.clone(),
-        ))
+        .with_state(state)
+        .merge(rx_admin_api::router(admin))
         .fallback(assets::serve);
     let vault = vault.map(|worker| worker.spawn(shutdown.clone()));
     let ingest = ingest.spawn(shutdown.clone());

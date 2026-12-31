@@ -2,13 +2,17 @@
 import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { Search, ArrowRight, Film, Loader2 } from 'lucide-vue-next'
 import { adminApi } from '../../api/admin'
+import { COMMAND_PALETTE_ENTRIES } from '../workspaces/workspaceConfig'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
-  navGroups: { type: Array, required: true }
+  entries: {
+    type: Array,
+    default: () => COMMAND_PALETTE_ENTRIES
+  }
 })
 
-const emit = defineEmits(['close', 'switch-tab', 'open-media'])
+const emit = defineEmits(['close', 'navigate', 'open-media'])
 
 const query = ref('')
 const inputRef = ref(null)
@@ -93,7 +97,7 @@ function runMediaSearch(trimmed) {
     } catch (err) {
       if (err?.name === 'AbortError' || seq !== searchSeq || !props.open) return
       mediaResults.value = []
-      searchError.value = err?.message || '影视搜索失败，请稍后重试'
+      searchError.value = err?.message || '作品搜索失败，请稍后重试'
     } finally {
       if (seq === searchSeq && props.open) {
         searchingMedia.value = false
@@ -105,24 +109,20 @@ function runMediaSearch(trimmed) {
   }, 220)
 }
 
-const allPages = computed(() =>
-  props.navGroups.flatMap((group) =>
-    group.items.map((item) => ({
-      ...item,
-      groupTitle: group.title
-    }))
-  )
-)
-
 const filteredPages = computed(() => {
   const q = query.value.trim().toLowerCase()
-  if (!q) return allPages.value
-  return allPages.value.filter(
-    (p) =>
-      p.label.toLowerCase().includes(q) ||
-      p.groupTitle.toLowerCase().includes(q) ||
-      p.key.toLowerCase().includes(q)
-  )
+  if (!q) return props.entries
+  return props.entries.filter((entry) => {
+    const haystack = [
+      entry.label,
+      entry.groupTitle,
+      entry.description || '',
+      ...(entry.keywords || [])
+    ]
+      .join(' ')
+      .toLowerCase()
+    return haystack.includes(q)
+  })
 })
 
 watch(
@@ -157,8 +157,8 @@ onBeforeUnmount(() => {
   cancelPendingSearch()
 })
 
-function handleSelectTab(key) {
-  emit('switch-tab', key)
+function handleSelectEntry(entry) {
+  emit('navigate', { workspace: entry.workspace, subTab: entry.subTab })
   emit('close')
 }
 
@@ -182,15 +182,15 @@ function handleSelectMedia(media) {
       ref="modalRef"
       class="rx-modal w-full max-w-xl rounded-[20px] overflow-hidden flex flex-col max-h-[76vh]"
     >
-      <!-- Search Input -->
+      <!-- 搜索输入栏 -->
       <div class="flex items-center gap-3 px-4 py-3.5 border-b border-[var(--rx-border)] focus-within:border-[var(--rx-primary)] transition-colors">
         <Search class="w-4 h-4 rx-ink-3 shrink-0" aria-hidden="true" />
         <input
           ref="inputRef"
           v-model="query"
           type="text"
-          aria-label="搜索作品名称或切换页面"
-          placeholder="输入作品名称或页面（如：海报墙、小雅同步、自定义栏目）…"
+          aria-label="搜索作品名称或直达功能"
+          placeholder="搜作品名或功能（如：115、PanSou、图片缓存、自定义栏目）…"
           class="rx-input-frameless flex-1 bg-transparent border-0 outline-none focus-visible:outline-none text-sm rx-ink placeholder:text-[var(--rx-ink-3)]"
         />
         <Loader2 v-if="searchingMedia" class="w-4 h-4 rx-primary-text animate-spin shrink-0" aria-hidden="true" />
@@ -204,9 +204,9 @@ function handleSelectMedia(media) {
         </button>
       </div>
 
-      <!-- Results -->
+      <!-- 搜索结果列表 -->
       <div class="overflow-y-auto p-2.5 space-y-3">
-        <!-- Media search matches -->
+        <!-- 匹配作品 -->
         <div v-if="mediaResults.length" class="space-y-1">
           <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3">
             匹配作品
@@ -234,36 +234,45 @@ function handleSelectMedia(media) {
           </button>
         </div>
 
-        <!-- Module pages -->
+        <!-- 工作台与子功能直达 -->
         <div v-if="filteredPages.length" class="space-y-1">
           <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3">
-            页面直达
+            功能直达
           </div>
           <button
             v-for="page in filteredPages"
-            :key="page.key"
+            :key="page.id"
             type="button"
-            @click="handleSelectTab(page.key)"
+            @click="handleSelectEntry(page)"
             class="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-xl text-left hover:bg-[var(--rx-primary-soft)] transition-colors cursor-pointer group"
           >
             <div class="flex items-center gap-2.5 min-w-0">
-              <component :is="page.icon" class="w-4 h-4 rx-ink-3 group-hover:text-[var(--rx-primary)] shrink-0" aria-hidden="true" />
-              <span class="text-xs font-semibold rx-ink truncate">{{ page.label }}</span>
+              <component
+                :is="page.icon"
+                class="w-4 h-4 rx-ink-3 group-hover:text-[var(--rx-primary)] shrink-0"
+                aria-hidden="true"
+              />
+              <div class="min-w-0">
+                <div class="text-xs font-semibold rx-ink truncate">{{ page.label }}</div>
+                <div v-if="page.description" class="text-[11px] rx-ink-3 truncate">
+                  {{ page.description }}
+                </div>
+              </div>
             </div>
-            <span class="rx-badge text-[10px]">{{ page.groupTitle }}</span>
+            <span class="rx-badge text-[10px] shrink-0">{{ page.groupTitle }}</span>
           </button>
         </div>
 
         <div aria-live="polite" class="space-y-1">
           <div v-if="searchingMedia" class="px-2.5 py-2 text-xs rx-ink-3 flex items-center gap-2">
             <Loader2 class="w-3.5 h-3.5 rx-primary-text animate-spin shrink-0" aria-hidden="true" />
-            <span>正在检索「{{ query.trim() }}」相关影视条目…</span>
+            <span>正在检索「{{ query.trim() }}」相关作品…</span>
           </div>
           <div
             v-else-if="searchError"
             class="rx-well px-3 py-2.5 flex items-center justify-between gap-3 text-xs"
           >
-            <span class="rx-danger-text truncate">影视搜索失败：{{ searchError }}</span>
+            <span class="rx-danger-text truncate">作品搜索失败：{{ searchError }}</span>
             <button
               type="button"
               @click="runMediaSearch(query.trim())"
@@ -276,7 +285,7 @@ function handleSelectMedia(media) {
             v-else-if="!filteredPages.length && !mediaResults.length"
             class="py-8 text-center text-xs rx-ink-3"
           >
-            未找到与「{{ query }}」匹配的页面或影视条目
+            未找到与「{{ query }}」匹配的功能或作品
           </div>
         </div>
       </div>
