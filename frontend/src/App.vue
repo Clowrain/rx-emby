@@ -15,6 +15,7 @@ import {
   Cpu,
   ListTodo,
   CloudDownload,
+  Compass,
   Menu,
   Search
 } from 'lucide-vue-next'
@@ -43,6 +44,7 @@ const ActiveSessionsTab = defineAsyncComponent(() => import('./components/Active
 const UsersAndSessionsTab = defineAsyncComponent(() => import('./components/UsersAndSessionsTab.vue'))
 const TaskCenterTab = defineAsyncComponent(() => import('./components/TaskCenterTab.vue'))
 const P115ImportTab = defineAsyncComponent(() => import('./components/P115ImportTab.vue'))
+const IngestDiscoveryTab = defineAsyncComponent(() => import('./components/IngestDiscoveryTab.vue'))
 const SyncAndScrapeTab = defineAsyncComponent(() => import('./components/SyncAndScrapeTab.vue'))
 const ImageCacheTab = defineAsyncComponent(() => import('./components/ImageCacheTab.vue'))
 const HotConfigTab = defineAsyncComponent(() => import('./components/HotConfigTab.vue'))
@@ -94,6 +96,10 @@ const tabMetas = {
   p115: {
     title: '115 导入',
     subtitle: '批量提交 115 分享、磁力或 ED2K 链接，管理直挂分享与观察期删源任务'
+  },
+  discovery: {
+    title: '资源发现与订阅',
+    subtitle: '聚合搜索 115、磁力与 ED2K 资源，管理追剧订阅与 Telegram 频道自动入库规则'
   },
   sync: {
     title: '识别与过滤',
@@ -150,6 +156,7 @@ const navGroups = computed(() => [
     items: [
       { key: 'tasks', label: '任务中心', icon: ListTodo },
       { key: 'p115', label: '115 导入', icon: CloudDownload },
+      { key: 'discovery', label: '发现与订阅', icon: Compass },
       { key: 'sync', label: '识别与过滤', icon: SlidersHorizontal }
     ]
   },
@@ -482,6 +489,7 @@ onUnmounted(() => {
         <UsersAndSessionsTab v-else-if="activeTab === 'users'" />
         <TaskCenterTab v-else-if="activeTab === 'tasks'" />
         <P115ImportTab v-else-if="activeTab === 'p115'" />
+        <IngestDiscoveryTab v-else-if="activeTab === 'discovery'" />
         <SyncAndScrapeTab v-else-if="activeTab === 'sync'" @saved="fetchOverview" />
         <ImageCacheTab v-else-if="activeTab === 'cache'" @saved="fetchOverview" />
         <ResourceMonitorTab v-else-if="activeTab === 'resources'" />

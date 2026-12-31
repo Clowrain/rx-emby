@@ -58,6 +58,17 @@ temp_file_ttl_sec = 1800
 rate_limit_per_sec = 2
 cooldown_sec = 900
 
+[ingest]
+# 留空时关闭 Telegram Bot 长轮询。
+tg_bot_token = ""
+# 允许直接发起入库的会话 ID。频道监听规则在管理后台配置。
+tg_allowed_chat_ids = []
+tg_proxy_url = ""
+tg_default_vault_mode = "direct_share"
+pansou_base_url = ""
+plugin_search_urls = []
+subscription_poll_interval_sec = 1800
+
 [tmdb]
 api_key = "your_tmdb_api_key"
 # 访问 TMDB 使用的代理地址（如 http://127.0.0.1:7890），直连留空

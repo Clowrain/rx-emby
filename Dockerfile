@@ -45,13 +45,14 @@ COPY crates/rx-provider-xiaoya/Cargo.toml crates/rx-provider-xiaoya/Cargo.toml
 COPY crates/rx-db/Cargo.toml crates/rx-db/Cargo.toml
 COPY crates/rx-recognizer/Cargo.toml crates/rx-recognizer/Cargo.toml
 COPY crates/rx-emby-api/Cargo.toml crates/rx-emby-api/Cargo.toml
+COPY crates/rx-ingest/Cargo.toml crates/rx-ingest/Cargo.toml
 COPY crates/rx-server/Cargo.toml crates/rx-server/Cargo.toml
 RUN case "$TARGETARCH" in \
       amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
       arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" && exit 1 ;; \
     esac && \
-    for dir in crates/rx-core crates/rx-provider crates/rx-provider-p115 crates/rx-provider-xiaoya crates/rx-db crates/rx-recognizer crates/rx-emby-api; do \
+    for dir in crates/rx-core crates/rx-provider crates/rx-provider-p115 crates/rx-provider-xiaoya crates/rx-db crates/rx-recognizer crates/rx-emby-api crates/rx-ingest; do \
       mkdir -p "$dir/src" && : > "$dir/src/lib.rs"; \
     done && \
     mkdir -p crates/rx-server/src && echo "fn main() {}" > crates/rx-server/src/main.rs && \

@@ -22,6 +22,7 @@ rust-embed = "8.5"
 rx-core = { path = "../rx-core" }
 rx-db = { path = "../rx-db" }
 rx-emby-api = { path = "../rx-emby-api" }
+rx-ingest = { path = "../rx-ingest" }
 rx-provider = { path = "../rx-provider" }
 rx-provider-p115 = { path = "../rx-provider-p115" }
 rx-provider-xiaoya = { path = "../rx-provider-xiaoya" }

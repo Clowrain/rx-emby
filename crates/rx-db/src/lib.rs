@@ -1,6 +1,7 @@
 mod migrate;
 mod pool;
 mod repo_episode;
+mod repo_ingest;
 mod repo_media;
 mod repo_recognition;
 mod repo_source;

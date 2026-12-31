@@ -17,18 +17,19 @@ const COOLDOWN_REASON_KEY: &str = "p115_cooldown_reason";
 
 #[async_trait]
 impl VaultRepo for SqliteDatabase {
-    async fn create_vault_task(&self, input: &VaultTaskInput) -> Result<VaultTask> {
+    async fn create_vault_task_if_absent(&self, input: &VaultTaskInput) -> Result<(VaultTask, bool)> {
         let mut transaction = self.begin_vault_write().await?;
         let task = match insert_task(&mut transaction, input).await? {
             Some(task) => {
                 append_event(&mut transaction, &task, None, "created").await?;
-                task
+                (task, true)
             }
             None => sqlx::query("SELECT * FROM vault_tasks WHERE input_hash = ?")
                 .bind(&input.input_hash)
                 .try_map(decode_task)
                 .fetch_one(&mut *transaction)
                 .await
+                .map(|task| (task, false))
                 .map_err(repository_error)?,
         };
         transaction.commit().await.map_err(repository_error)?;

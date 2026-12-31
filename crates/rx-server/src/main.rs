@@ -2,6 +2,7 @@ mod adapters;
 mod admin;
 mod assets;
 mod image_service;
+mod ingest;
 mod p115;
 mod sync_runner;
 
@@ -89,6 +90,7 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
     let shutdown = CancellationToken::new();
     let mut providers = providers(&config)?;
     let vault = p115::VaultWorker::new(db.clone(), &config, &mut providers, session_hub.clone())?;
+    let ingest = Arc::new(ingest::IngestService::new(&config.ingest, db.clone())?);
     let state = Arc::new(EmbyApiState {
         media: Arc::new(db.clone()),
         folders: Arc::new(db.clone()),
@@ -116,9 +118,16 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
     });
     let app = rx_emby_api::router()
         .with_state(state.clone())
-        .merge(admin::router(repos.clone(), sync.clone(), state, config))
+        .merge(admin::router(
+            repos.clone(),
+            sync.clone(),
+            state,
+            config,
+            ingest.clone(),
+        ))
         .fallback(assets::serve);
     let vault = vault.map(|worker| worker.spawn(shutdown.clone()));
+    let ingest = ingest.spawn(shutdown.clone());
     let schedule = sync.schedule(shutdown.clone());
     let maintenance = maintain_accounts(repos, shutdown.clone());
     tracing::info!(address = %listener.local_addr()?, "RX-Emby 已开始监听");
@@ -129,6 +138,7 @@ async fn serve(config: BootstrapFileConfig) -> Result<()> {
     .with_graceful_shutdown(shutdown_signal(shutdown.clone()))
     .await;
     shutdown.cancel();
+    ingest.await?;
     schedule.await?;
     maintenance.await?;
     if let Some(vault) = vault {

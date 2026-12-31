@@ -20,7 +20,14 @@ pub struct VaultTransition {
 #[async_trait]
 pub trait VaultRepo: Send + Sync {
     /// Repeated input hashes return the original task.
-    async fn create_vault_task(&self, input: &VaultTaskInput) -> Result<VaultTask>;
+    async fn create_vault_task(&self, input: &VaultTaskInput) -> Result<VaultTask> {
+        self.create_vault_task_if_absent(input)
+            .await
+            .map(|(task, _)| task)
+    }
+
+    /// The flag is true only when this call inserts the task.
+    async fn create_vault_task_if_absent(&self, input: &VaultTaskInput) -> Result<(VaultTask, bool)>;
     async fn list_vault_tasks(
         &self,
         stage: Option<VaultStage>,

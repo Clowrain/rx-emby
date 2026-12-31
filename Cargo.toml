@@ -8,6 +8,7 @@ members = [
     "crates/rx-db",
     "crates/rx-recognizer",
     "crates/rx-emby-api",
+    "crates/rx-ingest",
     "crates/rx-server",
 ]
 

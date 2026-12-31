@@ -2043,6 +2043,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rx-ingest"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "regex",
+ "reqwest",
+ "rx-core",
+ "rx-provider-p115",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "rx-provider"
 version = "0.1.0"
 dependencies = [
@@ -2133,6 +2152,7 @@ dependencies = [
  "rx-core",
  "rx-db",
  "rx-emby-api",
+ "rx-ingest",
  "rx-provider",
  "rx-provider-p115",
  "rx-provider-xiaoya",

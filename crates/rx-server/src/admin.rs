@@ -1,9 +1,12 @@
+mod ingest;
 mod p115;
 
-use crate::{adapters::Repositories, sync_runner::SyncRunner};
+use crate::{adapters::Repositories, ingest::IngestService, sync_runner::SyncRunner};
 use axum::{
-    extract::{ConnectInfo, Query, State},
+    extract::{ConnectInfo, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::Next,
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -26,6 +29,7 @@ struct AdminState {
     sync: Arc<SyncRunner>,
     emby: Arc<EmbyApiState>,
     config: Arc<BootstrapFileConfig>,
+    ingest: Arc<IngestService>,
 }
 
 pub(crate) fn router(
@@ -33,12 +37,14 @@ pub(crate) fn router(
     sync: Arc<SyncRunner>,
     emby: Arc<EmbyApiState>,
     config: BootstrapFileConfig,
+    ingest: Arc<IngestService>,
 ) -> Router {
     let state = AdminState {
         repos,
         sync,
         emby,
         config: Arc::new(config),
+        ingest,
     };
     Router::new()
         .nest(
@@ -52,7 +58,8 @@ pub(crate) fn router(
                 .route("/auth/login", post(login))
                 .route("/auth/me", get(me))
                 .route("/auth/logout", post(logout))
-                .nest("/p115", p115::router(&state)),
+                .nest("/p115", p115::router(&state))
+                .nest("/ingest", ingest::router(&state)),
         )
         .with_state(state)
 }
@@ -247,6 +254,15 @@ async fn logout(State(state): State<AdminState>, headers: HeaderMap) -> AdminRes
         .map_err(internal)?;
     state.emby.disconnect_tokens(&[token.to_owned()]).await;
     Ok(Json(json!({"status": "ok"})))
+}
+
+async fn authenticate(
+    State(state): State<AdminState>,
+    request: Request,
+    next: Next,
+) -> AdminResult<Response> {
+    require_admin(&state, request.headers()).await?;
+    Ok(next.run(request).await)
 }
 
 async fn require_admin(state: &AdminState, headers: &HeaderMap) -> AdminResult<User> {

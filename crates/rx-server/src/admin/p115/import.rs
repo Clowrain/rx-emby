@@ -58,7 +58,11 @@ pub(super) async fn import(
     ))
 }
 
-fn task_input(line: &str, mode: VaultMode, receive_code: Option<&str>) -> Result<VaultTaskInput> {
+pub(in crate::admin) fn task_input(
+    line: &str,
+    mode: VaultMode,
+    receive_code: Option<&str>,
+) -> Result<VaultTaskInput> {
     let (input_kind, input_raw, identity) = if let Ok(mut share) = parse_share_link(line) {
         if let Some(code) = receive_code
             .map(str::trim)
@@ -107,7 +111,7 @@ fn offline_identity(kind: VaultInputKind, url: &str) -> Result<String> {
     .ok_or_else(|| Error::InvalidInput("离线链接缺少文件标识".into()))
 }
 
-async fn insert_task(
+pub(in crate::admin) async fn insert_task(
     conn: &mut SqliteConnection,
     input: &VaultTaskInput,
 ) -> sqlx::Result<Option<i64>> {

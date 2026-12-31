@@ -1,10 +1,9 @@
-mod import;
+pub(super) mod import;
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    middleware::{self, Next},
-    response::Response,
+    middleware,
     routing::{get, post},
     Json, Router,
 };
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{QueryBuilder, Sqlite};
 
-use super::{internal, require_admin, AdminResult, AdminState};
+use super::{authenticate, internal, AdminResult, AdminState};
 use crate::p115::{
     configured,
     state::{update_admin_task, AdminAction, CANCELLED},
@@ -39,15 +38,6 @@ pub(super) fn router(state: &AdminState) -> Router<AdminState> {
         .route("/tasks/:id/retry", post(retry))
         .route("/tasks/:id/cancel", post(cancel))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
-}
-
-async fn authenticate(
-    State(state): State<AdminState>,
-    request: Request,
-    next: Next,
-) -> AdminResult<Response> {
-    require_admin(&state, request.headers()).await?;
-    Ok(next.run(request).await)
 }
 
 async fn status(State(state): State<AdminState>) -> AdminResult<Json<Value>> {

@@ -1,8 +1,10 @@
+mod ingest;
 mod media;
 mod recognition;
 mod user;
 mod vault;
 
+pub use ingest::IngestRepo;
 pub use media::*;
 pub use recognition::*;
 pub use user::*;

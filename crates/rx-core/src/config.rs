@@ -5,8 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod ingest;
 mod p115;
 
+pub use ingest::IngestSection;
 pub use p115::P115Section;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -19,6 +21,7 @@ pub struct BootstrapFileConfig {
     pub scraper: ScraperSection,
     pub image_cache: ImageCacheSection,
     pub p115: P115Section,
+    pub ingest: IngestSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +219,7 @@ impl BootstrapFileConfig {
         config.apply_tmdb_env();
         config.apply_image_cache_env();
         config.p115.apply_env();
+        config.ingest.apply_env();
         Ok(config)
     }
 
