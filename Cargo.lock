@@ -1991,7 +1991,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rx-core"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2008,7 +2008,7 @@ dependencies = [
 
 [[package]]
 name = "rx-db"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "rx-core",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "rx-emby-api"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "rx-ingest"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "rx-provider"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "rx-provider-p115"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "rx-provider-xiaoya"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "rx-recognizer"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "rx-server"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
