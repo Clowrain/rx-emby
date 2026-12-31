@@ -1,0 +1,30 @@
+[package]
+name = "rx-provider-xiaoya"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rx-core = { path = "../rx-core" }
+rx-provider = { path = "../rx-provider" }
+
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+moka.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+xxhash-rust.workspace = true
+
+base64 = "0.22"
+hmac = "0.12"
+percent-encoding = "2.3"
+sha2 = "0.10"
+
+[lints]
+workspace = true

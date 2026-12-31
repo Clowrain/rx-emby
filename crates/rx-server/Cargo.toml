@@ -1,0 +1,42 @@
+[package]
+name = "rx-server"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rx-emby"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+chrono.workspace = true
+futures-util = "0.3"
+governor = "0.7"
+mime_guess = "2"
+reqwest.workspace = true
+ring = "0.17"
+rust-embed = "8.5"
+rx-core = { path = "../rx-core" }
+rx-db = { path = "../rx-db" }
+rx-emby-api = { path = "../rx-emby-api" }
+rx-provider = { path = "../rx-provider" }
+rx-provider-xiaoya = { path = "../rx-provider-xiaoya" }
+rx-recognizer = { path = "../rx-recognizer" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["derive"] }
+tempfile = "3"
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io", "io-util"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url.workspace = true
+uuid.workspace = true
+xxhash-rust.workspace = true
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "rx-emby-api"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-core = "0.3"
+percent-encoding = "2.3"
+reqwest.workspace = true
+rx-core = { path = "../rx-core" }
+rx-provider = { path = "../rx-provider" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower-http = { version = "0.6", features = ["cors"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true

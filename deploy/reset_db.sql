@@ -1,18 +1,42 @@
--- ============================================================
--- rx-emby 一键删库重建脚本（仅清空 public schema，保留数据库与用户）
--- ============================================================
--- NAS 上执行顺序：
---   1) 停止应用容器（避免重建期间有连接/写入）：
---        docker compose stop rx-emby
---   2) 对目标库执行本脚本（会清空 pg_data 中所有业务表数据）：
---        docker compose exec -T postgres \
---          psql -U "${POSTGRES_USER:-media_admin}" -d "${POSTGRES_DB:-xiaoya_media}" \
---          -f /dev/stdin < deploy/reset_db.sql
---   3) 启动容器，应用启动时由 sqlx::migrate 自动执行全新 001_schema.sql：
---        docker compose up -d
--- 注意：本脚本不可回滚，执行前请确认已备份重要数据。
--- ============================================================
+-- rx-emby SQLite 应用库重置脚本（不可回滚，执行前先备份 data/app.db）
+--
+-- 推荐做法：停止服务后直接删除应用库文件，重启后由迁移自动重建。
+--   docker compose stop rx-emby
+--   rm -f data/app.db data/app.db-wal data/app.db-shm
+--   docker compose up -d
+-- data/catalog.db 为只读离线标题库，无需删除。
+--
+-- 如需保留原文件仅清空表结构，停服后执行：
+--   sqlite3 data/app.db < deploy/reset_db.sql
 
-DROP SCHEMA public CASCADE;
-CREATE SCHEMA public;
-GRANT ALL ON SCHEMA public TO CURRENT_USER;
+PRAGMA foreign_keys = OFF;
+
+DROP TABLE IF EXISTS browse_nodes;
+DROP TABLE IF EXISTS stats_snapshot;
+DROP TABLE IF EXISTS collection_items;
+DROP TABLE IF EXISTS collections;
+DROP TABLE IF EXISTS playlist_items;
+DROP TABLE IF EXISTS playlists;
+DROP TABLE IF EXISTS user_display_preferences;
+DROP TABLE IF EXISTS resource_daily_stats;
+DROP TABLE IF EXISTS sync_logs;
+DROP TABLE IF EXISTS user_favorites;
+DROP TABLE IF EXISTS play_histories;
+DROP TABLE IF EXISTS user_hidden_views;
+DROP TABLE IF EXISTS virtual_libraries;
+DROP TABLE IF EXISTS image_cache_index;
+DROP TABLE IF EXISTS recognition_cache;
+DROP TABLE IF EXISTS sync_files;
+DROP TABLE IF EXISTS sync_dirs;
+DROP TABLE IF EXISTS sync_folders;
+DROP TABLE IF EXISTS work_episodes;
+DROP TABLE IF EXISTS work_seasons;
+DROP TABLE IF EXISTS media_work_details;
+DROP TABLE IF EXISTS media_works;
+DROP TABLE IF EXISTS access_tokens;
+DROP TABLE IF EXISTS users;
+DROP TABLE IF EXISTS system_configs;
+DROP TABLE IF EXISTS _sqlx_migrations;
+
+PRAGMA foreign_keys = ON;
+VACUUM;

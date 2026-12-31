@@ -1,0 +1,16 @@
+[package]
+name = "rx-provider"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rx-core = { path = "../rx-core" }
+async-trait.workspace = true
+chrono.workspace = true
+moka.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

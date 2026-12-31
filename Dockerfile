@@ -38,18 +38,27 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
 
 # Pre-cache Cargo dependencies
 COPY Cargo.toml Cargo.lock ./
+COPY crates/rx-core/Cargo.toml crates/rx-core/Cargo.toml
+COPY crates/rx-provider/Cargo.toml crates/rx-provider/Cargo.toml
+COPY crates/rx-provider-xiaoya/Cargo.toml crates/rx-provider-xiaoya/Cargo.toml
+COPY crates/rx-db/Cargo.toml crates/rx-db/Cargo.toml
+COPY crates/rx-recognizer/Cargo.toml crates/rx-recognizer/Cargo.toml
+COPY crates/rx-emby-api/Cargo.toml crates/rx-emby-api/Cargo.toml
+COPY crates/rx-server/Cargo.toml crates/rx-server/Cargo.toml
 RUN case "$TARGETARCH" in \
       amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
       arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" && exit 1 ;; \
     esac && \
-    mkdir -p src && echo "fn main() {}" > src/main.rs && \
-    cargo build --release --target "$RUST_TARGET" && \
-    rm -rf src
+    for dir in crates/rx-core crates/rx-provider crates/rx-provider-xiaoya crates/rx-db crates/rx-recognizer crates/rx-emby-api; do \
+      mkdir -p "$dir/src" && : > "$dir/src/lib.rs"; \
+    done && \
+    mkdir -p crates/rx-server/src && echo "fn main() {}" > crates/rx-server/src/main.rs && \
+    cargo build --release --bin rx-emby --target "$RUST_TARGET" && \
+    rm -rf crates/*/src
 
-# Copy actual source, migrations, and built frontend assets
-COPY src ./src
-COPY migrations ./migrations
+# Copy workspace sources and built frontend assets
+COPY crates ./crates
 COPY --from=frontend-builder /app/web_ui ./web_ui
 
 RUN case "$TARGETARCH" in \
@@ -57,8 +66,8 @@ RUN case "$TARGETARCH" in \
       arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
       *) echo "Unsupported TARGETARCH: $TARGETARCH" && exit 1 ;; \
     esac && \
-    touch src/main.rs && \
-    cargo build --release --target "$RUST_TARGET" && \
+    find crates -name '*.rs' -exec touch {} + && \
+    cargo build --release --bin rx-emby --target "$RUST_TARGET" && \
     cp "target/${RUST_TARGET}/release/rx-emby" /app/rx-emby
 
 # ==========================================
@@ -74,7 +83,7 @@ RUN apt-get update && \
 COPY --from=rust-builder /app/rx-emby /app/rx-emby
 COPY deploy/config.example.toml /app/config.example.toml
 
-RUN mkdir -p /app/cache/images
+RUN mkdir -p /app/data /app/cache/images
 
 ENV RUST_LOG=rx_emby=info \
     TZ=Asia/Shanghai \
