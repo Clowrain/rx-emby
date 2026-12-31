@@ -1,9 +1,6 @@
 <script setup>
 import { ref, reactive, onMounted, onUnmounted } from 'vue'
 import {
-  Layers,
-  BookOpen,
-  Bot,
   FolderOpen,
   Folder,
   Film,
@@ -51,7 +48,7 @@ const loadingBrowse = ref(false)
 const archivingNoMatch = ref(false)
 const busyFolderId = ref(null)
 
-// 转正入海报墙弹窗（复用 BindTmdbModal）
+// 归入海报墙弹窗（复用 BindTmdbModal）
 const binding = ref(false)
 const promoteModal = reactive({
   visible: false,
@@ -76,7 +73,7 @@ async function loadStatus() {
       stopCatalogPoll()
     }
   } catch (err) {
-    toast.error('加载识别漏斗状态失败：' + err.message)
+    toast.error('读取自动匹配进度失败：' + err.message)
   } finally {
     loadingStatus.value = false
   }
@@ -100,11 +97,11 @@ async function handleSyncCatalog(force = false) {
   syncingCatalog.value = true
   try {
     const res = await adminApi.syncCatalog(force)
-    toast.success(res.message || '已开始同步预构建词典包')
+    toast.success(res.message || '已开始同步离线片名库')
     await loadStatus()
     scheduleCatalogPoll()
   } catch (err) {
-    toast.error('触发词典同步失败：' + err.message)
+    toast.error('同步离线片名库失败：' + err.message)
   } finally {
     syncingCatalog.value = false
   }
@@ -140,7 +137,7 @@ async function loadBrowseNodes(nextParentId = parentId.value) {
     browseItems.value = res.items || []
     browseTotal.value = res.total || 0
   } catch (err) {
-    toast.error('加载网盘目录树失败：' + err.message)
+    toast.error('加载未归类目录失败：' + err.message)
   } finally {
     loadingBrowse.value = false
   }
@@ -185,7 +182,7 @@ async function handleDryRun() {
       `试跑完成：${dryRunReport.value.sample_count} 条样本，可入库 ${dryRunReport.value.eligible_count} 条（${dryRunReport.value.elapsed_ms}ms）`
     )
   } catch (err) {
-    toast.error('LLM 试跑失败：' + err.message)
+    toast.error('AI 识别测试失败：' + err.message)
   } finally {
     dryRunning.value = false
   }
@@ -199,12 +196,12 @@ async function handleRunBatch() {
       toast.info(res.skipped_reason)
     } else {
       toast.success(
-        `LLM 批处理完成：处理 ${res.processed} 条，送入 TMDB 校验 ${res.eligible_requeued} 条，直达网盘目录 ${res.ineligible_routed} 条`
+        `AI 识别完成：处理 ${res.processed} 条，待 TMDB 核对 ${res.eligible_requeued} 条，归入未归类目录 ${res.ineligible_routed} 条`
       )
     }
     await Promise.all([loadStatus(), loadBrowseNodes(parentId.value)])
   } catch (err) {
-    toast.error('LLM 批处理失败：' + err.message)
+    toast.error('批量 AI 识别失败：' + err.message)
   } finally {
     runningBatch.value = false
   }
@@ -214,10 +211,10 @@ async function handleArchiveNoMatch() {
   archivingNoMatch.value = true
   try {
     const res = await adminApi.archiveNoMatchToBrowse(300)
-    toast.success(`已将 ${res.converted} 个未命中目录归入「网盘目录」树`)
+    toast.success(`已将 ${res.converted} 个未匹配目录归入「未归类目录」`)
     await Promise.all([loadStatus(), loadBrowseNodes(parentId.value)])
   } catch (err) {
-    toast.error('归入网盘目录失败：' + err.message)
+    toast.error('归入未归类目录失败：' + err.message)
   } finally {
     archivingNoMatch.value = false
   }
@@ -245,7 +242,7 @@ async function handlePromoteLocal() {
       media_type: promoteModal.mediaType || undefined,
       year: promoteModal.parsedYear ?? undefined
     })
-    toast.success(res.message || '已作为本地作品转入海报墙并移出网盘目录树')
+    toast.success(res.message || '已作为本地作品加入海报墙')
     promoteModal.visible = false
     await Promise.all([loadStatus(), loadBrowseNodes(parentId.value)])
   } catch (err) {
@@ -265,7 +262,7 @@ async function handlePromoteSubmit(payload) {
       media_type: payload.media_type,
       remember_rule: payload.remember_rule ?? true
     })
-    toast.success('已转正进入海报墙，并自动清理网盘目录树节点')
+    toast.success('已加入海报墙')
     promoteModal.visible = false
     await Promise.all([loadStatus(), loadBrowseNodes(parentId.value)])
   } catch (err) {
@@ -321,129 +318,126 @@ onUnmounted(() => {
 
 <template>
   <div class="space-y-5">
-    <!-- 顶部 4 级识别漏斗概览卡 -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-      <div class="rx-card p-4 space-y-1.5">
-        <div class="flex items-center justify-between text-xs text-slate-400">
-          <span class="inline-flex items-center gap-1.5 font-semibold text-slate-200">
-            <Layers class="w-3.5 h-3.5 text-emerald-400" />
-            Tier 1 · 极简规则
-          </span>
-          <span class="font-mono text-[11px] text-emerald-400">已冻结防回归</span>
-        </div>
-        <div class="text-xl font-bold text-white tabular-nums">
-          {{ tierSummary(1).folders.toLocaleString() }}
-          <span class="text-xs font-normal text-slate-400">目录</span>
-        </div>
-        <p class="text-[11px] text-slate-500">
-          命中文件 {{ tierSummary(1).files.toLocaleString() }} · 高置信直接送 TMDB
-        </p>
+    <section class="rx-card p-5 space-y-4" aria-labelledby="match-flow-heading">
+      <div>
+        <h2 id="match-flow-heading" class="text-base font-semibold rx-ink">自动匹配流程</h2>
+        <p class="mt-1 text-sm rx-ink-2">没找到合适的作品时，目录会留待匹配或按原目录展示。已确认片名的内容可以手动归入海报墙。</p>
+        <p v-if="loadingStatus && !status" role="status" class="mt-2 text-xs rx-ink-2">正在读取匹配进度…</p>
       </div>
+      <ol class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <li class="rx-well p-4 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs rx-ink">
+            <span class="font-semibold rx-ink">
+              1. 文件名自动识别
+            </span>
+          </div>
+          <div class="text-xl font-semibold rx-ink tabular-nums">
+            {{ tierSummary(1).folders.toLocaleString() }}
+            <span class="text-xs font-normal rx-ink-2">目录</span>
+          </div>
+          <p class="text-xs rx-ink-2">
+            从目录和文件名提取片名、年份和集号。
+          </p>
+        </li>
 
-      <div class="rx-card p-4 space-y-1.5">
-        <div class="flex items-center justify-between text-xs text-slate-400">
-          <span class="inline-flex items-center gap-1.5 font-semibold text-slate-200">
-            <BookOpen class="w-3.5 h-3.5 text-sky-400" />
-            Tier 2 · 离线权威词典
-          </span>
-          <button
-            type="button"
-            @click="handleSyncCatalog(false)"
-            :disabled="syncingCatalog || status?.catalog?.sync?.running"
-            class="cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] bg-sky-500/15 border border-sky-500/30 text-sky-300 hover:bg-sky-500/25 disabled:opacity-50"
-          >
-            <Download class="w-3 h-3" :class="{ 'animate-bounce': status?.catalog?.sync?.running }" />
-            <span>{{ status?.catalog?.sync?.running ? '同步中' : '同步词典包' }}</span>
-          </button>
-        </div>
-        <div class="text-xl font-bold text-white tabular-nums">
-          {{ (status?.catalog?.total || 0).toLocaleString() }}
-          <span class="text-xs font-normal text-slate-400">词条</span>
-        </div>
-        <p v-if="status?.catalog?.sync?.running" class="text-[11px] text-sky-300 font-mono">
-          {{ formatCatalogProgress(status.catalog.sync) }}
-        </p>
-        <p v-else-if="status?.catalog?.sync?.last_error" class="text-[11px] text-rose-400 truncate" :title="status.catalog.sync.last_error">
-          {{ status.catalog.sync.last_error }}
-        </p>
-        <p v-else class="text-[11px] text-slate-500 truncate" :title="status?.catalog?.sync?.last_result || ''">
-          {{ status?.catalog?.sync?.last_result || `反向捞回 ${tierSummary(2).folders.toLocaleString()} 目录 · 自动更新${status?.catalog?.auto_sync ? '开' : '关'}` }}
-        </p>
-      </div>
+        <li class="rx-well p-4 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs rx-ink">
+            <span class="font-semibold rx-ink">
+              2. 离线片名库匹配
+            </span>
+            <button
+              type="button"
+              @click="handleSyncCatalog(false)"
+              :disabled="syncingCatalog || status?.catalog?.sync?.running"
+              class="cursor-pointer inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] bg-sky-500/15 border border-sky-500/30 text-sky-300 hover:bg-sky-500/25 disabled:opacity-50"
+            >
+              <Download class="w-3 h-3" :class="{ 'animate-bounce': status?.catalog?.sync?.running }" />
+              <span>{{ status?.catalog?.sync?.running ? '同步中' : '更新片名库' }}</span>
+            </button>
+          </div>
+          <div class="text-xl font-semibold rx-ink tabular-nums">
+            {{ (status?.catalog?.total || 0).toLocaleString() }}
+            <span class="text-xs font-normal rx-ink-2">词条</span>
+          </div>
+          <p v-if="status?.catalog?.sync?.running" class="text-[11px] text-sky-300 font-mono">
+            {{ formatCatalogProgress(status.catalog.sync) }}
+          </p>
+          <p v-else-if="status?.catalog?.sync?.last_error" class="text-[11px] text-rose-400 truncate" :title="status.catalog.sync.last_error">
+            {{ status.catalog.sync.last_error }}
+          </p>
+          <p v-else class="text-xs rx-ink-2">
+            {{ status?.catalog?.enabled ? `已匹配 ${tierSummary(2).folders.toLocaleString()} 个目录` : '离线匹配未开启' }}
+          </p>
+        </li>
 
-      <div class="rx-card p-4 space-y-1.5">
-        <div class="flex items-center justify-between text-xs text-slate-400">
-          <span class="inline-flex items-center gap-1.5 font-semibold text-slate-200">
-            <Bot class="w-3.5 h-3.5 text-violet-400" />
-            Tier 3 · LLM 长尾兜底
-          </span>
-          <span
-            class="font-mono text-[11px]"
-            :class="status?.llm?.enabled ? 'text-violet-400' : 'text-slate-500'"
-          >
-            {{ status?.llm?.enabled ? status?.llm?.model || '未选模型' : '已关闭' }}
-          </span>
-        </div>
-        <div class="text-xl font-bold text-white tabular-nums">
-          {{ (status?.llm?.cache_count || 0).toLocaleString() }}
-          <span class="text-xs font-normal text-slate-400">永久缓存</span>
-        </div>
-        <p class="text-[11px] text-slate-500">
-          今日额度 {{ status?.llm?.throttle?.daily_used || 0 }} / {{ status?.llm?.daily_limit || '∞' }}
-          · 命中 {{ tierSummary(3).folders.toLocaleString() }} 目录
-        </p>
-      </div>
+        <li class="rx-well p-4 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs rx-ink">
+            <span class="font-semibold rx-ink">
+              3. AI 辅助纠偏（可选）
+            </span>
+            <span
+              class="font-mono text-[11px]"
+              :class="status?.llm?.enabled ? 'text-violet-400' : 'text-slate-500'"
+            >
+              {{ status?.llm?.enabled ? status?.llm?.model || '未选模型' : '已关闭' }}
+            </span>
+          </div>
+          <div class="text-xl font-semibold rx-ink tabular-nums">
+            {{ tierSummary(3).folders.toLocaleString() }}
+            <span class="text-xs font-normal rx-ink-2">个辅助识别的目录</span>
+          </div>
+          <p class="text-xs rx-ink-2">
+            对难以识别的目录再提取一次片名。
+          </p>
+        </li>
 
-      <div class="rx-card p-4 space-y-1.5">
-        <div class="flex items-center justify-between text-xs text-slate-400">
-          <span class="inline-flex items-center gap-1.5 font-semibold text-slate-200">
-            <FolderOpen class="w-3.5 h-3.5 text-amber-400" />
-            Tier 4 · 网盘目录树
-          </span>
-          <span class="font-mono text-[11px] text-amber-400">
-            {{ status?.browse?.policy || 'archive' }}
-          </span>
-        </div>
-        <div class="text-xl font-bold text-white tabular-nums">
-          {{ (status?.browse?.leaf_folders || 0).toLocaleString() }}
-          <span class="text-xs font-normal text-slate-400">可播目录</span>
-        </div>
-        <p class="text-[11px] text-slate-500">
-          覆盖 {{ (status?.browse?.total_files || 0).toLocaleString() }} 文件 · Emby 独立视图零扫描
-        </p>
-      </div>
-    </div>
+        <li class="rx-well p-4 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs rx-ink">
+            <span class="font-semibold rx-ink">
+              4. 未归类目录
+            </span>
+          </div>
+          <div class="text-xl font-semibold rx-ink tabular-nums">
+            {{ (status?.browse?.leaf_folders || 0).toLocaleString() }}
+            <span class="text-xs font-normal rx-ink-2">可播目录</span>
+          </div>
+          <p class="text-xs rx-ink-2">
+            <a href="#unclassified-folders" class="rx-primary-text underline underline-offset-2">查看未归类目录</a>
+          </p>
+        </li>
+      </ol>
+    </section>
 
-    <!-- Tier 3 CPAMC / LLM 模型调试与试跑控制栏 -->
+    <!-- AI 识别设置与测试 -->
     <div class="rx-card p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 class="text-sm font-bold text-white flex items-center gap-2">
             <Sparkles class="w-4 h-4 text-violet-400" />
-            <span>Tier 3 · LLM 控制台（CPAMC / OpenAI 兼容）</span>
+            <span>AI 识别设置与测试</span>
           </h3>
           <p class="text-xs text-slate-400 mt-0.5">
-            先在「同步源与兜底」填入 API 地址与密钥，在此拉取模型列表并运行 10 条只读试跑验证效果，再决定是否放量。
+            当前版本暂未开放 AI 识别测试。启用后可先用 10 个样本预览结果，预览不会改动媒体库。
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             @click="fetchModels"
-            :disabled="loadingModels"
+            :disabled="loadingModels || !status?.llm?.enabled"
             class="rx-btn rx-btn-secondary px-3 py-1.5 text-xs"
           >
             <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': loadingModels }" />
-            <span>拉取可用模型</span>
+            <span>查看可用模型</span>
           </button>
           <button
             type="button"
             @click="handleDryRun"
-            :disabled="dryRunning"
+            :disabled="dryRunning || !status?.llm?.enabled"
             class="rx-btn rx-btn-secondary px-3 py-1.5 text-xs border-violet-500/40 text-violet-200"
           >
             <FlaskConical class="w-3.5 h-3.5" />
-            <span>{{ dryRunning ? '正在试跑 10 条…' : '10 条样本试跑（只读）' }}</span>
+            <span>{{ dryRunning ? '正在测试 10 个样本…' : '测试 10 个样本' }}</span>
           </button>
           <button
             type="button"
@@ -452,14 +446,14 @@ onUnmounted(() => {
             class="rx-btn rx-btn-primary px-3 py-1.5 text-xs"
           >
             <Play class="w-3.5 h-3.5" />
-            <span>{{ runningBatch ? '执行中…' : '执行 1 批真实解析' }}</span>
+            <span>{{ runningBatch ? '执行中…' : '识别一批待匹配目录' }}</span>
           </button>
         </div>
       </div>
 
       <!-- 动态拉取的模型快选标签 -->
       <div v-if="models.length > 0" class="flex flex-wrap items-center gap-1.5 pt-1">
-        <span class="text-[11px] text-slate-400 mr-1">点击一键应用模型：</span>
+        <span class="text-[11px] text-slate-400 mr-1">选择模型</span>
         <button
           v-for="m in models"
           :key="m"
@@ -481,21 +475,21 @@ onUnmounted(() => {
       <div v-if="dryRunReport" class="rounded-xl border border-slate-800 overflow-x-auto">
         <div class="px-3.5 py-2 bg-slate-900/80 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span class="text-slate-200 font-semibold">
-            试跑结果 · 模型 <code class="text-violet-300">{{ dryRunReport.model }}</code>
+            测试结果 · 模型 <code class="text-violet-300">{{ dryRunReport.model }}</code>
             <span v-if="dryRunReport.reasoning_effort" class="text-slate-400">
-              (reasoning_effort={{ dryRunReport.reasoning_effort }})
+              (推理强度 {{ dryRunReport.reasoning_effort }})
             </span>
           </span>
           <span class="text-slate-400 font-mono">
-            耗时 {{ dryRunReport.elapsed_ms }}ms · 可进 TMDB {{ dryRunReport.eligible_count }} / 放网盘目录 {{ dryRunReport.ineligible_count }}
+            耗时 {{ dryRunReport.elapsed_ms }}ms · 可核对片名 {{ dryRunReport.eligible_count }} / 按原目录展示 {{ dryRunReport.ineligible_count }}
           </span>
         </div>
         <table class="w-full text-left text-xs">
           <thead class="bg-slate-950/60 text-slate-400">
             <tr>
               <th class="px-3 py-2">原目录与样片</th>
-              <th class="px-3 py-2">旧解析名</th>
-              <th class="px-3 py-2">LLM 判定</th>
+              <th class="px-3 py-2">原识别片名</th>
+              <th class="px-3 py-2">AI 识别结果</th>
               <th class="px-3 py-2">提取片名 / 英文名 / 年份</th>
             </tr>
           </thead>
@@ -514,13 +508,13 @@ onUnmounted(() => {
                   v-if="it.parsed?.eligible"
                   class="px-2 py-0.5 rounded-full text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                 >
-                  可刮削 ({{ it.parsed.media_type }})
+                  可核对片名
                 </span>
                 <span
                   v-else
                   class="px-2 py-0.5 rounded-full text-[11px] bg-amber-500/15 text-amber-300 border border-amber-500/30"
                 >
-                  转网盘目录
+                  按原目录展示
                 </span>
               </td>
               <td class="px-3 py-2 text-slate-100">
@@ -537,16 +531,15 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Tier 4 网盘目录树管理（一键转正入海报墙） -->
-    <div class="rx-card p-5 space-y-4">
+    <div id="unclassified-folders" class="rx-card p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 class="text-sm font-bold text-white flex items-center gap-2">
             <FolderOpen class="w-4 h-4 text-amber-400" />
-            <span>Tier 4 · 网盘目录树管理（Emby 独立「网盘目录」视图）</span>
+            <span>未归类目录（按原目录浏览）</span>
           </h3>
           <p class="text-xs text-slate-400 mt-0.5">
-            基于预计算索引分层懒加载（零全盘扫描）。客户端可直接按目录播放；若其中有正规影视，点「转正入海报墙」立即绑定 TMDB 并记忆规则。
+            这些视频仍可按原目录播放。找到要收录的内容后，点「归入海报墙」，再确认添加。
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -557,7 +550,7 @@ onUnmounted(() => {
             class="rx-btn rx-btn-secondary px-3 py-1.5 text-xs"
           >
             <Archive class="w-3.5 h-3.5" />
-            <span>{{ archivingNoMatch ? '归入中…' : '将现有未命中归入目录树' }}</span>
+            <span>{{ archivingNoMatch ? '归入中…' : '收录未匹配目录' }}</span>
           </button>
           <button
             type="button"
@@ -609,7 +602,7 @@ onUnmounted(() => {
             <input
               v-model="browseKeyword"
               type="text"
-              placeholder="搜索网盘目录路径…"
+              placeholder="搜索目录路径"
               class="bg-slate-900 border border-slate-700 focus:border-emerald-500 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-100 w-52"
             />
           </div>
@@ -618,10 +611,10 @@ onUnmounted(() => {
       </div>
 
       <!-- 目录与叶节点列表 -->
-      <div v-if="loadingBrowse" class="py-10 text-center text-xs text-slate-400">正在加载目录节点…</div>
+      <div v-if="loadingBrowse" class="py-10 text-center text-xs text-slate-400">正在加载目录…</div>
       <div v-else-if="browseItems.length === 0" class="py-10 text-center text-xs text-slate-500 space-y-2">
         <CheckCircle2 class="w-6 h-6 mx-auto text-slate-600" />
-        <p>当前层级暂无网盘目录节点。若需启用方案 4B，请先在「同步源与兜底」将未命中策略设为「网盘目录直播」或点击上方按钮归入。</p>
+        <p>{{ browseKeyword ? '没有找到匹配的目录。换个关键词再试。' : '这里还没有未归类目录。点「收录未匹配目录」可把未匹配的内容按原目录展示。' }}</p>
       </div>
       <div v-else class="rounded-xl border border-slate-800 divide-y divide-slate-800/80 overflow-hidden">
         <div
@@ -668,7 +661,7 @@ onUnmounted(() => {
               class="rx-btn rx-btn-primary px-2.5 py-1 text-xs"
             >
               <Link2 class="w-3.5 h-3.5" />
-              <span>转正入海报墙</span>
+              <span>归入海报墙</span>
             </button>
             <button
               type="button"
@@ -692,6 +685,7 @@ onUnmounted(() => {
     <BindTmdbModal
       :modal="promoteModal"
       :binding="binding"
+      from-unclassified
       @close="promoteModal.visible = false"
       @submit="handlePromoteSubmit"
       @convert-local="handlePromoteLocal"

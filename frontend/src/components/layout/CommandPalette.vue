@@ -189,8 +189,8 @@ function handleSelectMedia(media) {
           ref="inputRef"
           v-model="query"
           type="text"
-          aria-label="搜索影视名称或功能页面"
-          placeholder="输入影视名称或功能页面（如：海报墙、任务、虚拟库）…"
+          aria-label="搜索作品名称或切换页面"
+          placeholder="输入作品名称或页面（如：海报墙、小雅同步、自定义栏目）…"
           class="rx-input-frameless flex-1 bg-transparent border-0 outline-none focus-visible:outline-none text-sm rx-ink placeholder:text-[var(--rx-ink-3)]"
         />
         <Loader2 v-if="searchingMedia" class="w-4 h-4 rx-primary-text animate-spin shrink-0" aria-hidden="true" />
@@ -209,7 +209,7 @@ function handleSelectMedia(media) {
         <!-- Media search matches -->
         <div v-if="mediaResults.length" class="space-y-1">
           <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3">
-            匹配影视条目
+            匹配作品
           </div>
           <button
             v-for="item in mediaResults"
@@ -237,7 +237,7 @@ function handleSelectMedia(media) {
         <!-- Module pages -->
         <div v-if="filteredPages.length" class="space-y-1">
           <div class="px-2.5 text-[10px] font-bold uppercase tracking-wider rx-ink-3">
-            功能页面直达
+            页面直达
           </div>
           <button
             v-for="page in filteredPages"

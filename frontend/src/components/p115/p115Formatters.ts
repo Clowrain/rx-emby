@@ -19,9 +19,12 @@ export const STAGE_FILTER_OPTIONS: readonly StageFilterOption[] = [
   { value: 'failed', label: '失败' }
 ]
 
+export const DIRECT_SHARE_NOTE = '直接使用已有的 115 分享，不占个人网盘空间。'
+export const PERMANENT_SHARE_NOTE = '创建永久分享后，观察期满复检无违规才删除源文件，发现违规会自动保留源文件。'
+
 const MODE_LABELS: Record<string, string> = {
-  direct_share: '直接挂分享',
-  permanent_share_purge: '永久分享 + 观察期删源'
+  direct_share: '直接使用分享',
+  permanent_share_purge: '永久分享并自动清理源文件'
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -41,12 +44,12 @@ const STAGE_BADGES: Record<string, BadgeMeta> = {
   offline_downloading: { label: '离线下载中', className: 'rx-badge rx-badge-primary' },
   downloading: { label: '离线下载中', className: 'rx-badge rx-badge-primary' },
   sharing: { label: '生成分享中', className: 'rx-badge rx-badge-primary' },
-  indexing: { label: '索引入库中', className: 'rx-badge rx-badge-primary' },
+  indexing: { label: '正在加入媒体库', className: 'rx-badge rx-badge-primary' },
   verifying: { label: '核验中', className: 'rx-badge rx-badge-primary' },
   purging: { label: '清理源文件中', className: 'rx-badge rx-badge-primary' },
   observing: { label: '观察中', className: 'rx-badge rx-badge-warn' },
   ingested: { label: '已入库', className: 'rx-badge rx-badge-live' },
-  purged: { label: '已删源完成', className: 'rx-badge rx-badge-live' },
+  purged: { label: '已删除源文件', className: 'rx-badge rx-badge-live' },
   completed: { label: '已完成', className: 'rx-badge rx-badge-live' },
   done: { label: '已完成', className: 'rx-badge rx-badge-live' },
   manual_review: { label: '需人工处理', className: 'rx-badge rx-badge-warn' },

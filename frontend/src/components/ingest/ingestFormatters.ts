@@ -15,8 +15,8 @@ export const VAULT_MODE_OPTIONS: ReadonlyArray<{
   label: string
   shortLabel: string
 }> = [
-  { value: 'direct_share', label: '挂分享入库（不占网盘空间）', shortLabel: '挂分享入库' },
-  { value: 'permanent_share_purge', label: '无限空间入库（永久分享 + 观察期删源）', shortLabel: '无限空间入库' }
+  { value: 'direct_share', label: '直接使用分享（不占空间）', shortLabel: '直接使用分享' },
+  { value: 'permanent_share_purge', label: '永久分享并自动清理源文件', shortLabel: '永久分享' }
 ]
 
 export const SUBSCRIPTION_KIND_OPTIONS: ReadonlyArray<{
@@ -37,8 +37,8 @@ export const MEDIA_TYPE_OPTIONS: ReadonlyArray<{
 ]
 
 const VAULT_MODE_LABELS: Record<string, string> = {
-  direct_share: '挂分享入库',
-  permanent_share_purge: '无限空间入库'
+  direct_share: '直接使用分享',
+  permanent_share_purge: '永久分享'
 }
 
 const SUBSCRIPTION_KIND_LABELS: Record<string, string> = {

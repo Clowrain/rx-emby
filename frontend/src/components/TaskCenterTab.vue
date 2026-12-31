@@ -1,22 +1,22 @@
 <template>
   <section class="space-y-5">
-    <!-- 核心双任务工作流：左=索引同步与重解析（0 API），右=元数据刮削调度（外部 API） -->
+    <!-- 核心双任务工作流：左=小雅索引同步，右=待匹配目录处理 -->
     <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
-      <!-- 1. 索引同步与重解析 -->
+      <!-- 1. 小雅索引同步 -->
       <div class="card p-5 rounded-2xl flex flex-col justify-between gap-4">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-2">
             <h2 class="text-sm font-bold text-white flex items-center gap-2 min-w-0">
               <Database class="w-4 h-4 text-sky-400 shrink-0" aria-hidden="true" />
-              <span class="truncate">索引同步与重解析</span>
+              <span class="truncate">小雅索引同步</span>
             </h2>
             <span class="shrink-0 px-2 py-0.5 text-[11px] font-mono rounded-full border bg-emerald-950/70 text-emerald-300 border-emerald-500/35">
-              本地解析
+              本地处理
             </span>
           </div>
 
           <p class="text-xs text-slate-400 leading-relaxed">
-            默认按 # 右侧的物理播放路径识别片名、季集和版本。同步会复用已匹配的作品，不消耗 TMDB 配额。
+            读取小雅索引文件（strm.txt）的新增和删除变动，自动通过文件名识别片名、季集和版本。已匹配作品会直接复用，不消耗 TMDB 配额。
           </p>
 
           <div v-if="activeProgress" class="space-y-1.5 pt-0.5">
@@ -50,7 +50,7 @@
             type="button"
             @click="handleFullReparse"
             :disabled="reparsing || isSyncActive"
-            title="按最新识别词与路径排除规则原地重算全库条目，不删除已有作品"
+            title="按最新自定义识别词与排除目录规则重新解析全部片源，不删除已有作品"
             class="cursor-pointer disabled:opacity-50 bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-100 px-3.5 py-2 rounded-xl text-xs font-medium transition-colors flex items-center gap-1.5"
           >
             <ScanSearch class="w-3.5 h-3.5 text-indigo-400 shrink-0" :class="{ 'animate-pulse': reparsing }" aria-hidden="true" />
@@ -59,18 +59,15 @@
         </div>
       </div>
 
-      <!-- 2. 元数据刮削调度 -->
+      <!-- 2. 待匹配目录处理 -->
       <div class="card p-5 rounded-2xl flex flex-col justify-between gap-4">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-2">
             <h2 class="text-sm font-bold text-white flex items-center gap-2 min-w-0">
               <Sparkles class="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
-              <span class="truncate">元数据刮削调度</span>
+              <span class="truncate">待匹配目录处理</span>
             </h2>
             <div class="flex items-center gap-1.5 shrink-0">
-              <span class="px-2 py-0.5 text-[10px] font-mono rounded-full border bg-amber-950/70 text-amber-300 border-amber-500/30">
-                外部 API
-              </span>
               <span
                 class="px-2.5 py-0.5 text-[11px] font-semibold rounded-full border"
                 :class="scrapeBadgeClass"
@@ -102,16 +99,16 @@
               ></div>
             </div>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums">
-              <span class="text-slate-400">待处理 {{ scrapeStatus.pending_remaining || 0 }}</span>
-              <span class="text-indigo-300">待定性 {{ scrapeStatus.pending_classify_count || 0 }}</span>
-              <span class="text-emerald-400">成功 {{ scrapeStatus.batch_succeeded || 0 }}</span>
-              <span class="text-amber-400">失败/存疑 {{ scrapeStatus.batch_failed || 0 }}</span>
+              <span class="text-slate-400">待匹配目录 {{ scrapeStatus.pending_remaining || 0 }}</span>
+              <span class="text-indigo-300">待归类 {{ scrapeStatus.pending_classify_count || 0 }}</span>
+              <span class="text-emerald-400">已匹配 {{ scrapeStatus.batch_succeeded || 0 }}</span>
+              <span class="text-amber-400">未匹配 {{ scrapeStatus.batch_failed || 0 }}</span>
               <span v-if="scrapeStatus.current_item" class="min-w-0 text-slate-400 [overflow-wrap:anywhere]" :title="scrapeStatus.current_item">
                 · {{ scrapeStatus.current_item }}
               </span>
             </div>
             <p v-if="scrapeStatus.pending_classify_count && !scrapeStatus.llm_enabled && !scrapeStatus.pending_remaining && !scrapeStatus.running" class="text-xs text-indigo-200">
-              另有 {{ scrapeStatus.pending_classify_count }} 个待定性目录，开启 LLM 后将自动定性
+              另有 {{ scrapeStatus.pending_classify_count }} 个待归类目录，开启「AI 辅助纠偏（可选）」后将自动分类
             </p>
           </div>
         </div>
@@ -135,7 +132,7 @@
             class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
           >
             <Play class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{{ scrapeStatus.status === 'paused' ? '继续' : '开始刮削' }}</span>
+            <span>{{ scrapeStatus.status === 'paused' ? '继续' : '开始匹配' }}</span>
           </button>
           <button
             v-if="scrapeStatus.status === 'running' || scrapeStatus.status === 'paused'"
@@ -145,7 +142,7 @@
             class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
           >
             <X class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>取消刮削</span>
+            <span>取消任务</span>
           </button>
           <button
             type="button"
@@ -154,28 +151,28 @@
             class="cursor-pointer disabled:opacity-50 px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700/80 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
           >
             <RotateCcw class="w-3.5 h-3.5 text-amber-300" :class="{ 'animate-spin': retrying }" aria-hidden="true" />
-            <span>{{ retrying ? '正在重新排队…' : '重试失败和存疑目录' }}</span>
+            <span>{{ retrying ? '正在重新排队…' : '重试未匹配目录' }}</span>
           </button>
         </div>
       </div>
     </div>
 
-    <!-- 低频维护工具条（收敛原多张运维卡，避免首屏视觉拥挤） -->
+    <!-- 维护工具条 -->
     <div class="card px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <span class="text-slate-400 font-medium flex items-center gap-1.5 mr-1">
           <Layers class="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
-          <span>低频维护</span>
+          <span>维护工具</span>
         </span>
         <button
           type="button"
           @click="handleBackfill"
           :disabled="backfilling"
-          title="为已刮削作品补齐语言、评分人数、时长与播出平台等扩展信息"
+          title="为已匹配作品补齐语言、评分人数、时长与播出平台等详情"
           class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
         >
           <Sparkles class="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
-          <span>{{ backfilling ? '加入队列中…' : '补齐 TMDB 扩展信息' }}</span>
+          <span>{{ backfilling ? '加入队列中…' : '补齐作品详情' }}</span>
           <span v-if="metadataStats" class="font-mono text-[10px] text-cyan-300/90 tabular-nums">
             ({{ metadataPercent }}%)
           </span>
@@ -184,11 +181,11 @@
           type="button"
           @click="handleCleanupOrphan"
           :disabled="cleaningOrphan"
-          title="删除没有目录、缓存或播放记录引用的作品"
+          title="删除没有关联目录、缓存或播放记录的空作品"
           class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
         >
           <Trash2 class="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
-          <span>{{ cleaningOrphan ? '清理中…' : '删除孤立作品' }}</span>
+          <span>{{ cleaningOrphan ? '清理中…' : '清理无效作品' }}</span>
         </button>
         <span v-if="orphanResult" class="text-[11px] font-mono text-emerald-300 tabular-nums">
           已清理 {{ orphanResult }} 条
@@ -222,7 +219,7 @@
             "
           >
             <Sparkles class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>刮削任务记录 ({{ scrapeHistory.length }})</span>
+            <span>目录匹配记录 ({{ scrapeHistory.length }})</span>
           </button>
           <button
             type="button"
@@ -237,17 +234,17 @@
             "
           >
             <History class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>媒体库同步记录 ({{ displayedLogs.length }})</span>
+            <span>小雅同步日志 ({{ displayedLogs.length }})</span>
           </button>
         </div>
         <span class="text-xs text-slate-400 whitespace-nowrap">按执行时间倒序排列</span>
       </div>
 
-      <!-- 刮削任务记录表 -->
-      <div v-if="recordTab === 'scrape'" tabindex="0" role="region" aria-label="刮削任务记录" class="table-wrapper">
+      <!-- 目录匹配记录表 -->
+      <div v-if="recordTab === 'scrape'" tabindex="0" role="region" aria-label="目录匹配记录" class="table-wrapper">
         <table
           class="w-full text-sm text-left"
-          style="--label-2: '任务名称'; --label-3: '开始时间'; --label-4: '结束时间'; --label-5: '进度'; --label-6: '成功'; --label-7: '失败/存疑'; --label-8: '状态'"
+          style="--label-2: '任务名称'; --label-3: '开始时间'; --label-4: '结束时间'; --label-5: '进度'; --label-6: '已匹配'; --label-7: '未匹配'; --label-8: '状态'"
         >
           <thead class="bg-[var(--rx-surface-well)] text-xs rx-ink-3 border-b border-[var(--rx-border)]">
             <tr>
@@ -256,15 +253,15 @@
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">开始时间</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">结束时间</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">进度</th>
-              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">成功</th>
-              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">失败/存疑</th>
+              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">已匹配</th>
+              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">未匹配</th>
               <th scope="col" class="px-5 py-3.5 font-semibold whitespace-nowrap">状态</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-800/70">
             <tr v-if="scrapeHistory.length === 0">
               <td colspan="8" class="px-6 py-8 text-center text-xs text-slate-500">
-                本次运行期间暂无刮削记录。开始刮削、重试或补齐元数据后，批次进度会显示在这里。
+                本次运行期间暂无匹配记录。开始匹配、重试或补齐作品详情后，进度会显示在这里。
               </td>
             </tr>
             <tr v-for="rec in scrapeHistory" :key="rec.id" class="hover:bg-slate-900/40 transition-colors tabular-nums">
@@ -295,11 +292,11 @@
         </table>
       </div>
 
-      <!-- 媒体库同步记录表 -->
-      <div v-else tabindex="0" role="region" aria-label="媒体库同步执行记录" class="table-wrapper">
+      <!-- 小雅同步日志表 -->
+      <div v-else tabindex="0" role="region" aria-label="小雅同步日志" class="table-wrapper">
         <table
           class="w-full text-sm text-left"
-          style="--label-2: '启动时间'; --label-3: '总耗时'; --label-4: '扫描行数'; --label-5: '新增视频源'; --label-6: '移除失效源'; --label-7: '新增影视条目'; --label-8: '执行状态'"
+          style="--label-2: '启动时间'; --label-3: '总耗时'; --label-4: '扫描行数'; --label-5: '新增片源'; --label-6: '移除失效片源'; --label-7: '新增作品'; --label-8: '执行状态'"
         >
           <thead class="bg-[var(--rx-surface-well)] text-xs rx-ink-3 border-b border-[var(--rx-border)]">
             <tr>
@@ -307,9 +304,9 @@
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap">启动时间</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">总耗时</th>
               <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">扫描行数</th>
-              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">新增视频源</th>
-              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">移除失效源</th>
-              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">新增影视条目</th>
+              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">新增片源</th>
+              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">移除失效片源</th>
+              <th scope="col" class="px-4 py-3.5 font-semibold whitespace-nowrap text-right">新增作品</th>
               <th scope="col" class="px-5 py-3.5 font-semibold whitespace-nowrap">执行状态</th>
             </tr>
           </thead>
@@ -440,7 +437,7 @@ const syncButtonLabel = computed(() => {
 
 const scrapeTaskLabel = computed(() => {
   if (scrapeStatus.task_name) return scrapeStatus.task_name
-  return scrapeStatus.pending_remaining > 0 ? '等待处理' : '暂无刮削任务'
+  return scrapeStatus.pending_remaining > 0 ? '等待处理待匹配目录' : '当前无待处理任务'
 })
 
 const displayedLogs = computed(() => {
@@ -477,9 +474,9 @@ const scrapePercent = computed(() => {
 })
 
 const scrapeBadgeLabel = computed(() => {
-  if (scrapeStatus.status === 'running') return '运行中'
+  if (scrapeStatus.status === 'running') return '处理中'
   if (scrapeStatus.status === 'paused') return '已暂停'
-  if (scrapeStatus.can_resume_auto) return '已中止'
+  if (scrapeStatus.can_resume_auto) return '已取消'
   return '空闲'
 })
 
@@ -603,9 +600,9 @@ async function handleResumeScrape() {
 async function handleCancelScrape() {
   if (busyScrapeAction.value) return
   const ok = await confirmModal({
-    title: '取消刮削任务',
-    message: '取消后会保留已完成的结果，当前批次不再处理剩余目录。',
-    confirmText: '取消刮削',
+    title: '取消匹配任务',
+    message: '取消后会保留已匹配的结果，当前批次不再处理剩余待匹配目录。',
+    confirmText: '取消任务',
     danger: true
   })
   if (!ok) return
@@ -655,8 +652,8 @@ async function handleRetryFailed() {
 async function handleBackfill() {
   if (backfilling.value) return
   const ok = await confirmModal({
-    title: '补齐 TMDB 扩展信息',
-    message: '要为本地已刮削且未锁定的影视补齐语言、投票数、时长等扩展信息吗？任务会分批请求 TMDB，可在关闭全库自动刮削时执行。',
+    title: '补齐作品详情',
+    message: '为已匹配且未锁定的作品补齐语言、评分人数、时长与播出平台等信息。任务会分批请求 TMDB。',
     confirmText: '开始补齐'
   })
   if (!ok) return
@@ -702,9 +699,9 @@ async function handleFullReparse() {
 async function handleCleanupOrphan() {
   if (cleaningOrphan.value) return
   const ok = await confirmModal({
-    title: '删除孤立作品',
-    message: '将永久删除没有目录、缓存或播放记录引用的作品。此操作无法撤销。',
-    confirmText: '删除孤立作品',
+    title: '清理无效作品',
+    message: '将永久删除没有关联目录、缓存或播放记录的空作品，无法撤销。',
+    confirmText: '确认清理',
     danger: true
   })
   if (!ok) return
@@ -735,11 +732,11 @@ function syncStatusText(status) {
 }
 
 function scrapeHistoryLabel(status) {
-  if (status === 'running') return '进行中'
+  if (status === 'running') return '处理中'
   if (status === 'paused') return '已暂停'
   if (status === 'completed') return '已完成'
   if (status === 'cancelled') return '已取消'
-  if (status === 'failed') return '刮削失败'
+  if (status === 'failed') return '处理失败'
   return '未知状态'
 }
 

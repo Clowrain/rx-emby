@@ -43,14 +43,14 @@ const SOURCE_AND_FALLBACK_KEYS = [
 ]
 
 const sections = [
-  { key: 'directories', label: '资源透视', icon: FolderTree },
-  { key: 'funnel', label: '漏斗与网盘目录', icon: Layers },
+  { key: 'directories', label: '来源目录', icon: FolderTree },
+  { key: 'funnel', label: '自动匹配与未归类目录', icon: Layers },
   { key: 'rules', label: '识别词与过滤', icon: SlidersHorizontal },
-  { key: 'fallback', label: '同步与刮削设置', icon: Sparkles },
-  { key: 'sandbox', label: '沙盒与预演', icon: FlaskConical }
+  { key: 'fallback', label: '同步与匹配设置', icon: Sparkles },
+  { key: 'sandbox', label: '识别测试与预览', icon: FlaskConical }
 ]
 
-const activeSection = ref('directories')
+const activeSection = ref('funnel')
 const currentMeta = computed(
   () => sections.find(s => s.key === activeSection.value) || sections[0]
 )
@@ -94,7 +94,7 @@ const currentMeta = computed(
       key="rules"
       :keys="RULE_KEYS"
       title="识别词与路径过滤"
-      description="默认按 # 右侧的物理播放路径识别。保存识别词和过滤规则后，可在「沙盒与预演」查看对已有目录的影响。"
+      description="默认按视频所在的目录和文件名识别。保存规则后，可在「识别测试与预览」查看对已有目录的影响。"
       :icon="currentMeta.icon"
       @saved="$emit('saved')"
     />
@@ -103,8 +103,8 @@ const currentMeta = computed(
       v-else-if="activeSection === 'fallback'"
       key="fallback"
       :keys="SOURCE_AND_FALLBACK_KEYS"
-      title="同步与刮削设置"
-      description="设置索引源、同步周期、后备数据源和 LLM 处理规则。未命中的目录可转入网盘目录或保留待处理。"
+      title="同步与匹配设置"
+      description="设置媒体来源、同步周期和匹配选项。匹配不到的内容可按原目录浏览，也可保留在待匹配目录。"
       :icon="currentMeta.icon"
       @saved="$emit('saved')"
     />

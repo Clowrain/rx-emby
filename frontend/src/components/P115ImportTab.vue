@@ -141,7 +141,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="space-y-5">
+  <section aria-label="115 导入" class="space-y-5">
     <P115StatusBar
       :status="status"
       :loading="statusLoading"

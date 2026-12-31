@@ -49,21 +49,21 @@ const sections = [
     icon: Link2,
     title: '小雅 / AList 网关',
     prefix: 'alist.',
-    desc: '配置内网小雅或 AList 服务地址、自动登录凭据以及 302 网盘直链内存缓存有效期。'
+    desc: '设置小雅或 AList 服务地址、登录凭据以及网盘直链缓存时长。'
   },
   {
     key: 'tmdb',
     icon: Crosshair,
     title: 'TMDB 与网络代理',
     prefix: 'tmdb.',
-    desc: '配置 TMDB API 密钥、HTTP/SOCKS5 代理、自定义镜像域名与令牌桶限流速率。'
+    desc: '设置 TMDB API 密钥、网络代理、镜像地址与请求频率上限。'
   },
   {
     key: 'migration',
     icon: FileJson,
     title: '数据备份与迁移',
     prefix: '',
-    desc: '导出或导入全库已刮削元数据、用户播放进度与历史绑定快照，实现大版本零 API 无损迁移。'
+    desc: '导出或导入已匹配作品信息、播放进度与手动绑定记录，换机或升级时无需重新匹配。'
   }
 ]
 

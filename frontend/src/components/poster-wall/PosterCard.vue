@@ -1,6 +1,7 @@
 <script setup>
-import { Film, Layers, Star, Link2, Sparkles, Eye, EyeOff } from 'lucide-vue-next'
+import { Film, Star, Link2, Sparkles, Eye, EyeOff } from 'lucide-vue-next'
 import { embyImageUrl } from '../../api/admin'
+import { mediaSourceLabel } from './mediaSourceLabel'
 
 defineProps({
   item: { type: Object, required: true },
@@ -13,17 +14,14 @@ function displayTitle(item) {
   return item.title || `作品 #${item.id}`
 }
 
-function statusBadgeText(item) {
-  return item.is_locked ? '已锁定' : '已入库'
-}
 </script>
 
 <template>
   <article class="rx-card rx-card-interactive overflow-hidden flex flex-col justify-between group">
-    <!-- 海报主体与标题信息区 -->
     <button
       type="button"
       @click="emit('open-detail', item.id)"
+      :aria-label="`查看《${displayTitle(item)}》和片源`"
       class="cursor-pointer text-left w-full block focus-visible:outline-offset-[-2px]"
     >
       <div class="aspect-[2/3] bg-slate-950 relative overflow-hidden flex items-center justify-center rx-on-dark">
@@ -42,37 +40,19 @@ function statusBadgeText(item) {
           <div class="text-xs text-slate-300 line-clamp-2 break-all">{{ displayTitle(item) }}</div>
         </div>
 
-        <!-- 顶部磨砂标签 -->
+        <!-- 作品状态与分类 -->
         <div class="absolute inset-x-2 top-2 flex items-center justify-between gap-1.5 pointer-events-none">
           <div class="flex items-center gap-1 min-w-0">
             <span
-              class="px-2 py-0.5 text-[10px] font-bold rounded-md backdrop-blur-md shadow whitespace-nowrap shrink-0 border"
-              :class="
-                item.is_locked
-                  ? 'bg-amber-950/85 text-amber-300 border-amber-500/45'
-                  : 'bg-slate-900/80 text-slate-100 border-white/25'
-              "
+              v-if="item.is_locked"
+              class="px-2 py-0.5 text-[10px] font-semibold rounded-md bg-amber-950/90 text-amber-200 border border-amber-500/45 whitespace-nowrap"
             >
-              {{ statusBadgeText(item) }}
-            </span>
-            <span
-              v-if="item.folder_count > 1"
-              class="px-1.5 py-0.5 text-[10px] font-semibold font-mono rounded-md bg-slate-900/80 text-slate-100 border border-white/25 backdrop-blur-md whitespace-nowrap tabular-nums shrink-0"
-            >
-              ×{{ item.folder_count }} 目录
+              已锁定
             </span>
           </div>
 
           <span class="px-2 py-0.5 text-[10px] font-semibold rounded-md bg-slate-950/80 text-slate-100 backdrop-blur-md border border-white/20 whitespace-nowrap shrink-0">
             {{ item.category }}
-          </span>
-        </div>
-
-        <!-- Hover 遮罩 -->
-        <div class="absolute inset-0 bg-slate-950/45 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center pointer-events-none">
-          <span class="px-3 py-1.5 rounded-full bg-slate-950/90 border border-white/25 text-[11px] font-semibold text-white shadow-lg flex items-center gap-1.5">
-            <Layers class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>查看源明细</span>
           </span>
         </div>
 
@@ -89,7 +69,7 @@ function statusBadgeText(item) {
             {{ item.year || '年份未知' }}
           </span>
           <span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded-md bg-slate-950/80 text-slate-100 border border-white/20 whitespace-nowrap">
-            {{ item.episode_count }} 源
+            {{ item.episode_count }} 个文件
           </span>
         </div>
       </div>
@@ -103,8 +83,8 @@ function statusBadgeText(item) {
             {{ item.year }}
           </span>
         </div>
-        <div class="single-line-reveal text-[11px] rx-ink-3 font-mono">
-          <span>{{ item.media_type === 'movie' ? '电影' : '剧集' }} · {{ item.folder_count || 1 }} 个物理目录</span>
+        <div v-if="mediaSourceLabel(item.source_provider)" class="text-xs rx-ink-2">
+          {{ mediaSourceLabel(item.source_provider) }}
         </div>
       </div>
     </button>
@@ -130,7 +110,7 @@ function statusBadgeText(item) {
                     ? '本地作品'
                     : item.is_locked
                       ? '手动维护'
-                      : '绑定元数据'
+                      : '匹配作品资料'
           }}
         </span>
       </button>
@@ -139,12 +119,13 @@ function statusBadgeText(item) {
         <button
           type="button"
           @click="emit('scrape', item)"
-          :disabled="scraping"
-          :aria-label="`重新刮削 ${displayTitle(item)}`"
+          disabled
+          title="当前版本暂不支持从外部来源获取作品资料"
+          :aria-label="`更新作品资料 ${displayTitle(item)}`"
           class="rx-btn rx-btn-soft min-h-[36px] lg:min-h-0 lg:h-7 px-2.5 py-0 text-[11px] shrink-0"
         >
           <Sparkles class="w-3 h-3 shrink-0" :class="{ 'animate-spin': scraping }" aria-hidden="true" />
-          <span>{{ scraping ? '刮削中' : '刮削' }}</span>
+          <span>{{ scraping ? '更新中' : '更新资料' }}</span>
         </button>
 
         <button

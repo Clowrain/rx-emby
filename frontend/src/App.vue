@@ -67,55 +67,55 @@ const posterInitialVlibId = ref(null)
 const tabMetas = {
   overview: {
     title: '数据总览',
-    subtitle: '实时查看媒体库规模、TMDB 元数据刮削进度、当前播放会话与缓存占用'
+    subtitle: '查看总作品、片源数、目录进度与当前播放状态'
   },
   poster: {
-    title: '媒体库海报墙',
-    subtitle: '浏览海报墙、查看多版本片源、手动修正 TMDB 匹配或屏蔽指定条目'
+    title: '海报墙',
+    subtitle: '浏览已入库作品、查看片源版本、修正片名匹配或屏蔽条目'
   },
   vlib: {
-    title: '智能视图',
-    subtitle: '按评分、地区、平台或流派组合规则，在 VidHub / Infuse 客户端首页生成专属分类栏目'
+    title: '自定义栏目',
+    subtitle: '按评分、地区、平台或类型组合条件，在客户端首页生成专属栏目'
   },
   covers: {
-    title: '基础库封面',
-    subtitle: '自定义电影、电视剧、动漫、纪录片与综艺的 16:9 客户端首页封面'
+    title: '库封面',
+    subtitle: '自定义电影、电视剧、动漫、纪录片与综艺的客户端首页封面'
   },
   sessions: {
     title: '实时会话',
-    subtitle: '监控当前活跃播放流、播放进度心跳与下一集直链预热状态'
+    subtitle: '查看正在播放的设备、播放进度与下一集直链预热状态'
   },
   users: {
     title: '用户与设备',
-    subtitle: '管理家庭成员账号与分类访问权限，管理客户端已登录设备令牌'
+    subtitle: '管理家庭成员账号、分类访问权限与已登录客户端设备'
   },
   tasks: {
-    title: '任务中心',
-    subtitle: '执行增量同步、全量原地重解析与增量刮削，实时跟踪后台任务进度与日志'
+    title: '小雅同步',
+    subtitle: '同步小雅索引（strm.txt）、重解析片名与跟踪待匹配目录进度'
   },
   p115: {
     title: '115 导入',
-    subtitle: '批量提交 115 分享、磁力或 ED2K 链接，管理直挂分享与观察期删源任务'
+    subtitle: '提交 115 分享、磁力或 ED2K 链接，管理直挂分享与观察期删源任务'
   },
   discovery: {
-    title: '资源发现与订阅',
-    subtitle: '聚合搜索 115、磁力与 ED2K 资源，管理追剧订阅与 Telegram 频道自动入库规则'
+    title: '发现与订阅',
+    subtitle: '搜索 115、磁力与 ED2K 资源，管理追剧订阅与频道自动入库规则'
   },
   sync: {
-    title: '识别与过滤',
-    subtitle: '逐级浏览网盘目录并一键排除、维护 MoviePilot 识别词，支持实时沙盒与变更预演'
+    title: '识别与未归类目录',
+    subtitle: '排除不需要的目录、维护自定义识别词，并处理未归类目录'
   },
   cache: {
     title: '图片缓存',
-    subtitle: '监控本地磁盘图片缓存水位，一键清理过期缓存并配置空间配额上限'
+    subtitle: '查看本地海报缓存占用、清理过期图片并设置空间上限'
   },
   resources: {
-    title: '资源监控与审计',
-    subtitle: '实时观测应用与数据库 CPU、内存、磁盘水位，按日归档峰值场景与日常均值'
+    title: '资源监控',
+    subtitle: '查看服务进程 CPU、内存、内嵌 SQLite 与磁盘占用，按日记录峰值场景'
   },
   config: {
     title: '系统设置',
-    subtitle: '外观主题配色、小雅 / AList 网关、TMDB 密钥与网络代理，以及全库资产数据备份与迁移'
+    subtitle: '配置小雅 / AList 网关、TMDB 密钥与代理，以及数据备份与迁移'
   }
 }
 
@@ -144,7 +144,7 @@ const navGroups = computed(() => [
       },
       {
         key: 'vlib',
-        label: '智能视图',
+        label: '自定义栏目',
         icon: Sparkles,
         badge: overview.value?.system?.vlib_count ?? null
       },
@@ -152,12 +152,12 @@ const navGroups = computed(() => [
     ]
   },
   {
-    title: '入库与识别',
+    title: '资源接入',
     items: [
-      { key: 'tasks', label: '任务中心', icon: ListTodo },
+      { key: 'tasks', label: '小雅同步', icon: ListTodo },
       { key: 'p115', label: '115 导入', icon: CloudDownload },
       { key: 'discovery', label: '发现与订阅', icon: Compass },
-      { key: 'sync', label: '识别与过滤', icon: SlidersHorizontal }
+      { key: 'sync', label: '识别与未归类目录', icon: SlidersHorizontal }
     ]
   },
   {
@@ -252,7 +252,7 @@ async function verifySession() {
     } else {
       clearAdminToken()
       currentUser.value = null
-      authNotice.value = '无权访问：仅系统管理员权限角色可登录管理后台'
+      authNotice.value = '仅管理员账号可登录管理后台'
     }
   } catch (err) {
     clearAdminToken()
@@ -382,7 +382,7 @@ onUnmounted(() => {
         >
           <span class="flex items-center gap-2.5 truncate">
             <Search class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span class="truncate">全局直达：搜索影视条目、功能页面…</span>
+            <span class="truncate">搜索作品名称或切换页面…</span>
           </span>
           <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[var(--rx-surface-solid)] border border-[var(--rx-border)] rx-ink-3 shrink-0">
             ⌘K
@@ -503,7 +503,7 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs font-mono tabular-nums rx-ink-3 min-w-0">
             <span class="inline-flex items-center gap-2 rx-ink font-sans font-semibold">
               <span class="rx-pulse-dot" aria-hidden="true"></span>
-              <span>302 直链转发引擎</span>
+              <span>直链播放服务</span>
               <span class="rx-badge rx-badge-live text-[10px] py-0 px-1.5 font-mono">
                 运行中
               </span>
@@ -528,7 +528,7 @@ onUnmounted(() => {
             <span class="opacity-40" aria-hidden="true">·</span>
 
             <span class="rx-ink-2 font-sans">
-              {{ overview?.system?.auto_background_scraper ? '自动刮削' : '按需刮削' }}
+              {{ overview?.system?.auto_background_scraper ? '自动匹配海报' : '手动匹配海报' }}
             </span>
           </div>
 

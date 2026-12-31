@@ -12,7 +12,7 @@ const emit = defineEmits(['switch-tab', 'open-menu'])
 const shortcuts = [
   { key: 'overview', label: '总览', icon: LayoutDashboard },
   { key: 'poster', label: '海报', icon: Film },
-  { key: 'tasks', label: '任务', icon: ListTodo },
+  { key: 'tasks', label: '同步', icon: ListTodo },
   { key: 'sync', label: '识别', icon: SlidersHorizontal }
 ]
 

@@ -1,10 +1,10 @@
 <script>
 const stagingStates = {
-  pending: { label: '待刮削', tone: 'bg-sky-950 text-sky-300 border-sky-500/40' },
-  pending_classify: { label: '待定性', tone: 'bg-indigo-950 text-indigo-200 border-indigo-500/40' },
+  pending: { label: '待匹配', tone: 'bg-sky-950 text-sky-300 border-sky-500/40' },
+  pending_classify: { label: '类型待确认', tone: 'bg-indigo-950 text-indigo-200 border-indigo-500/40' },
   conflict: { label: '校验存疑', tone: 'bg-amber-950 text-amber-300 border-amber-500/40' },
-  failed: { label: '刮削失败', tone: 'bg-rose-950 text-rose-300 border-rose-500/40' },
-  no_match: { label: '未命中', tone: 'bg-orange-950 text-orange-300 border-orange-500/40' },
+  failed: { label: '匹配失败', tone: 'bg-rose-950 text-rose-300 border-rose-500/40' },
+  no_match: { label: '未匹配', tone: 'bg-orange-950 text-orange-300 border-orange-500/40' },
   paused: { label: '已暂停', tone: 'bg-slate-800 text-slate-300 border-slate-600' },
   verified: { label: '已校验', tone: 'bg-emerald-950 text-emerald-300 border-emerald-500/40' },
   local_verified: { label: '本地已确认', tone: 'bg-teal-950 text-teal-300 border-teal-500/40' }
@@ -21,19 +21,19 @@ export function folderTypeLabel(folder) {
 }
 
 export function quickPublishReason(folder) {
-  if (folder?.scrape_state === 'pending_classify' || (!folder?.work_id && folder?.parse_reason === '目录形态待定性')) {
-    return '请先完成目录定性，或手动绑定 TMDB'
+  if (folder?.scrape_state === 'pending_classify' || (!folder?.work_id && folder?.parse_reason === '目录形态类型待确认')) {
+    return '请先确认目录类型'
   }
   return ''
 }
 
 export function episodeNotice(folder) {
   if (folder.scrape_state === 'local_verified' && folder.is_browse_folder) {
-    return { label: '集号未定 · 已归入网盘目录', text: '按原文件名顺序逐文件展示。' }
+    return { label: '集号待确认 · 按原目录浏览', text: '按原文件名顺序逐文件展示。' }
   }
   return {
     label: '集号未定 · 按文件名展示',
-    text: '作品可正常刮削入海报墙，客户端展开分集时按原文件名逐条展示，不合并冲突集号。'
+    text: '作品可以加入海报墙。客户端会按原文件名逐条显示分集。'
   }
 }
 </script>
@@ -49,7 +49,7 @@ export function episodeNotice(folder) {
         class="rx-drawer w-full max-w-2xl sm:border-l h-full flex flex-col overscroll-contain"
         role="dialog"
         aria-modal="true"
-        aria-label="目录刮削与校验排查"
+        aria-label="待匹配目录详情"
       >
         <div class="px-4 sm:px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-3.5 sm:py-4 border-b border-slate-800 flex items-start justify-between gap-3">
           <div class="min-w-0">
@@ -76,7 +76,7 @@ export function episodeNotice(folder) {
             type="button"
             @click="emit('close')"
             class="cursor-pointer w-10 h-10 sm:w-8 sm:h-8 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-300 flex items-center justify-center shrink-0"
-            aria-label="关闭排查抽屉"
+            aria-label="关闭目录详情"
           >
             <X class="w-4 h-4" />
           </button>
@@ -132,7 +132,7 @@ export function episodeNotice(folder) {
               还需判断该目录属于同一部剧、电影合集还是非影视内容。
             </p>
             <p v-else class="leading-relaxed [overflow-wrap:anywhere]">
-              {{ folder.conflict_reason || '未记录具体原因。可选择「立即重新刮削」获取最新结果。' }}
+              {{ folder.conflict_reason || '没有记录原因。可先查看目录中的文件。' }}
             </p>
             <p
               v-if="!publishReason && hasS0MultiFiles && folder.hint_tmdb_id && folder.media_type !== 'movie'"
@@ -312,8 +312,8 @@ export function episodeNotice(folder) {
             v-if="folder.hint_tmdb_id"
             type="button"
             @click="emit('accept-hint', folder)"
-            :disabled="busy || !!publishReason"
-            :title="publishReason"
+            disabled
+            title="当前版本暂不支持绑定 TMDB 条目"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <CheckCircle2 class="w-3.5 h-3.5" aria-hidden="true" />
@@ -324,8 +324,8 @@ export function episodeNotice(folder) {
             v-if="folder.hint_tmdb_id && folder.media_type !== 'movie'"
             type="button"
             @click="emit('accept-hint-movie', folder)"
-            :disabled="busy || !!publishReason"
-            :title="publishReason"
+            disabled
+            title="当前版本暂不支持绑定 TMDB 条目"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Film class="w-3.5 h-3.5" aria-hidden="true" />
@@ -335,11 +335,12 @@ export function episodeNotice(folder) {
           <button
             type="button"
             @click="emit('scrape', folder)"
-            :disabled="busy"
+            disabled
+            title="当前版本暂不支持从外部来源匹配作品"
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Sparkles class="w-3.5 h-3.5" :class="{ 'animate-spin': busy }" aria-hidden="true" />
-            <span>{{ folder.scrape_state === 'pending_classify' ? '重新触发定性' : '立即重新刮削' }}</span>
+            <span>{{ folder.scrape_state === 'pending_classify' ? '重新识别类型' : '重新匹配' }}</span>
           </button>
 
           <button
@@ -350,7 +351,7 @@ export function episodeNotice(folder) {
             class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Send class="w-3.5 h-3.5" aria-hidden="true" />
-            <span>无 TMDB 发布</span>
+            <span>按识别结果添加</span>
           </button>
         </div>
       </aside>
@@ -418,7 +419,7 @@ const stateTabs = computed(() => {
   const total = Object.values(counts).reduce((sum, v) => sum + Number(v || 0), 0)
   return [
     { key: 'all', label: '全部', icon: Layers, badge: total || null },
-    { key: 'pending', label: '待刮削及待定性', icon: Clock, badge: counts.pending ?? null },
+    { key: 'pending', label: '等待匹配或确认类型', icon: Clock, badge: counts.pending ?? null },
     { key: 'conflict', label: stagingState('conflict').label, icon: ShieldAlert, badge: counts.conflict ?? null },
     { key: 'failed', label: stagingState('failed').label, icon: AlertTriangle, badge: counts.failed ?? null },
     { key: 'no_match', label: stagingState('no_match').label, icon: XCircle, badge: counts.no_match ?? null }

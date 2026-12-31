@@ -72,7 +72,7 @@ const categoryTabs = [
 ]
 
 const stagingStateTabs = [
-  { key: 'pending', label: '待刮削及待定性', icon: Clock, isIgnored: 'false', state: 'pending' },
+  { key: 'pending', label: '等待匹配或确认类型', icon: Clock, isIgnored: 'false', state: 'pending' },
   { key: 'paused', label: stagingState('paused').label, icon: PauseCircle, isIgnored: 'false', state: 'paused' },
   { key: 'conflict', label: stagingState('conflict').label, icon: ShieldAlert, isIgnored: 'false', state: 'conflict' },
   { key: 'failed', label: stagingState('failed').label, icon: AlertTriangle, isIgnored: 'false', state: 'failed' },
@@ -316,7 +316,7 @@ async function handleScrapeWork(item) {
   scrapingId.value = item.id
   try {
     await adminApi.scrapeOne(item.id)
-    toast.success(`《${displayTitle(item)}》分集元数据刷新成功`)
+    toast.success(`《${displayTitle(item)}》分集信息刷新成功`)
     await loadData({ silent: true })
   } catch (err) {
     toast.error('刷新失败：' + err.message)
@@ -349,7 +349,7 @@ async function handleScrapeStagingFolder(folder) {
     }
     await loadData({ silent: true })
   } catch (err) {
-    toast.error('刮削失败：' + err.message)
+    toast.error('匹配失败：' + err.message)
   } finally {
     scrapingId.value = null
   }
@@ -396,7 +396,7 @@ async function handleBatchConvertLocal(folderIds) {
     inspectDrawer.folder = null
     await loadData({ silent: true })
   } catch (err) {
-    toast.error('批量转本地失败：' + err.message)
+    toast.error('批量添加为本地作品失败：' + err.message)
   }
 }
 
@@ -469,7 +469,7 @@ async function handleBatchPauseCurrentPage(paused) {
 
 async function handleBatchScrapeCurrentPage() {
   const ids = stagingFolders.value.filter(f => !f.is_ignored).map(f => f.id)
-  if (ids.length === 0) return toast.warn('当前页没有可刮削目录')
+  if (ids.length === 0) return toast.warn('当前页没有可匹配的目录')
   try {
     const res = await adminApi.batchScrapeStagingFolders(ids)
     if (!res.queued) return toast.warn(res.message)
@@ -570,7 +570,7 @@ async function submitBindTmdb(payload) {
       })
     } else {
       if (source !== 'tmdb') {
-        throw new Error('正式作品换绑暂仅支持 TMDB；豆瓣 / Bangumi 请先解绑并移回待处理目录')
+        throw new Error('正式作品换绑暂仅支持 TMDB；豆瓣 / Bangumi 请先解绑并移回待匹配目录')
       }
       const tmdbId = parseInt(externalId, 10)
       if (!tmdbId) throw new Error('TMDB ID 必须为数字')
@@ -579,7 +579,7 @@ async function submitBindTmdb(payload) {
         media_type: payload.media_type || null
       })
     }
-    toast.success(res?.message || '已绑定并完成刮削')
+    toast.success(res?.message || '已更新作品资料')
     bindModal.visible = false
     await loadData({ silent: true })
   } catch (err) {
@@ -675,7 +675,7 @@ onMounted(() => {
           "
         >
           <FolderGit2 class="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span class="truncate">待处理目录</span>
+          <span class="truncate">待匹配目录</span>
         </button>
       </div>
     </div>
@@ -777,7 +777,7 @@ onMounted(() => {
         </button>
       </div>
 
-      <!-- 第二行：Staging 子状态筛选 / 排序 / 分页 -->
+      <!-- 待匹配目录筛选、排序与分页 -->
       <div class="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-800/70">
         <div v-if="filters.viewMode === 'staging'" class="flex flex-wrap items-center gap-2">
           <button
@@ -806,10 +806,12 @@ onMounted(() => {
           <button
             type="button"
             @click="handleBatchScrapeCurrentPage"
-            class="cursor-pointer ml-1 px-3 py-1 rounded-lg text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/30 transition-colors flex items-center gap-1.5"
+            disabled
+            title="当前版本暂不支持从外部来源获取作品资料"
+            class="cursor-not-allowed opacity-50 ml-1 px-3 py-1 rounded-lg text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/30 transition-colors flex items-center gap-1.5"
           >
             <Sparkles class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>批量刮削当前页</span>
+            <span>匹配本页目录</span>
           </button>
 
           <button
@@ -824,12 +826,12 @@ onMounted(() => {
           <button
             type="button"
             :disabled="stagingSelection.length === 0"
-            title="待定性或集号未定的目录不能批量转为本地作品"
+            title="类型待确认或集号未定的目录不能批量转为本地作品"
             @click="handleBatchConvertLocal(stagingSelection)"
             class="cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed px-3 py-1 rounded-lg text-xs font-medium bg-emerald-600/15 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 transition-colors flex items-center gap-1.5"
           >
             <Inbox class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>批量转本地 ({{ stagingSelection.length }})</span>
+            <span>批量添加为本地作品 ({{ stagingSelection.length }})</span>
           </button>
 
           <button
@@ -839,7 +841,7 @@ onMounted(() => {
             class="cursor-pointer px-3 py-1 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-amber-200 border border-slate-700 transition-colors flex items-center gap-1.5"
           >
             <PauseCircle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>本页移入暂停刮削</span>
+            <span>本页移入暂停匹配</span>
           </button>
 
           <button
@@ -849,7 +851,7 @@ onMounted(() => {
             class="cursor-pointer px-3 py-1 rounded-lg text-xs font-medium bg-sky-600/20 hover:bg-sky-600/35 text-sky-200 border border-sky-500/30 transition-colors flex items-center gap-1.5"
           >
             <PlayCircle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>本页恢复待刮削</span>
+            <span>本页恢复待匹配</span>
           </button>
         </div>
         <div v-else class="text-xs text-slate-400">
@@ -1027,7 +1029,7 @@ onMounted(() => {
           <Film class="w-6 h-6" :stroke-width="1.75" aria-hidden="true" />
         </div>
         <div class="text-sm font-medium text-slate-200">未找到已入库的正式作品</div>
-        <div class="text-xs text-slate-400">可在「待处理目录」查看待定性、待刮削或未命中的目录。</div>
+        <div class="text-xs text-slate-400">打开「待匹配目录」查看原因，也可把确认过的内容添加为本地作品。</div>
       </div>
       <div v-else class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
         <PosterCard
@@ -1043,7 +1045,7 @@ onMounted(() => {
       </div>
     </template>
 
-    <!-- 内容区：中间表 (Staging) 目录列表 -->
+    <!-- 内容区：待匹配目录列表 -->
     <template v-else>
       <div v-if="loading" class="space-y-3">
         <div v-for="n in 6" :key="n" class="card rounded-2xl h-24 animate-pulse bg-slate-900/50"></div>
@@ -1098,9 +1100,9 @@ onMounted(() => {
                 <button
                   type="button"
                   @click="handleAcceptHintTmdb(f)"
-                  :disabled="scrapingId === f.id || !!quickPublishReason(f)"
+                  disabled
                   class="cursor-pointer px-2 py-0.5 bg-sky-600/30 hover:bg-sky-600/50 text-sky-200 border-l border-sky-500/30 font-sans font-medium disabled:opacity-50"
-                  :title="quickPublishReason(f) || '直接按该提示 TMDB ID 绑定发布'"
+                  title="当前版本暂不支持绑定 TMDB 条目"
                 >
                   采纳
                 </button>
@@ -1131,7 +1133,7 @@ onMounted(() => {
               {{ f.scrape_state === 'failed' ? '失败原因：' : '识别说明：' }}
               {{
                 f.conflict_reason ||
-                  '未记录具体原因。可选择「立即刮削」获取最新结果。'
+                  '没有记录原因。可先查看目录中的文件。'
               }}
             </div>
           </div>
@@ -1149,11 +1151,12 @@ onMounted(() => {
             <button
               type="button"
               @click="handleScrapeStagingFolder(f)"
-              :disabled="scrapingId === f.id"
+              disabled
+              title="当前版本暂不支持从外部来源匹配作品"
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <Sparkles class="w-3.5 h-3.5" :class="{ 'animate-spin': scrapingId === f.id }" aria-hidden="true" />
-              <span>{{ scrapingId === f.id ? '提交中…' : f.scrape_state === 'pending_classify' ? '重新触发定性' : '立即刮削' }}</span>
+              <span>{{ scrapingId === f.id ? '提交中…' : f.scrape_state === 'pending_classify' ? '重新识别类型' : '重新匹配' }}</span>
             </button>
 
             <button
@@ -1162,7 +1165,7 @@ onMounted(() => {
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/35 text-indigo-300 text-xs font-medium flex items-center gap-1.5"
             >
               <Link2 class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>绑定 TMDB 发布</span>
+              <span>匹配作品资料</span>
             </button>
 
             <button
@@ -1173,7 +1176,7 @@ onMounted(() => {
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <Send class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>无 TMDB 直接发布</span>
+              <span>按识别结果添加</span>
             </button>
 
             <button
@@ -1184,7 +1187,7 @@ onMounted(() => {
               class="cursor-pointer px-3 py-1.5 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/30 border border-emerald-500/35 text-emerald-300 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
             >
               <Inbox class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>转本地作品</span>
+              <span>添加为本地作品</span>
             </button>
 
             <button
@@ -1209,7 +1212,7 @@ onMounted(() => {
             >
               <PlayCircle v-if="f.scrape_state === 'paused'" class="w-3.5 h-3.5" aria-hidden="true" />
               <PauseCircle v-else class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{{ f.scrape_state === 'paused' ? '恢复待刮削' : '暂停刮削' }}</span>
+              <span>{{ f.scrape_state === 'paused' ? '恢复待匹配' : '暂停匹配' }}</span>
             </button>
 
             <button

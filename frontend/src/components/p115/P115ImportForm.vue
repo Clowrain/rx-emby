@@ -3,7 +3,7 @@ import { computed, shallowRef } from 'vue'
 import { CloudDownload, Eraser, Loader2, Info } from 'lucide-vue-next'
 import { p115Api, type P115ImportMode } from '../../api/p115'
 import { useToast } from '../../composables/useToast'
-import { parseImportUrls } from './p115Formatters'
+import { DIRECT_SHARE_NOTE, PERMANENT_SHARE_NOTE, parseImportUrls } from './p115Formatters'
 
 const { configured = true } = defineProps<{
   configured?: boolean
@@ -30,13 +30,13 @@ const modeOptions: ReadonlyArray<{
 }> = [
   {
     value: 'direct_share',
-    title: '直接挂分享（秒入库，不占网盘空间）',
-    description: '直接解析分享目录并写入索引，不转存到个人网盘。'
+    title: '直接使用分享（不占空间）',
+    description: DIRECT_SHARE_NOTE
   },
   {
     value: 'permanent_share_purge',
-    title: '自有永久分享 + 观察期删源（无限空间）',
-    description: '转存或离线下载后生成自有永久分享，核验并在观察期满后删除临时源文件。'
+    title: '永久分享并自动清理源文件',
+    description: PERMANENT_SHARE_NOTE
   }
 ]
 
@@ -82,7 +82,7 @@ async function handleSubmit() {
           <span>批量导入链接</span>
         </h2>
         <p class="text-xs rx-ink-3 mt-0.5">
-          每行一条链接，支持 115 分享链接、磁力链接（magnet:?）和 ED2K（ed2k://）。
+          每行一条链接，磁力和 ED2K 链接请选择永久分享。
         </p>
       </div>
       <span class="rx-badge font-mono tabular-nums">
@@ -95,7 +95,7 @@ async function handleSubmit() {
       class="rounded-xl px-3.5 py-2.5 border border-[var(--rx-warn-border)] bg-[var(--rx-warn-soft)] flex items-center gap-2 text-xs rx-ink-2"
     >
       <Info class="w-4 h-4 rx-warn-text shrink-0" aria-hidden="true" />
-      <span>尚未配置 115 VIP 主号，提交的任务可能无法执行。请先在系统设置中填写 115 凭据。</span>
+      <span>请先在系统设置中连接 115 VIP 账号，导入任务才能执行。</span>
     </div>
 
     <div class="space-y-3">
@@ -113,8 +113,8 @@ async function handleSubmit() {
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-3 items-start">
-        <div class="lg:col-span-2 space-y-2">
-          <span class="block text-xs font-semibold rx-ink-2">入库模式</span>
+        <fieldset class="lg:col-span-2 min-w-0">
+          <legend class="text-xs font-semibold rx-ink-2 mb-2">导入方式</legend>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <label
               v-for="option in modeOptions"
@@ -135,11 +135,11 @@ async function handleSubmit() {
               />
               <span class="space-y-0.5 min-w-0">
                 <span class="block text-xs font-semibold rx-ink">{{ option.title }}</span>
-                <span class="block text-[11px] rx-ink-3 leading-relaxed">{{ option.description }}</span>
+                <span class="block text-xs rx-ink-2 leading-relaxed">{{ option.description }}</span>
               </span>
             </label>
           </div>
-        </div>
+        </fieldset>
 
         <div class="space-y-1.5">
           <label for="p115-receive-code" class="block text-xs font-semibold rx-ink-2">
@@ -161,7 +161,7 @@ async function handleSubmit() {
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+    <div class="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--rx-border)] pt-4">
       <button
         type="button"
         :disabled="submitting || (!rawUrls && !receiveCode)"

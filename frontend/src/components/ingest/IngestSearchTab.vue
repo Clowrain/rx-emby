@@ -4,14 +4,17 @@ import {
   Search,
   Loader2,
   CloudDownload,
-  HardDrive
+  HardDrive,
+  AlertTriangle
 } from 'lucide-vue-next'
 import {
   ingestApi,
   type IngestVaultMode,
+  type SearchProviderError,
   type SearchResultItem
 } from '../../api/ingest'
 import { useToast } from '../../composables/useToast'
+import { DIRECT_SHARE_NOTE, PERMANENT_SHARE_NOTE } from '../p115/p115Formatters'
 import {
   formatSearchResultSize,
   getSearchResultLinkBadge,
@@ -20,7 +23,7 @@ import {
   getSearchResultUrl
 } from './ingestFormatters'
 
-const { providers = [] } = defineProps<{
+const props = defineProps<{
   providers?: readonly string[]
 }>()
 
@@ -32,11 +35,26 @@ const searching = shallowRef(false)
 const searchError = shallowRef('')
 const hasSearched = shallowRef(false)
 const results = shallowRef<readonly SearchResultItem[]>([])
+const providerErrors = shallowRef<readonly SearchProviderError[]>([])
+const lastProvidersCount = shallowRef<number | null>(null)
 const enqueuingKey = shallowRef<string | null>(null)
 
 let searchAbortController: AbortController | null = null
 
+const availableProviders = computed(() => props.providers ?? [])
+const noProvidersConfigured = computed(
+  () => availableProviders.value.length === 0 || lastProvidersCount.value === 0
+)
 const canSearch = computed(() => query.value.trim().length > 0 && !searching.value)
+const emptyResultMessage = computed(() => {
+  if (noProvidersConfigured.value) {
+    return '设置搜索源后再试。'
+  }
+  if (searchError.value || providerErrors.value.length > 0) {
+    return '没有可用结果。可查看上方的失败原因。'
+  }
+  return '没有找到资源。换个片名或搜索源再试。'
+})
 
 async function handleSearch() {
   const trimmed = query.value.trim()
@@ -48,6 +66,8 @@ async function handleSearch() {
 
   searching.value = true
   searchError.value = ''
+  providerErrors.value = []
+  lastProvidersCount.value = null
   hasSearched.value = true
   try {
     const res = await ingestApi.search(
@@ -58,9 +78,14 @@ async function handleSearch() {
       { signal: controller.signal }
     )
     results.value = Array.isArray(res.items) ? res.items : []
+    providerErrors.value = Array.isArray(res.errors) ? res.errors : []
+    lastProvidersCount.value =
+      typeof res.providers_count === 'number' ? res.providers_count : null
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
     results.value = []
+    providerErrors.value = []
+    lastProvidersCount.value = null
     searchError.value = err instanceof Error ? err.message : String(err)
   } finally {
     if (searchAbortController === controller) {
@@ -113,9 +138,9 @@ onUnmounted(() => {
     <!-- 搜索表单 -->
     <form class="rx-card p-5 space-y-3" @submit.prevent="handleSearch">
       <div>
-        <h2 class="text-sm font-bold rx-ink">聚合搜索</h2>
+        <h2 class="text-sm font-bold rx-ink">搜索资源</h2>
         <p class="text-xs rx-ink-3 mt-0.5">
-          按片名检索已接入的搜索源，命中结果可直接提交到 115 入库队列。
+          按片名搜索，将找到的链接导入 115。
         </p>
       </div>
 
@@ -139,7 +164,7 @@ onUnmounted(() => {
             class="rx-input w-full px-3 py-2 text-xs"
           >
             <option value="">全部搜索源</option>
-            <option v-for="p in providers" :key="p" :value="p">
+            <option v-for="p in availableProviders" :key="p" :value="p">
               {{ p }}
             </option>
           </select>
@@ -156,6 +181,22 @@ onUnmounted(() => {
         </button>
       </div>
     </form>
+
+    <div
+      v-if="noProvidersConfigured"
+      role="alert"
+      class="rounded-xl px-4 py-3 border border-[var(--rx-warn-border)] bg-[var(--rx-warn-soft)] flex items-start gap-2.5 text-xs rx-ink-2 leading-relaxed"
+    >
+      <AlertTriangle class="w-4 h-4 rx-warn-text shrink-0 mt-0.5" aria-hidden="true" />
+      <p class="min-w-0 break-words">
+        尚未设置搜索源。配置搜索服务后重启，再回来搜索。
+      </p>
+    </div>
+
+    <div v-if="results.length > 0 && !searching" id="search-import-notes" class="rx-well px-4 py-3 text-xs rx-ink-2 space-y-1">
+      <p>{{ DIRECT_SHARE_NOTE }} 磁力和 ED2K 链接请选择永久分享。</p>
+      <p>{{ PERMANENT_SHARE_NOTE }}</p>
+    </div>
 
     <!-- 搜索结果表格 -->
     <div class="rx-card overflow-hidden">
@@ -174,6 +215,27 @@ onUnmounted(() => {
         搜索失败：{{ searchError }}
       </div>
 
+      <div
+        v-if="providerErrors.length > 0"
+        role="alert"
+        class="mx-5 mt-4 rounded-xl px-4 py-3 border border-[var(--rx-danger-border)] bg-[var(--rx-danger-soft)] text-xs space-y-1.5"
+      >
+        <div class="flex items-center gap-1.5 font-semibold rx-danger-text">
+          <AlertTriangle class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>搜索源请求失败（{{ providerErrors.length }}）</span>
+        </div>
+        <ul class="space-y-1 pl-5 list-disc rx-ink-2">
+          <li
+            v-for="(err, idx) in providerErrors"
+            :key="`${err.provider}#${idx}`"
+            class="break-words"
+          >
+            <span class="font-mono font-semibold rx-ink">{{ err.provider || '未知搜索源' }}</span>：
+            <span class="rx-danger-text">{{ err.message || '未知错误' }}</span>
+          </li>
+        </ul>
+      </div>
+
       <div tabindex="0" role="region" aria-label="聚合搜索结果列表" class="overflow-x-auto">
         <table class="w-full text-left border-collapse">
           <thead class="bg-[var(--rx-surface-well)] text-xs rx-ink-3 border-b border-[var(--rx-border)]">
@@ -183,7 +245,7 @@ onUnmounted(() => {
               <th scope="col" class="px-3 py-3 font-semibold whitespace-nowrap">链接类型</th>
               <th scope="col" class="px-3 py-3 font-semibold whitespace-nowrap">大小</th>
               <th scope="col" class="px-3 py-3 font-semibold whitespace-nowrap">发布时间</th>
-              <th scope="col" class="px-4 py-3 font-semibold whitespace-nowrap text-right">直达入库</th>
+              <th scope="col" class="px-4 py-3 font-semibold whitespace-nowrap text-right">导入方式</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-[var(--rx-border)] text-xs">
@@ -197,12 +259,12 @@ onUnmounted(() => {
             </tr>
             <tr v-else-if="!hasSearched">
               <td colspan="6" class="px-5 py-10 text-center rx-ink-3">
-                输入关键词并点击搜索，查看各搜索源返回的可用链接。
+                输入片名，例如「星际穿越」，再点「搜索」。
               </td>
             </tr>
             <tr v-else-if="results.length === 0">
               <td colspan="6" class="px-5 py-10 text-center rx-ink-3">
-                没有找到匹配结果，可以换个关键词或切换搜索源重试。
+                {{ emptyResultMessage }}
               </td>
             </tr>
 
@@ -247,7 +309,8 @@ onUnmounted(() => {
                   <button
                     type="button"
                     :disabled="enqueuingKey !== null || !getSearchResultUrl(item)"
-                    class="rx-btn rx-btn-soft px-2.5 py-1 text-[11px]"
+                    aria-describedby="search-import-notes"
+                    class="rx-btn rx-btn-primary px-2.5 py-1 text-[11px]"
                     @click="handleEnqueue(item, idx, 'direct_share')"
                   >
                     <Loader2
@@ -256,13 +319,14 @@ onUnmounted(() => {
                       aria-hidden="true"
                     />
                     <CloudDownload v-else class="w-3 h-3" aria-hidden="true" />
-                    <span>挂分享入库</span>
+                    <span>直接使用分享</span>
                   </button>
 
                   <button
                     type="button"
                     :disabled="enqueuingKey !== null || !getSearchResultUrl(item)"
-                    class="rx-btn rx-btn-primary px-2.5 py-1 text-[11px]"
+                    aria-describedby="search-import-notes"
+                    class="rx-btn px-2.5 py-1 text-[11px]"
                     @click="handleEnqueue(item, idx, 'permanent_share_purge')"
                   >
                     <Loader2
@@ -271,7 +335,7 @@ onUnmounted(() => {
                       aria-hidden="true"
                     />
                     <HardDrive v-else class="w-3 h-3" aria-hidden="true" />
-                    <span>无限空间入库</span>
+                    <span>永久分享</span>
                   </button>
                 </div>
               </td>

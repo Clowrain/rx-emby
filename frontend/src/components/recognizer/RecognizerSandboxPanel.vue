@@ -58,11 +58,11 @@ const dryCards = computed(() => {
   const r = dryReport.value
   if (!r) return []
   return [
-    { key: 'total_lines', label: '索引总行数', value: r.total_lines, tone: 'text-slate-100' },
+    { key: 'total_lines', label: '文件记录数', value: r.total_lines, tone: 'text-slate-100' },
     { key: 'excluded', label: '规则排除', value: r.excluded, tone: 'text-slate-400' },
     { key: 'corrected', label: '季集修正', value: r.corrected, tone: 'text-amber-300' },
     { key: 'local_relinks', label: '复用本地作品', value: r.local_relinks, tone: 'text-indigo-300' },
-    { key: 'needs_scrape', label: '需刮削', value: r.needs_scrape, tone: 'text-emerald-300' }
+    { key: 'needs_scrape', label: '待匹配', value: r.needs_scrape, tone: 'text-emerald-300' }
   ]
 })
 
@@ -72,7 +72,7 @@ function fillSamples() {
 
 async function runSandbox() {
   if (lines.value.length === 0) {
-    toast.warn('请先粘贴至少一行 strm.txt 内容')
+    toast.warn('请先粘贴至少一条媒体文件记录')
     return
   }
   if (lines.value.length > 5000) {
@@ -90,7 +90,7 @@ async function runSandbox() {
     }
   } catch (err) {
     errorMessage.value = err.message
-    toast.error('沙盒测试失败：' + err.message)
+    toast.error('识别测试失败：' + err.message)
   } finally {
     running.value = false
   }
@@ -116,7 +116,7 @@ const actionLabels = {
   verify: '校验作品信息',
   exact: '仅精确匹配',
   classify: '待定目录形态',
-  llm: 'LLM 清洗路径',
+  llm: 'AI 辅助纠偏',
   browse: '归入网盘目录',
   archive: '保留待处理'
 }
@@ -170,7 +170,7 @@ function seasonEpisode(record) {
           </button>
         </div>
         <span class="text-xs text-slate-400">
-          {{ mode === 'sandbox' ? '默认按 # 右侧的物理播放路径识别。沙盒只查询本地库，预判处理方式，不调用 TMDB 或 LLM。' : '按已保存的规则预览全库变化。要应用变更，请到任务中心执行全量重解析。' }}
+          {{ mode === 'sandbox' ? '按视频所在的目录和文件名测试识别，仅查询本地库。' : '按已保存的规则预览全库变化。要应用变更，请到任务中心执行全量重解析。' }}
         </span>
       </div>
 
@@ -212,7 +212,7 @@ function seasonEpisode(record) {
     <div v-if="mode === 'sandbox'" class="grid grid-cols-1 lg:grid-cols-5 gap-4">
       <div class="lg:col-span-2 space-y-2.5">
         <div class="flex items-center justify-between">
-          <label for="sandbox-lines" class="text-xs font-semibold text-slate-200">strm.txt 样本</label>
+          <label for="sandbox-lines" class="text-xs font-semibold text-slate-200">媒体文件列表样本</label>
           <span class="text-[11px] font-mono text-slate-500 tabular-nums">{{ lines.length }} 行</span>
         </div>
         <textarea
@@ -424,7 +424,7 @@ function seasonEpisode(record) {
                   S{{ String(sample.season_number).padStart(2, '0') }}E{{ String(sample.episode_number).padStart(2, '0') }}
                 </span>
                 <span v-if="sample.work_id !== sample.previous_work_id" class="text-indigo-300">
-                  作品 #{{ sample.previous_work_id ?? '无' }} → #{{ sample.work_id ?? '待刮削' }}
+                  作品 #{{ sample.previous_work_id ?? '无' }} → #{{ sample.work_id ?? '待匹配' }}
                 </span>
               </div>
             </div>
@@ -433,14 +433,14 @@ function seasonEpisode(record) {
         <p v-else class="text-xs text-slate-400">本次预演未发现需要变更的条目。</p>
       </div>
 
-      <p v-else-if="dryRunning" role="status" class="text-center text-xs text-slate-400">正在读取索引并对比媒体库…</p>
+      <p v-else-if="dryRunning" role="status" class="text-center text-xs text-slate-400">正在对比文件列表和媒体库…</p>
       <div v-else class="rounded-xl border border-slate-800 bg-slate-950/60 p-10 text-center space-y-2">
         <p class="text-xs text-slate-300">
-          选择「运行全库预演」，查看当前索引按已保存规则重新解析后与媒体库的差异。
+          选择「运行全库预演」，查看按已保存规则重新识别后会有哪些改动。
         </p>
         <p class="text-[11px] text-slate-400 flex items-center justify-center gap-1.5">
           <AlertTriangle class="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-          <span>预演会读取索引，不会修改媒体库。</span>
+          <span>预演仅显示改动预览。</span>
         </p>
       </div>
     </div>

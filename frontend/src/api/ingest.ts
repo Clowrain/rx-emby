@@ -123,8 +123,15 @@ export interface IngestChannelResponse {
   item: ChannelRuleItem
 }
 
+export interface SearchProviderError {
+  provider: string
+  message: string
+}
+
 export interface IngestSearchResponse {
   items: SearchResultItem[]
+  providers_count?: number
+  errors?: SearchProviderError[]
 }
 
 export interface IngestOkResponse {

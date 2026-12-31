@@ -1,25 +1,29 @@
+mod assets_io;
+mod funnel;
 mod ingest;
+mod media;
 mod p115;
+mod recognizer;
+mod staging;
+mod system;
+mod users;
+mod virtual_libraries;
 
 use crate::{adapters::Repositories, ingest::IngestService, sync_runner::SyncRunner};
 use axum::{
-    extract::{ConnectInfo, Query, Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{header, HeaderMap, StatusCode},
-    middleware::Next,
+    middleware::{self, Next},
     response::Response,
     routing::{get, post},
     Json, Router,
 };
-use rx_core::{
-    config::BootstrapFileConfig,
-    models::User,
-    repo::{Page, UserRepo},
-};
+use rx_core::{config::BootstrapFileConfig, models::User, repo::UserRepo};
 use rx_emby_api::{AccountBackend, EmbyApiState, LoginRequest, LoginResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::QueryBuilder;
-use std::{net::SocketAddr, sync::Arc};
+use sqlx::{Sqlite, Transaction};
+use std::{collections::VecDeque, net::SocketAddr, sync::Arc};
 
 type AdminResult<T> = Result<T, (StatusCode, String)>;
 
@@ -29,6 +33,8 @@ struct AdminState {
     sync: Arc<SyncRunner>,
     emby: Arc<EmbyApiState>,
     config: Arc<BootstrapFileConfig>,
+    started_at: chrono::DateTime<chrono::Utc>,
+    resource_samples: Arc<tokio::sync::Mutex<VecDeque<system::Sample>>>,
     ingest: Arc<IngestService>,
 }
 
@@ -44,20 +50,29 @@ pub(crate) fn router(
         sync,
         emby,
         config: Arc::new(config),
+        started_at: chrono::Utc::now(),
+        resource_samples: Arc::default(),
         ingest,
     };
+    let protected = Router::new()
+        .route("/auth/me", get(me))
+        .route("/auth/logout", post(logout))
+        .merge(system::router())
+        .merge(users::router())
+        .merge(media::router())
+        .merge(staging::router())
+        .merge(virtual_libraries::router())
+        .merge(funnel::router())
+        .merge(recognizer::router())
+        .merge(assets_io::router())
+        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+
     Router::new()
         .nest(
             "/api/admin",
-            Router::new()
+            protected
                 .route("/health", get(health))
-                .route("/overview", get(overview))
-                .route("/configs", get(configs))
-                .route("/sync/trigger", post(trigger_sync))
-                .route("/media", get(media))
                 .route("/auth/login", post(login))
-                .route("/auth/me", get(me))
-                .route("/auth/logout", post(logout))
                 .nest("/p115", p115::router(&state))
                 .nest("/ingest", ingest::router(&state)),
         )
@@ -70,132 +85,6 @@ async fn health(State(state): State<AdminState>) -> AdminResult<Json<Value>> {
         .await
         .map_err(internal)?;
     Ok(Json(json!({"status": "ok"})))
-}
-
-async fn overview(State(state): State<AdminState>, headers: HeaderMap) -> AdminResult<Json<Value>> {
-    require_admin(&state, &headers).await?;
-    let (works, files, folders): (i64, i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM media_works), (SELECT count(*) FROM sync_files),
-                (SELECT count(*) FROM sync_folders)",
-    )
-    .fetch_one(state.repos.db.read_pool())
-    .await
-    .map_err(internal)?;
-    Ok(Json(
-        json!({"total_works": works, "total_files": files, "total_folders": folders}),
-    ))
-}
-
-async fn configs(State(state): State<AdminState>, headers: HeaderMap) -> AdminResult<Json<Value>> {
-    require_admin(&state, &headers).await?;
-    let cfg = &state.config;
-    let entries = [
-        ("server.bind_addr", json!(cfg.server.bind_addr), "监听地址"),
-        (
-            "server.server_name",
-            json!(cfg.server.server_name),
-            "服务器名称",
-        ),
-        (
-            "sync.sync_interval_sec",
-            json!(cfg.sync.sync_interval_sec),
-            "同步间隔（秒）",
-        ),
-        (
-            "sync.max_lines_limit",
-            json!(cfg.sync.max_lines_limit),
-            "同步行数上限",
-        ),
-        (
-            "image_cache.cache_dir",
-            json!(cfg.image_cache.cache_dir),
-            "图片缓存目录",
-        ),
-        (
-            "image_cache.max_size_mb",
-            json!(cfg.image_cache.max_size_mb),
-            "图片缓存上限（MiB）",
-        ),
-    ];
-    let configs = entries.map(|(key, value, description)| json!({
-        "config_key": key, "config_value": value.as_str().map_or_else(|| value.to_string(), str::to_owned),
-        "description": description, "value_type": if value.is_number() { "number" } else { "string" },
-        "is_readonly": true,
-    }));
-    Ok(Json(json!({"configs": configs})))
-}
-
-async fn trigger_sync(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-) -> AdminResult<Json<Value>> {
-    require_admin(&state, &headers).await?;
-    state
-        .sync
-        .trigger()
-        .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
-    Ok(Json(json!({"status": "accepted"})))
-}
-
-#[derive(Deserialize)]
-struct MediaQuery {
-    keyword: Option<String>,
-    category: Option<String>,
-    limit: Option<u32>,
-    offset: Option<u32>,
-}
-
-async fn media(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-    Query(query): Query<MediaQuery>,
-) -> AdminResult<Json<Value>> {
-    require_admin(&state, &headers).await?;
-    let page = Page {
-        offset: query.offset.unwrap_or_default(),
-        limit: query.limit.unwrap_or(50).clamp(1, 200),
-    };
-    let mut sql = QueryBuilder::new("SELECT id, title, original_title, media_type, category, year, tmdb_id,
-                                   poster_path, rating, active_file_count, COUNT(*) OVER () AS total FROM media_works WHERE 1");
-    if let Some(category) = query.category.as_deref() {
-        sql.push(" AND category = ").push_bind(category);
-    }
-    if let Some(keyword) = query.keyword.as_deref() {
-        sql.push(" AND (instr(lower(title), lower(")
-            .push_bind(keyword)
-            .push(")) > 0 OR instr(lower(original_title), lower(")
-            .push_bind(keyword)
-            .push(")) > 0 OR tmdb_id = ")
-            .push_bind(keyword.parse::<i32>().ok())
-            .push(")");
-    }
-    sql.push(" ORDER BY id DESC LIMIT ")
-        .push_bind(i64::from(page.limit))
-        .push(" OFFSET ")
-        .push_bind(i64::from(page.offset));
-    let rows = sql
-        .build_query_as::<MediaRow>()
-        .fetch_all(state.repos.db.read_pool())
-        .await
-        .map_err(internal)?;
-    let total = rows.first().map_or(0, |row| row.total);
-    Ok(Json(json!({"items": rows, "total": total})))
-}
-
-#[derive(serde::Serialize, sqlx::FromRow)]
-struct MediaRow {
-    id: i64,
-    title: String,
-    original_title: Option<String>,
-    media_type: String,
-    category: String,
-    year: Option<i32>,
-    tmdb_id: Option<i32>,
-    poster_path: Option<String>,
-    rating: f64,
-    active_file_count: i64,
-    #[serde(skip)]
-    total: i64,
 }
 
 #[derive(Deserialize)]
@@ -238,13 +127,11 @@ async fn login(
     }
 }
 
-async fn me(State(state): State<AdminState>, headers: HeaderMap) -> AdminResult<Json<Value>> {
-    let user = require_admin(&state, &headers).await?;
-    Ok(Json(json!({"user": user_json(&user)})))
+async fn me(axum::Extension(user): axum::Extension<User>) -> Json<Value> {
+    Json(json!({"user": user_json(&user)}))
 }
 
 async fn logout(State(state): State<AdminState>, headers: HeaderMap) -> AdminResult<Json<Value>> {
-    require_admin(&state, &headers).await?;
     let token = bearer(&headers).ok_or_else(unauthorized)?;
     state
         .repos
@@ -258,10 +145,11 @@ async fn logout(State(state): State<AdminState>, headers: HeaderMap) -> AdminRes
 
 async fn authenticate(
     State(state): State<AdminState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> AdminResult<Response> {
-    require_admin(&state, request.headers()).await?;
+    let admin = require_admin(&state, request.headers()).await?;
+    request.extensions_mut().insert(admin);
     Ok(next.run(request).await)
 }
 
@@ -309,4 +197,65 @@ fn unauthorized() -> (StatusCode, String) {
 fn internal(error: impl std::fmt::Debug) -> (StatusCode, String) {
     tracing::error!(?error, "管理接口操作失败");
     (StatusCode::INTERNAL_SERVER_ERROR, "管理接口操作失败".into())
+}
+
+async fn begin_write(state: &AdminState) -> AdminResult<Transaction<'static, Sqlite>> {
+    state
+        .repos
+        .db
+        .write_pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)
+}
+
+fn bad_request(message: impl Into<String>) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+fn ok() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+fn unavailable(message: &str) -> (StatusCode, String) {
+    (StatusCode::NOT_IMPLEMENTED, message.into())
+}
+
+fn decode_json(text: &str) -> AdminResult<Value> {
+    serde_json::from_str(text).map_err(internal)
+}
+
+fn decode_rows(rows: Vec<String>) -> AdminResult<Vec<Value>> {
+    rows.iter().map(|row| decode_json(row)).collect()
+}
+
+async fn read_page(
+    state: &AdminState,
+    mut sql: sqlx::QueryBuilder<'_, Sqlite>,
+    limit: i64,
+    offset: i64,
+) -> AdminResult<(Vec<Value>, i64)> {
+    sql.push(") SELECT item, total FROM page WHERE position = 1 OR (position > ")
+        .push_bind(offset)
+        .push(" AND position - ")
+        .push_bind(offset)
+        .push(" <= ")
+        .push_bind(limit)
+        .push(") ORDER BY position");
+    let rows: Vec<(String, i64)> = sql
+        .build_query_as()
+        .fetch_all(state.repos.db.read_pool())
+        .await
+        .map_err(internal)?;
+    let total = rows.first().map_or(0, |row| row.1);
+    let items = rows
+        .into_iter()
+        .skip(usize::from(offset > 0))
+        .map(|(row, _)| decode_json(&row))
+        .collect::<AdminResult<_>>()?;
+    Ok((items, total))
+}
+
+fn missing_record(message: &str) -> (StatusCode, String) {
+    (StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

@@ -12,7 +12,7 @@
         <div class="flex items-center justify-between gap-2 min-w-0">
           <div class="flex flex-wrap items-center gap-2 min-w-0">
             <h2 id="drawer-media-title" class="text-base sm:text-lg font-bold text-white truncate">
-              {{ media ? `${media.title} ${media.year ? `(${media.year})` : ''}` : '影视详情与多版本源明细' }}
+              {{ media ? `${media.title} ${media.year ? `(${media.year})` : ''}` : '作品与片源详情' }}
             </h2>
             <span
               v-if="media"
@@ -48,7 +48,7 @@
           </div>
           <button
             type="button"
-            aria-label="关闭详情抽屉"
+            aria-label="关闭作品详情"
             @click="$emit('close')"
             class="sm:hidden cursor-pointer bg-slate-800 hover:bg-slate-700 w-10 h-10 rounded-xl text-xs text-slate-300 flex items-center justify-center shrink-0"
           >
@@ -74,7 +74,7 @@
             title="取消 TMDB 关联并转为手动维护（仍保留在海报墙）"
           >
             <Unlink class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>取消刮削</span>
+            <span>取消 TMDB 关联</span>
           </button>
           <button
             type="button"
@@ -87,7 +87,7 @@
           </button>
           <button
             type="button"
-            aria-label="关闭详情抽屉"
+            aria-label="关闭作品详情"
             @click="$emit('close')"
             class="hidden sm:flex cursor-pointer bg-slate-800 hover:bg-slate-700 px-3 py-1.5 rounded-xl text-xs text-slate-300 items-center gap-1 transition-colors"
           >
@@ -170,14 +170,14 @@
             class="bg-slate-950/80 border border-indigo-500/40 rounded-2xl p-4 space-y-3 text-xs"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="font-semibold text-indigo-200">手动维护作品信息（保存后自动锁定，不被后台刮削覆盖）</span>
+              <span class="font-semibold text-indigo-200">手动编辑作品信息（保存后自动锁定）</span>
               <button
                 type="button"
                 @click="handleUnbindTmdb(true)"
                 :disabled="savingMetadata"
                 class="cursor-pointer text-[11px] text-rose-300 hover:underline disabled:opacity-50"
               >
-                退回待刮削中间表
+                退回待匹配目录
               </button>
             </div>
 
@@ -279,7 +279,7 @@
               <div class="flex flex-wrap items-center gap-4">
                 <label class="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
                   <input v-model="metaForm.is_locked" type="checkbox" class="rounded border-slate-600" />
-                  <span>锁定元数据（禁止自动刮削覆盖）</span>
+                  <span>锁定作品信息，保留手动修改</span>
                 </label>
                 <label v-if="media.tmdb_id" class="inline-flex items-center gap-1.5 text-amber-300 cursor-pointer">
                   <input v-model="metaForm.detach_tmdb" type="checkbox" class="rounded border-slate-600" />
@@ -336,7 +336,7 @@
                         : 'bg-slate-800 text-slate-300 border-slate-700 hover:border-slate-500'
                     "
                   >
-                    目录 #{{ d.id }}
+                    {{ mediaSourceLabel(d.source_provider) || `目录 #${d.id}` }}
                   </button>
                   <span class="font-mono text-slate-200 truncate" :title="d.folder_path">{{ d.folder_path }}</span>
                   <span
@@ -348,7 +348,7 @@
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
                   <div class="flex items-center gap-1 bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-0.5">
-                    <span class="text-[11px] text-slate-400">目录加权</span>
+                    <span class="text-[11px] text-slate-400">目录优先级</span>
                     <button
                       type="button"
                       :disabled="busyFolderId === d.id"
@@ -411,7 +411,7 @@
                   @click="toggleBatchAdjust"
                   class="cursor-pointer px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[11px] flex items-center gap-1.5 transition-colors"
                   :aria-expanded="batchAdjustVisible"
-                  title="批量统一季号并按偏移量平移集号，可先预览 Diff"
+                  title="统一季号或批量调整集号，保存前可预览"
                 >
                   <SlidersHorizontal class="w-3 h-3" aria-hidden="true" />
                   <span>批量季号 / 集数偏移</span>
@@ -422,10 +422,10 @@
                   :disabled="reparseLoading"
                   @click="handlePreviewReparseStrm"
                   class="cursor-pointer disabled:opacity-50 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-indigo-200 text-[11px] flex items-center gap-1.5 transition-colors"
-                  title="使用增强规则重新解析当前作品的 STRM 文件，先预览差异再确认实施"
+                  title="按当前规则重新识别小雅片源，保存前可预览"
                 >
                   <RefreshCw class="w-3 h-3" :class="reparseLoading ? 'animate-spin' : ''" aria-hidden="true" />
-                  <span>{{ reparseLoading ? '解析预览中...' : '重解析 STRM (预览)' }}</span>
+                  <span>{{ reparseLoading ? '正在生成预览…' : '重新识别片源' }}</span>
                 </button>
               </div>
             </div>
@@ -490,7 +490,7 @@
                   class="cursor-pointer disabled:opacity-50 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5"
                 >
                   <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': batchAdjustLoading }" aria-hidden="true" />
-                  <span>{{ batchAdjustLoading ? '预览中…' : '刷新 Diff 预览' }}</span>
+                  <span>{{ batchAdjustLoading ? '预览中…' : '预览改动' }}</span>
                 </button>
                 <button
                   type="button"
@@ -541,7 +541,7 @@
               </p>
             </div>
 
-            <!-- STRM 重解析预览与确认面板 -->
+            <!-- 片源识别预览与确认面板 -->
             <div
               v-if="reparsePreview"
               class="card rounded-2xl p-4 space-y-3 border border-indigo-500/40 bg-indigo-950/20"
@@ -549,7 +549,7 @@
               <div class="flex items-center justify-between gap-2 flex-wrap">
                 <div class="text-xs text-slate-200 space-y-0.5">
                   <div class="font-semibold text-indigo-200">
-                    STRM 重解析预览（共 {{ reparsePreview.items.length }} 项 · 预计变更 {{ reparsePreview.changed_count }} 项）
+                    片源识别预览（共 {{ reparsePreview.items.length }} 项 · 预计变更 {{ reparsePreview.changed_count }} 项）
                   </div>
                   <div class="text-[11px] text-slate-400">
                     确认前可直接微调每行的季号 (S) / 集号 (E)，确认后才会写入数据库。
@@ -717,7 +717,7 @@
                         v-if="srcIdx === 0"
                         class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30 text-[10px] font-semibold"
                       >
-                        默认首播
+                        优先播放
                       </span>
                       <button
                         type="button"
@@ -730,7 +730,7 @@
                             : 'bg-slate-800/90 text-slate-300 border-slate-700 hover:border-slate-500'
                         "
                       >
-                        目录 #{{ src.folder_id }}
+                        {{ mediaSourceLabel(src.source_provider, src.alist_path) || `目录 #${src.folder_id}` }}
                       </button>
                       <span class="px-2 py-0.5 rounded-md bg-emerald-950 text-emerald-300 border border-emerald-500/30 font-medium">
                         {{ src.version_tag }}
@@ -739,7 +739,7 @@
                         {{ src.container }}
                       </span>
                       <span class="text-slate-400 text-[11px] font-mono">
-                        有效权重: <strong class="text-emerald-300">{{ src.effective_priority }}</strong>
+                        播放优先级 <strong class="text-emerald-300">{{ src.effective_priority }}</strong>
                         <span v-if="src.folder_priority_boost" class="text-sky-300 ml-1">
                           (目录 {{ src.folder_priority_boost > 0 ? `+${src.folder_priority_boost}` : src.folder_priority_boost }})
                         </span>
@@ -769,7 +769,7 @@
                         class="cursor-pointer disabled:opacity-50 px-1.5 py-0.5 rounded bg-sky-950/80 hover:bg-sky-900 text-sky-300 border border-sky-500/30 text-[10px] font-mono"
                         title="手动修改该文件归属的季号、集号及单集名称"
                       >
-                        S{{ String(src.season_number).padStart(2, '0') }}E{{ String(src.episode_number).padStart(2, '0') }} · 调集
+                        S{{ String(src.season_number).padStart(2, '0') }}E{{ String(src.episode_number).padStart(2, '0') }} · 编辑集号
                       </button>
                     </div>
                     <div>
@@ -850,6 +850,7 @@ import { ref, reactive, computed, watch } from 'vue'
 import { Zap, X, Star, FolderGit2, HardDrive, Pencil, Unlink, Scissors, ListOrdered, RefreshCw, SlidersHorizontal, Check } from 'lucide-vue-next'
 import { adminApi, embyImageUrl } from '../api/admin'
 import { useToast } from '../composables/useToast'
+import { mediaSourceLabel } from './poster-wall/mediaSourceLabel'
 
 const props = defineProps({
   mediaId: {
@@ -1181,7 +1182,7 @@ async function handlePreviewReparseStrm() {
       }))
     }
   } catch (err) {
-    toast.error('STRM 预览解析失败：' + err.message)
+    toast.error('无法预览片源识别结果：' + err.message)
   } finally {
     reparseLoading.value = false
   }
@@ -1206,7 +1207,7 @@ async function handleApplyReparseStrm() {
     reparsePreview.value = null
     await fetchDetail(props.mediaId, { silent: true })
   } catch (err) {
-    toast.error('应用 STRM 解析失败：' + err.message)
+    toast.error('保存片源识别结果失败：' + err.message)
   } finally {
     reparseApplying.value = false
   }

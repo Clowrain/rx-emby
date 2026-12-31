@@ -239,7 +239,7 @@ async function handleCancel(task: VaultTaskItem) {
           </tr>
           <tr v-else-if="items.length === 0">
             <td colspan="8" class="px-5 py-10 text-center rx-ink-3">
-              当前筛选条件下暂无任务。可在上方粘贴链接后提交导入。
+              {{ stage ? '此状态下没有任务。可切换到「全部」查看其他任务。' : '还没有导入任务。粘贴链接后即可提交导入。' }}
             </td>
           </tr>
 

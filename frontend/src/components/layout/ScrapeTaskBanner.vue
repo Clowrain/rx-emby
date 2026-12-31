@@ -3,7 +3,7 @@
     v-if="visible"
     class="rx-card rounded-none lg:rounded-[16px] border-x-0 lg:border-x border-[var(--rx-primary-border)] px-4 sm:px-5 py-2.5 transition-colors"
     role="region"
-    aria-label="后台刮削任务进度"
+    aria-label="后台匹配任务进度"
   >
     <div v-if="showResumeBanner" class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2.5 text-xs rx-ink-2">
@@ -11,7 +11,7 @@
           已取消
         </span>
         <span>
-          后台刮削已中止，待刮削队列中仍有 <strong class="rx-ink font-mono">{{ status.pending_remaining }}</strong> 项等待处理。
+          后台匹配已取消，还有 <strong class="rx-ink font-mono">{{ status.pending_remaining }}</strong> 个待匹配目录未处理。
         </span>
       </div>
       <div class="flex items-center gap-2">
@@ -22,7 +22,7 @@
           class="rx-btn rx-btn-primary px-3 py-1 text-[11px]"
         >
           <Play class="w-3 h-3" aria-hidden="true" />
-          <span>重新开始刮削</span>
+          <span>继续处理</span>
         </button>
         <button
           type="button"
@@ -45,7 +45,7 @@
               class="w-1.5 h-1.5 rounded-full"
               :class="isPaused ? 'bg-[var(--rx-warn)]' : 'bg-[var(--rx-signal)] animate-pulse'"
             ></span>
-            <span>{{ isPaused ? '已暂停' : '刮削中' }}</span>
+            <span>{{ isPaused ? '已暂停' : '匹配中' }}</span>
           </span>
 
           <span class="text-xs font-semibold rx-ink truncate">
@@ -69,11 +69,11 @@
                 <span class="rx-primary-text font-semibold ml-1">({{ displayPercent }}%)</span>
               </span>
               <span class="rx-ink-3 opacity-50">|</span>
-              <span class="rx-primary-text whitespace-nowrap">成功 {{ status.batch_succeeded }}</span>
-              <span class="rx-warn-text whitespace-nowrap">失败/存疑 {{ status.batch_failed }}</span>
+              <span class="rx-primary-text whitespace-nowrap">已匹配 {{ status.batch_succeeded }}</span>
+              <span class="rx-warn-text whitespace-nowrap">未匹配 {{ status.batch_failed }}</span>
             </template>
             <template v-else>
-              <span class="whitespace-nowrap">队列待处理：{{ status.pending_remaining || 0 }} 项</span>
+              <span class="whitespace-nowrap">待匹配目录：{{ status.pending_remaining || 0 }} 个</span>
             </template>
           </div>
 
@@ -112,7 +112,7 @@
               @click="$emit('open-tasks')"
               class="rx-btn px-2.5 py-1 text-[11px]"
             >
-              任务中心
+              小雅同步
             </button>
           </div>
         </div>
@@ -166,7 +166,7 @@ const visible = computed(
     showResumeBanner.value
 )
 const isPaused = computed(() => status.status === 'paused')
-const taskTitle = computed(() => status.task_name || '后台 TMDB 刮削队列')
+const taskTitle = computed(() => status.task_name || '后台海报匹配任务')
 const displayPercent = computed(() => {
   if (typeof status.percent === 'number') {
     return Math.min(100, Math.max(0, status.percent))
@@ -184,7 +184,7 @@ watch(
     const next = status
     if (prevStatus === 'running' && next.status === 'idle' && prevBatchTotal > 0) {
       toast.success(
-        `刮削任务已完成：共处理 ${next.batch_done || prevBatchTotal} 项（成功 ${next.batch_succeeded || 0}，失败/存疑 ${next.batch_failed || 0}）`
+        `匹配任务已完成：共处理 ${next.batch_done || prevBatchTotal} 个目录（已匹配 ${next.batch_succeeded || 0}，未匹配 ${next.batch_failed || 0}）`
       )
       emit('completed')
       window.dispatchEvent(new CustomEvent('rx-scrape-task-completed'))
@@ -230,8 +230,8 @@ async function handleResume() {
 async function handleCancel() {
   if (busyAction.value) return
   const ok = await confirmModal({
-    title: '取消刮削任务',
-    message: '确定要取消当前刮削任务吗？已完成的条目会保留，未处理的条目将停止拉取。',
+    title: '取消匹配任务',
+    message: '确定取消当前任务吗？已匹配的结果会保留，剩余待匹配目录会停止处理。',
     confirmText: '确认取消',
     danger: true
   })

@@ -162,13 +162,7 @@ function exportAuditCsv() {
     '服务CPU峰值(%)',
     '服务内存均值(MB)',
     '服务内存峰值(MB)',
-    'DBCPU均值(%)',
-    'DBCPU峰值(%)',
-    'DB内存均值(MB)',
-    'DB内存峰值(MB)',
-    'DB体积峰值(MB)',
-    'DB连接均值',
-    'DB连接峰值',
+    'SQLite体积峰值(MB)',
     '磁盘已用峰值(GB)',
     '磁盘占用峰值(%)',
     'CPU峰值场景',
@@ -181,13 +175,7 @@ function exportAuditCsv() {
     fmtNum(r.app_cpu_max, 2),
     fmtNum(r.app_mem_avg_mb, 2),
     fmtNum(r.app_mem_max_mb, 2),
-    fmtNum(r.db_cpu_avg, 2),
-    fmtNum(r.db_cpu_max, 2),
-    fmtNum(r.db_mem_avg_mb, 2),
-    fmtNum(r.db_mem_max_mb, 2),
     fmtNum(r.db_size_max_mb, 2),
-    fmtNum(r.db_conn_avg, 1),
-    r.db_conn_max,
     fmtNum(r.disk_used_max_gb, 2),
     fmtNum(r.disk_usage_max_pct, 2),
     `"${(r.peak_cpu_scenario || '').replace(/"/g, '""')}"`,
@@ -303,14 +291,14 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 2. PostgreSQL 数据库服务 -->
+        <!-- 2. 内嵌 SQLite 存储 -->
         <div class="card p-5 rounded-2xl relative overflow-hidden space-y-4">
           <div class="absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-cyan-500/80 to-transparent"></div>
           <div class="flex items-center justify-between">
             <div>
-              <h2 class="text-sm font-semibold text-white">PostgreSQL 数据库</h2>
+              <h2 class="text-sm font-semibold text-white">内嵌 SQLite 数据库</h2>
               <p class="text-[11px] text-slate-400 font-mono mt-0.5">
-                缓存命中率 {{ fmtNum(current?.db_cache_hit_pct, 1) }}%
+                本地单文件存储 · data/app.db
               </p>
             </div>
             <span class="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/25 text-cyan-400 flex items-center justify-center">
@@ -320,27 +308,22 @@ onUnmounted(() => {
 
           <div class="grid grid-cols-2 gap-3 tabular-nums">
             <div class="rounded-xl bg-slate-950/60 border border-slate-800/80 p-3">
-              <div class="text-[11px] text-slate-400">数据库体积</div>
+              <div class="text-[11px] text-slate-400">当前体积</div>
               <div class="mt-1 text-2xl font-bold text-white font-mono">
                 {{ fmtNum(current?.db_size_mb, 1) }}<span class="text-xs font-normal text-slate-400 ml-1">MB</span>
               </div>
             </div>
             <div class="rounded-xl bg-slate-950/60 border border-slate-800/80 p-3">
-              <div class="text-[11px] text-slate-400">活跃 / 总连接</div>
+              <div class="text-[11px] text-slate-400">今日体积峰值</div>
               <div class="mt-1 text-2xl font-bold text-cyan-400 font-mono">
-                {{ current?.db_active_conns || 0 }}<span class="text-sm font-normal text-slate-400"> / {{ current?.db_total_conns || 0 }}</span>
+                {{ fmtNum(todayRow?.db_size_max_mb ?? current?.db_size_mb, 1) }}<span class="text-xs font-normal text-slate-400 ml-1">MB</span>
               </div>
             </div>
           </div>
 
-          <div class="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 tabular-nums font-mono">
-            <span v-if="current?.db_host_available">
-              DB 进程: <strong class="text-slate-200">{{ fmtNum(current?.db_cpu_pct, 1) }}%</strong> · <strong class="text-slate-200">{{ fmtNum(current?.db_mem_mb, 1) }} MB</strong>
-            </span>
-            <span v-else>
-              连接上限: <strong class="text-slate-200">{{ current?.db_max_conns || 100 }}</strong>（独立容器/远程）
-            </span>
-            <span>今日峰值连接: <strong class="text-slate-200">{{ todayRow?.db_conn_max || 0 }}</strong></span>
+          <div class="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+            <span>随主进程内嵌运行，无独立数据库服务</span>
+            <span class="font-mono text-slate-300">WAL 模式</span>
           </div>
         </div>
 
@@ -451,7 +434,7 @@ onUnmounted(() => {
             </div>
           </div>
           <p class="text-[11px] text-slate-400 leading-relaxed">
-            低内存策略：海报热缓存 ≤ <span class="font-mono text-slate-300">24 MB</span>（空闲 3 分钟回收）、封面缓存 ≤ <span class="font-mono text-slate-300">8 MB</span>（空闲 30 分钟回收），每 60 秒自动回收过期缓存并归还空闲堆页。全量同步 <span class="font-mono text-slate-300">strm.txt</span> 期间内存会短暂冲高，完成后自动回落。
+            低内存策略：海报内存缓存上限 <span class="font-mono text-slate-300">24 MB</span>（空闲 3 分钟回收）、封面缓存上限 <span class="font-mono text-slate-300">8 MB</span>（空闲 30 分钟回收）。全量同步索引期间内存会短暂升高，完成后自动回落。
           </p>
         </div>
       </div>
@@ -511,9 +494,9 @@ onUnmounted(() => {
                   </div>
                 </div>
                 <div class="bg-slate-900/70 rounded-lg px-2.5 py-1.5">
-                  <div class="text-slate-400 font-sans text-[10px]">DB 体积 · 连接</div>
+                  <div class="text-slate-400 font-sans text-[10px]">SQLite 体积</div>
                   <div class="mt-0.5 text-slate-300">
-                    {{ fmtNum(row.db_size_max_mb, 1) }} MB · {{ row.db_conn_max }}
+                    {{ fmtNum(row.db_size_max_mb, 1) }} MB
                   </div>
                 </div>
                 <div class="bg-slate-900/70 rounded-lg px-2.5 py-1.5">
@@ -554,7 +537,7 @@ onUnmounted(() => {
                 <th class="py-2.5 px-3">采样数</th>
                 <th class="py-2.5 px-3">服务 CPU (均值 / 峰值)</th>
                 <th class="py-2.5 px-3">服务内存 (均值 / 峰值)</th>
-                <th class="py-2.5 px-3">DB 体积 / 连接峰值</th>
+                <th class="py-2.5 px-3">SQLite 体积</th>
                 <th class="py-2.5 px-3">磁盘峰值</th>
                 <th class="py-2.5 px-3">峰值触发场景</th>
               </tr>
@@ -589,8 +572,6 @@ onUnmounted(() => {
                 </td>
                 <td class="py-3 px-3 font-mono whitespace-nowrap text-slate-300">
                   <span>{{ fmtNum(row.db_size_max_mb, 1) }} MB</span>
-                  <span class="text-slate-600 mx-1">·</span>
-                  <span>{{ row.db_conn_max }} 连接</span>
                 </td>
                 <td class="py-3 px-3 font-mono whitespace-nowrap">
                   <span :class="row.disk_usage_max_pct >= 85 ? 'text-amber-400 font-semibold' : 'text-slate-300'">

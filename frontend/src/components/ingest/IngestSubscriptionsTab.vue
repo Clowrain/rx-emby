@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { DIRECT_SHARE_NOTE, PERMANENT_SHARE_NOTE } from '../p115/p115Formatters'
 import { computed, onMounted, onUnmounted, reactive, shallowRef } from 'vue'
 import {
   Plus,
@@ -262,12 +263,15 @@ onUnmounted(() => {
         </div>
 
         <div class="space-y-1.5">
-          <label for="sub-vault-mode" class="block text-xs font-semibold rx-ink-2">入库模式</label>
-          <select id="sub-vault-mode" v-model="form.vaultMode" class="rx-input w-full px-3 py-2 text-xs">
+          <label for="sub-vault-mode" class="block text-xs font-semibold rx-ink-2">导入方式</label>
+          <select id="sub-vault-mode" aria-describedby="sub-vault-mode-note" v-model="form.vaultMode" class="rx-input w-full px-3 py-2 text-xs">
             <option v-for="opt in VAULT_MODE_OPTIONS" :key="opt.value" :value="opt.value">
               {{ opt.label }}
             </option>
           </select>
+          <p id="sub-vault-mode-note" class="text-xs rx-ink-2">
+            {{ form.vaultMode === 'direct_share' ? DIRECT_SHARE_NOTE : PERMANENT_SHARE_NOTE }}
+          </p>
         </div>
 
         <div class="space-y-1.5">
@@ -367,7 +371,7 @@ onUnmounted(() => {
             </tr>
             <tr v-else-if="items.length === 0">
               <td colspan="6" class="px-5 py-10 text-center rx-ink-3">
-                暂无订阅规则，可在上方表单添加。
+                还没有订阅。填写要追踪的片名或关键词，再保存订阅。
               </td>
             </tr>
 

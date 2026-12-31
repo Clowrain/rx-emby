@@ -25,7 +25,7 @@
               </span>
             </div>
             <p class="text-xs rx-ink-3 mt-0.5">
-              仅限系统管理员权限角色登录访问
+              请使用管理员账号登录
             </p>
           </div>
         </div>
@@ -113,9 +113,9 @@
         <div class="pt-3 border-t border-[var(--rx-border)] flex items-center justify-between text-[11px] rx-ink-3">
           <span class="flex items-center gap-1.5">
             <Lock class="w-3.5 h-3.5 rx-primary-text" aria-hidden="true" />
-            <span>系统管理员身份校验已启用</span>
+            <span>管理员身份校验</span>
           </span>
-          <span>普通用户仅限客户端播放</span>
+          <span>普通账号请在 Emby 客户端登录</span>
         </div>
       </section>
 

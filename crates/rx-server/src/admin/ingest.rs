@@ -238,10 +238,10 @@ async fn search(
     Json(body): Json<SearchRequest>,
 ) -> AdminResult<Json<Value>> {
     let query = required_text(&body.query, "搜索关键词不能为空")?;
-    let entries = state
+    let (entries, errors) = state
         .ingest
         .search
-        .search(query, body.provider.as_deref())
+        .search_with_errors(query, body.provider.as_deref())
         .await;
     let items: Vec<_> = entries
         .into_iter()
@@ -258,7 +258,11 @@ async fn search(
             })
         })
         .collect();
-    Ok(Json(json!({"items": items})))
+    Ok(Json(json!({
+        "items": items,
+        "providers_count": state.ingest.search.providers().len(),
+        "errors": errors,
+    })))
 }
 
 #[derive(Deserialize)]

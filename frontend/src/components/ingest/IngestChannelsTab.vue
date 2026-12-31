@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { DIRECT_SHARE_NOTE, PERMANENT_SHARE_NOTE } from '../p115/p115Formatters'
 import { computed, onMounted, onUnmounted, reactive, shallowRef } from 'vue'
 import {
   Plus,
@@ -152,13 +153,13 @@ onUnmounted(() => {
       <div>
         <h2 class="text-sm font-bold rx-ink">新增 Telegram 频道监控</h2>
         <p class="text-xs rx-ink-3 mt-0.5">
-          监听指定频道消息中的 115 分享、磁力或 ED2K 链接，按关键词过滤后自动入库。
+          自动导入频道消息中符合关键词的链接。
         </p>
       </div>
 
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         <div class="space-y-1.5">
-          <label for="ch-chat-id" class="block text-xs font-semibold rx-ink-2">频道 Chat ID</label>
+          <label for="ch-chat-id" class="block text-xs font-semibold rx-ink-2">频道账号或编号</label>
           <input
             id="ch-chat-id"
             v-model="form.chatId"
@@ -180,12 +181,15 @@ onUnmounted(() => {
         </div>
 
         <div class="space-y-1.5">
-          <label for="ch-vault-mode" class="block text-xs font-semibold rx-ink-2">入库模式</label>
-          <select id="ch-vault-mode" v-model="form.vaultMode" class="rx-input w-full px-3 py-2 text-xs">
+          <label for="ch-vault-mode" class="block text-xs font-semibold rx-ink-2">导入方式</label>
+          <select id="ch-vault-mode" aria-describedby="ch-vault-mode-note" v-model="form.vaultMode" class="rx-input w-full px-3 py-2 text-xs">
             <option v-for="opt in VAULT_MODE_OPTIONS" :key="opt.value" :value="opt.value">
               {{ opt.label }}
             </option>
           </select>
+          <p id="ch-vault-mode-note" class="text-xs rx-ink-2">
+            {{ form.vaultMode === 'direct_share' ? DIRECT_SHARE_NOTE : PERMANENT_SHARE_NOTE }}
+          </p>
         </div>
 
         <div class="space-y-1.5">
@@ -263,7 +267,7 @@ onUnmounted(() => {
             </tr>
             <tr v-else-if="items.length === 0">
               <td colspan="5" class="px-5 py-10 text-center rx-ink-3">
-                暂无频道监控规则，可在上方表单添加。
+                还没有监控频道。填写 Telegram 频道账号或编号，再添加频道。
               </td>
             </tr>
 

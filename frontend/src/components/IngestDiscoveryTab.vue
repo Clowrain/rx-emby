@@ -14,9 +14,9 @@ const SUB_TABS: ReadonlyArray<{
   label: string
   icon: typeof Search
 }> = [
-  { key: 'search', label: '聚合搜索', icon: Search },
-  { key: 'subscriptions', label: '追剧与关键词订阅', icon: Bell },
-  { key: 'channels', label: 'Telegram 频道监控', icon: Radio }
+  { key: 'search', label: '搜索资源', icon: Search },
+  { key: 'subscriptions', label: '订阅', icon: Bell },
+  { key: 'channels', label: 'Telegram 频道', icon: Radio }
 ]
 
 const activeSubTab = shallowRef<DiscoverySubTab>('search')

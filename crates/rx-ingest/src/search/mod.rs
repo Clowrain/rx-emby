@@ -13,7 +13,7 @@ use crate::enqueue::ResourceLink;
 pub use pansou::PansouSearcher;
 pub use plugin::HttpPluginSearcher;
 
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SEARCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +24,12 @@ pub struct SearchResultItem {
     pub source_name: String,
     pub size_text: Option<String>,
     pub published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchSourceError {
+    pub provider: String,
+    pub message: String,
 }
 
 #[async_trait]
@@ -71,30 +77,41 @@ impl SearchAggregator {
     }
 
     pub async fn search(&self, query: &str, provider: Option<&str>) -> Vec<SearchResultItem> {
+        self.search_with_errors(query, provider).await.0
+    }
+
+    pub async fn search_with_errors(
+        &self,
+        query: &str,
+        provider: Option<&str>,
+    ) -> (Vec<SearchResultItem>, Vec<SearchSourceError>) {
         let mut requests = JoinSet::new();
+        let mut providers = std::collections::HashMap::new();
         for searcher in &self.searchers {
             if provider.is_some_and(|name| name != searcher.name()) {
                 continue;
             }
             let searcher = Arc::clone(searcher);
             let query = query.to_owned();
-            requests.spawn(async move {
-                let response = searcher.search(&query).await;
-                (searcher.name().to_owned(), response)
-            });
+            let provider = searcher.name().to_owned();
+            let task = requests.spawn(async move { searcher.search(&query).await });
+            providers.insert(task.id(), provider);
         }
 
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        while let Some(response) = requests.join_next().await {
+        let mut errors = Vec::new();
+        while let Some(response) = requests.join_next_with_id().await {
+            let (id, response) = match response {
+                Ok((id, result)) => (id, result.map_err(search_error_message)),
+                Err(error) => (error.id(), Err(error.to_string())),
+            };
+            let provider = providers.remove(&id).unwrap_or_default();
             let batch = match response {
-                Ok((_, Ok(batch))) => batch,
-                Ok((provider, Err(error))) => {
-                    tracing::warn!(%provider, %error, "搜索源请求失败");
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "搜索任务失败");
+                Ok(batch) => batch,
+                Err(message) => {
+                    tracing::warn!(%provider, %message, "搜索源请求失败");
+                    errors.push(SearchSourceError { provider, message });
                     continue;
                 }
             };
@@ -108,7 +125,14 @@ impl SearchAggregator {
                 Some(entry)
             }));
         }
-        entries
+        (entries, errors)
+    }
+}
+
+fn search_error_message(error: Error) -> String {
+    match error {
+        Error::Provider(source) => source.to_string(),
+        error => error.to_string(),
     }
 }
 

@@ -77,7 +77,7 @@ const metrics = computed(() => [
         >
           <ShieldCheck v-if="status?.configured" class="w-3.5 h-3.5" aria-hidden="true" />
           <ShieldAlert v-else class="w-3.5 h-3.5" aria-hidden="true" />
-          <span>VIP 主号：{{ status?.configured ? '已配置' : '未配置' }}</span>
+          <span>VIP 账号：{{ status?.configured ? '已配置' : '未配置' }}</span>
         </span>
 
         <span
@@ -93,13 +93,13 @@ const metrics = computed(() => [
           class="rx-badge rx-badge-warn"
         >
           <Clock class="w-3.5 h-3.5" aria-hidden="true" />
-          <span>风控冷却中</span>
+          <span>115 暂停接收任务</span>
         </span>
         <span
           v-else-if="status"
           class="rx-badge rx-badge-live"
         >
-          <span>风控状态正常</span>
+          <span>可以接收任务</span>
         </span>
       </div>
 
@@ -123,7 +123,7 @@ const metrics = computed(() => [
         <AlertTriangle class="w-4 h-4 rx-warn-text shrink-0 mt-0.5" aria-hidden="true" />
         <div class="space-y-0.5 min-w-0">
           <div class="font-semibold rx-ink">
-            当前处于风控冷却，截止时间 {{ formatDateTime(status?.cooldown_until) }}（剩余 {{ cooldownRemaining }}）
+            115 暂停接收任务，预计恢复时间 {{ formatDateTime(status?.cooldown_until) }}（剩余 {{ cooldownRemaining }}）
           </div>
           <p class="rx-ink-2 break-words">
             冷却原因：{{ status?.cooldown_reason || '触发 115 频控保护，到期后自动恢复调度' }}

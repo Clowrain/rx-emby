@@ -48,10 +48,10 @@
     </div>
 
     <!-- ====================================================================
-         Row 1: 4 等宽极简 KPI 卡
+         Row 1: 4 等宽核心 KPI（总作品 / 片源数 / 目录数 / 服务与缓存）
          ==================================================================== -->
     <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-      <!-- KPI 1: 在库影视 -->
+      <!-- KPI 1: 总作品 -->
       <button
         type="button"
         @click="$emit('navigate', { tab: 'poster' })"
@@ -59,7 +59,7 @@
       >
         <div class="flex items-center justify-between gap-2 w-full">
           <span class="text-xs font-semibold rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors">
-            在库影视
+            总作品
           </span>
           <span class="w-8 h-8 rounded-[10px] bg-[var(--rx-primary-soft)] border border-[var(--rx-primary-border)] rx-primary-text flex items-center justify-center shrink-0">
             <Film class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
@@ -69,14 +69,37 @@
           {{ formatNum(overview?.media?.total_media) }}
         </div>
         <div class="text-xs rx-ink-3 truncate">
-          <span class="font-mono rx-ink-2 font-medium">{{ formatNum(overview?.media?.total_episodes) }}</span>
-          个物理文件 ·
+          海报墙已入库 ·
           <span class="font-mono rx-ink-2 font-medium">{{ overview?.system?.vlib_count || 0 }}</span>
-          个视图
+          个自定义栏目
         </div>
       </button>
 
-      <!-- KPI 2: TMDB 刮削 -->
+      <!-- KPI 2: 片源数 -->
+      <button
+        type="button"
+        @click="$emit('navigate', { tab: 'poster' })"
+        class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
+      >
+        <div class="flex items-center justify-between gap-2 w-full">
+          <span class="text-xs font-semibold rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors">
+            片源数
+          </span>
+          <span class="w-8 h-8 rounded-[10px] bg-[var(--rx-warn-soft)] border border-[var(--rx-warn-border)] rx-warn-text flex items-center justify-center shrink-0">
+            <HardDrive class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
+          </span>
+        </div>
+        <div class="text-3xl font-extrabold rx-ink tracking-tight leading-none">
+          {{ formatNum(overview?.media?.total_episodes) }}
+        </div>
+        <div class="text-xs rx-ink-3 truncate w-full">
+          可播放视频文件 · 正在播放
+          <span class="font-mono rx-ink-2 font-medium">{{ activeSessions.length }}</span>
+          路
+        </div>
+      </button>
+
+      <!-- KPI 3: 目录数与匹配进度 -->
       <button
         type="button"
         @click="$emit('navigate', { tab: 'poster', status: scrapeTarget })"
@@ -84,79 +107,38 @@
       >
         <div class="flex items-center justify-between gap-2 w-full">
           <span class="text-xs font-semibold rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors">
-            目录校验进度
+            目录数
           </span>
           <span class="w-8 h-8 rounded-[10px] bg-[var(--rx-signal-soft)] border border-[var(--rx-signal-border)] rx-signal-text flex items-center justify-center shrink-0">
-            <CheckCircle2 class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
+            <FolderOpen class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
           </span>
         </div>
         <div class="space-y-2 w-full">
-          <div class="text-3xl font-extrabold rx-ink tracking-tight leading-none">
-            {{ scrapeRate }}<span class="text-base font-bold rx-ink-2 ml-0.5">%</span>
+          <div class="flex items-baseline justify-between gap-2">
+            <span class="text-3xl font-extrabold rx-ink tracking-tight leading-none">
+              {{ formatNum(totalFolders) }}
+            </span>
+            <span class="text-xs font-mono font-semibold rx-signal-text shrink-0">
+              已匹配 {{ scrapeRate }}%
+            </span>
           </div>
           <div class="rx-progress-track h-1.5 w-full">
             <div class="rx-progress-fill h-full transition-all duration-500" :style="{ width: `${scrapeRate}%` }"></div>
           </div>
         </div>
         <div class="text-xs rx-ink-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 w-full">
-          <span>已校验 {{ formatNum(overview?.media?.verified_folders_count ?? overview?.media?.scraped_count) }}</span>
+          <span>待匹配 {{ formatNum(overview?.media?.pending_count) }}</span>
           <span
             v-if="(overview?.media?.failed_count || 0) > 0"
             class="rx-danger-text font-medium shrink-0"
           >
-            刮削失败 {{ formatNum(overview?.media?.failed_count) }}
+            未匹配 {{ formatNum(overview?.media?.failed_count) }}
           </span>
-          <span>待处理 {{ formatNum(overview?.media?.pending_count) }}（含待定性）</span>
+          <span v-else>已核验 {{ formatNum(verifiedFolders) }}</span>
         </div>
       </button>
 
-      <!-- KPI 3: 存储与缓存 -->
-      <button
-        type="button"
-        @click="$emit('navigate', { tab: 'cache' })"
-        class="rx-card rx-card-interactive p-5 flex flex-col justify-between gap-3 text-left cursor-pointer group tabular-nums"
-      >
-        <div class="flex items-center justify-between gap-2 w-full">
-          <span class="text-xs font-semibold rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors">
-            存储与缓存
-          </span>
-          <span class="w-8 h-8 rounded-[10px] bg-[var(--rx-warn-soft)] border border-[var(--rx-warn-border)] rx-warn-text flex items-center justify-center shrink-0">
-            <HardDrive class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
-          </span>
-        </div>
-        <div class="space-y-2 w-full">
-          <div class="flex items-baseline gap-1.5">
-            <span class="text-3xl font-extrabold rx-ink tracking-tight leading-none">
-              <template v-if="resCurrent && resCurrent.disk_total_gb > 0">
-                {{ fmtNum(resCurrent.disk_used_gb, 1) }}
-              </template>
-              <template v-else>
-                {{ overview?.cache?.used_mb || 0 }}
-              </template>
-            </span>
-            <span class="text-sm font-bold rx-ink-2">
-              {{ resCurrent && resCurrent.disk_total_gb > 0 ? 'GB' : 'MB' }}
-            </span>
-          </div>
-          <div class="rx-progress-track h-1.5 w-full">
-            <div
-              class="h-full rounded-full transition-all duration-500"
-              :class="storageBarClass"
-              :style="{ width: `${storageBarPercent}%` }"
-            ></div>
-          </div>
-        </div>
-        <div class="text-xs rx-ink-3 truncate w-full">
-          <template v-if="resCurrent && resCurrent.disk_total_gb > 0">
-            磁盘 {{ fmtNum(resCurrent.disk_usage_pct, 1) }}% · 缓存 {{ overview?.cache?.used_mb || 0 }} MB
-          </template>
-          <template v-else>
-            本地图片缓存 {{ formatNum(overview?.cache?.file_count) }} 张
-          </template>
-        </div>
-      </button>
-
-      <!-- KPI 4: 服务状态 -->
+      <!-- KPI 4: 服务与缓存 -->
       <button
         type="button"
         @click="$emit('navigate', { tab: 'resources' })"
@@ -164,7 +146,7 @@
       >
         <div class="flex items-center justify-between gap-2 w-full">
           <span class="text-xs font-semibold rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors">
-            服务状态
+            服务与缓存
           </span>
           <span class="w-8 h-8 rounded-[10px] bg-[var(--rx-surface-well)] border border-[var(--rx-border-strong)] rx-accent-2-text flex items-center justify-center shrink-0">
             <Activity class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
@@ -177,13 +159,42 @@
           <span class="text-xs font-mono rx-ink-3">CPU {{ fmtNum(resCurrent?.app_cpu_pct, 1) }}%</span>
         </div>
         <div class="text-xs rx-ink-3 truncate w-full">
-          运行 {{ uptimeText }} · {{ activeSessions.length }} 路播放
+          图片缓存 {{ overview?.cache?.used_mb || 0 }} MB · 运行 {{ uptimeText }}
         </div>
       </button>
     </div>
 
+    <!-- 资源接入快捷入口：小雅同步 / 115 导入 / 发现与订阅 -->
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+      <button
+        v-for="entry in sourceQuickEntries"
+        :key="entry.tab"
+        type="button"
+        @click="$emit('navigate', { tab: entry.tab })"
+        class="rx-card rx-card-interactive px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer group"
+      >
+        <div class="flex items-center gap-3 min-w-0">
+          <span
+            class="w-9 h-9 rounded-xl border flex items-center justify-center shrink-0"
+            :class="entry.iconClass"
+          >
+            <component :is="entry.icon" class="w-4 h-4" :stroke-width="1.9" aria-hidden="true" />
+          </span>
+          <div class="min-w-0">
+            <div class="text-sm font-bold rx-ink group-hover:text-[var(--rx-primary)] transition-colors truncate">
+              {{ entry.title }}
+            </div>
+            <div class="text-xs rx-ink-3 truncate mt-0.5">
+              {{ entry.desc }}
+            </div>
+          </div>
+        </div>
+        <ArrowUpRight class="w-4 h-4 rx-ink-3 group-hover:text-[var(--rx-primary)] transition-colors shrink-0" aria-hidden="true" />
+      </button>
+    </div>
+
     <!-- ====================================================================
-         Row 2: 我的媒体（16:9 动态封面画廊，支持「基础媒体库 / 智能视图」切换）
+         Row 2: 我的媒体（16:9 动态封面画廊，支持「基础媒体库 / 自定义栏目」切换）
          ==================================================================== -->
     <div class="rx-card p-5 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-2.5">
@@ -220,7 +231,7 @@
                   : 'rx-ink-3 hover:text-[var(--rx-ink)]'
               "
             >
-              智能视图 ({{ virtualLibraries.length }})
+              自定义栏目 ({{ virtualLibraries.length }})
             </button>
           </div>
         </div>
@@ -230,7 +241,7 @@
           @click="$emit('navigate', { tab: mediaShelfTab === 'base' ? 'covers' : 'vlib' })"
           class="text-xs font-semibold rx-primary-text hover:underline inline-flex items-center gap-1 cursor-pointer"
         >
-          <span>{{ mediaShelfTab === 'base' ? '封面设置' : '管理视图' }}</span>
+          <span>{{ mediaShelfTab === 'base' ? '封面设置' : '管理栏目' }}</span>
           <ArrowUpRight class="w-3.5 h-3.5" aria-hidden="true" />
         </button>
       </div>
@@ -269,7 +280,7 @@
         </button>
       </div>
 
-      <!-- 智能视图：前 5 张 16:9 封面横排 -->
+      <!-- 自定义栏目：前 5 张 16:9 封面横排 -->
       <div v-else>
         <div
           v-if="featuredVirtualLibraries.length"
@@ -305,7 +316,7 @@
           </button>
         </div>
         <div v-else class="py-8 text-center text-xs rx-ink-3">
-          尚无智能视图。选择「管理视图」即可创建。
+          还没有自定义栏目。点击「管理栏目」即可新建。
         </div>
       </div>
     </div>
@@ -370,7 +381,7 @@
       </div>
 
       <div v-else class="py-8 text-center text-xs rx-ink-3">
-        暂无入库作品。选择「立即增量同步」读取索引，已入库的作品会显示在这里。
+        暂无入库作品。前往「小雅同步」或「115 导入」添加片源后，作品会显示在这里。
       </div>
     </div>
 
@@ -464,21 +475,21 @@
               @click="$emit('navigate', { tab: 'tasks' })"
               class="text-xs font-semibold rx-primary-text hover:underline inline-flex items-center gap-0.5 cursor-pointer"
             >
-              <span>全部</span>
+              <span>小雅同步</span>
               <ArrowUpRight class="w-3.5 h-3.5" aria-hidden="true" />
             </button>
           </div>
         </div>
 
         <div class="space-y-2.5 flex-1">
-          <!-- 当前刮削任务实时进度 -->
+          <!-- 当前匹配任务实时进度 -->
           <div
             v-if="scrapeStatus && (scrapeStatus.status === 'running' || scrapeStatus.status === 'paused')"
             class="rounded-xl border border-[var(--rx-primary-border)] bg-[var(--rx-primary-soft)] p-3 space-y-2 text-xs tabular-nums"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="font-semibold rx-primary-text truncate">
-                {{ scrapeStatus.status === 'paused' ? '刮削任务已暂停' : '后台刮削进行中' }}
+                {{ scrapeStatus.status === 'paused' ? '目录匹配已暂停' : '后台匹配进行中' }}
               </span>
               <span class="font-mono font-bold rx-ink shrink-0">
                 {{ scrapeStatus.batch_done || 0 }} / {{ scrapeStatus.batch_total || 0 }}
@@ -539,6 +550,10 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import {
   HardDrive,
   Film,
+  FolderOpen,
+  ListTodo,
+  CloudDownload,
+  Compass,
   ArrowUpRight,
   Zap,
   RefreshCw,
@@ -677,6 +692,30 @@ onBeforeUnmount(() => {
   fetchInflight = null
 })
 
+const sourceQuickEntries = [
+  {
+    tab: 'tasks',
+    title: '小雅同步',
+    desc: '同步小雅索引与处理待匹配目录',
+    icon: ListTodo,
+    iconClass: 'bg-[var(--rx-primary-soft)] border-[var(--rx-primary-border)] rx-primary-text'
+  },
+  {
+    tab: 'p115',
+    title: '115 导入',
+    desc: '提交 115 分享、磁力或 ED2K 链接入库',
+    icon: CloudDownload,
+    iconClass: 'bg-[var(--rx-signal-soft)] border-[var(--rx-signal-border)] rx-signal-text'
+  },
+  {
+    tab: 'discovery',
+    title: '发现与订阅',
+    desc: '搜索资源，管理追剧与频道订阅',
+    icon: Compass,
+    iconClass: 'bg-[var(--rx-warn-soft)] border-[var(--rx-warn-border)] rx-warn-text'
+  }
+]
+
 const resCurrent = computed(() => resourceData.value?.current || null)
 
 const usersCount = computed(() => {
@@ -728,33 +767,21 @@ const scrapeTarget = computed(() => {
   return props.overview?.media?.failed_count > 0 ? '2' : '1'
 })
 
-const scrapeRate = computed(() => {
+const verifiedFolders = computed(() => {
   const m = props.overview?.media
   if (!m) return 0
-  const verified = m.verified_folders_count ?? m.scraped_count ?? 0
-  const pending = m.pending_count || 0
-  const conflict = m.conflict_count || 0
-  const failed = m.failed_count || 0
-  const totalFolders = verified + pending + conflict + failed
-  if (!totalFolders) return 0
-  return Math.min(100, Math.round((verified / totalFolders) * 100))
+  return m.verified_folders_count ?? m.scraped_count ?? 0
 })
 
-const storageBarPercent = computed(() => {
-  if (resCurrent.value && resCurrent.value.disk_total_gb > 0) {
-    return Math.min(100, Math.max(2, Math.round(resCurrent.value.disk_usage_pct || 0)))
-  }
-  const used = Number(props.overview?.cache?.used_mb || 0)
-  const max = Number(props.overview?.cache?.max_mb || 20480)
-  if (!max) return 0
-  return Math.min(100, Math.max(used > 0 ? 3 : 0, Math.round((used / max) * 100)))
+const totalFolders = computed(() => {
+  const m = props.overview?.media
+  if (!m) return 0
+  return verifiedFolders.value + (m.pending_count || 0) + (m.conflict_count || 0) + (m.failed_count || 0)
 })
 
-const storageBarClass = computed(() => {
-  const pct = resCurrent.value?.disk_usage_pct || 0
-  if (pct >= 90) return 'bg-gradient-to-r from-rose-500 to-amber-500'
-  if (pct >= 75) return 'bg-gradient-to-r from-amber-500 to-yellow-400'
-  return 'rx-progress-fill'
+const scrapeRate = computed(() => {
+  if (!totalFolders.value) return 0
+  return Math.min(100, Math.round((verifiedFolders.value / totalFolders.value) * 100))
 })
 
 const scrapeTaskPercent = computed(() => {

@@ -68,7 +68,7 @@ function handleSelectTab(key) {
               PRO
             </span>
           </div>
-          <p class="text-[10.5px] rx-ink-3 mt-0.5 truncate">零落盘直链流媒体服务</p>
+          <p class="text-[10.5px] rx-ink-3 mt-0.5 truncate">多源直链媒体库</p>
         </div>
       </div>
 
@@ -95,7 +95,7 @@ function handleSelectTab(key) {
           aria-hidden="true"
         />
         <div class="min-w-0">
-          <div class="text-[10px] rx-ink-3">并发播放流</div>
+          <div class="text-[10px] rx-ink-3">正在播放</div>
           <div class="font-semibold font-mono rx-ink">{{ overview?.system?.active_sessions || 0 }}</div>
         </div>
       </button>

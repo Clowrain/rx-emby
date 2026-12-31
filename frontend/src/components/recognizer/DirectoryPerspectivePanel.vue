@@ -129,11 +129,10 @@ onMounted(() => load(''))
       <div class="space-y-1">
         <h2 class="text-base font-bold text-white flex items-center gap-2">
           <FolderTree class="w-4 h-4 text-indigo-400" aria-hidden="true" />
-          <span>资源目录透视 & 一键排除（右侧真实 AList 路径）</span>
+          <span>来源目录</span>
         </h2>
         <p class="text-xs text-slate-400 leading-relaxed max-w-2xl">
-          从最顶级目录开始逐级点击浏览<strong>右侧真实网盘文件夹</strong>，实时查看各目录文件数与刮削失败率；点击「排除」会精准写入
-          <code class="font-mono text-slate-300">sync.path_exclude_prefixes</code> 并即时热更新。
+          按视频在网盘中的位置浏览，查看文件数和匹配结果。选择「排除」后，同步会跳过该目录及其下的文件。
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -265,7 +264,7 @@ onMounted(() => load(''))
         已到达最底层文件夹，当前目录下包含 {{ directFileCount.toLocaleString() }} 个视频文件（无更深子文件夹）。
       </p>
       <p v-else>
-        当前层级暂无子文件夹数据，请先完成一次 strm.txt 同步或更换筛选关键词。
+        这里没有子目录。可先同步媒体文件列表，或换个关键词再找。
       </p>
     </div>
 

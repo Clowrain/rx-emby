@@ -148,8 +148,7 @@ function resetSelection() {
           <span>资产导出与迁移</span>
         </h2>
         <p class="text-xs text-slate-400 leading-relaxed max-w-2xl">
-          一键导出作品、季集、用户、虚拟库、播放记录与识别缓存等全量资产；导入时按原始文本直传后端，避免 64 位
-          <code class="font-mono text-slate-300">path_hash</code> 在前端重编码后丢失精度。
+          导出作品、分集、用户、智能视图、播放记录和识别记录。迁移时请直接上传原始备份文件。
         </p>
       </div>
       <button
