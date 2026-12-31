@@ -25,10 +25,9 @@ impl AdminSystemPort for AdminAdapter {
         let pool = self.repos.db.read_pool();
         let raw: String = sqlx::query_scalar(
         "WITH works AS (
-           SELECT w.category, count(*) AS count FROM media_works w WHERE EXISTS (
-             SELECT 1 FROM sync_folders f JOIN sync_files s ON s.folder_id = f.id
-             WHERE f.work_id = w.id AND NOT f.is_ignored
-           ) GROUP BY w.category
+           SELECT w.category, count(*) AS count FROM media_works w
+           WHERE w.active_folder_count > 0 AND w.category <> '网盘目录'
+           GROUP BY w.category
          ), folders AS (
            SELECT count(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'verified') AS verified,
              count(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'local_verified') AS local_verified,
@@ -36,9 +35,10 @@ impl AdminSystemPort for AdminAdapter {
              count(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'conflict') AS conflict,
              count(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'failed') AS failed,
              count(*) FILTER (WHERE NOT is_ignored AND scrape_state = 'no_match') AS no_match,
-             count(*) FILTER (WHERE is_ignored) AS ignored FROM sync_folders
+             count(*) FILTER (WHERE is_ignored) AS ignored,
+             coalesce(sum(file_count) FILTER (WHERE NOT is_ignored), 0) AS total_files FROM sync_folders
          ), totals AS (SELECT coalesce(sum(count), 0) AS works FROM works)
-         SELECT json_object('total_media', works, 'total_episodes', (SELECT count(*) FROM sync_files),
+         SELECT json_object('total_media', works, 'total_episodes', total_files,
          'scraped_count', works, 'verified_folders_count', verified + local_verified,
          'local_verified_count', local_verified, 'pending_count', pending,
          'conflict_count', conflict, 'failed_count', failed, 'no_match_count', no_match,
@@ -112,12 +112,17 @@ impl AdminSystemPort for AdminAdapter {
         if bytes as f64 > max * cfg.evict_high_watermark {
             let target = (max * cfg.evict_low_watermark) as i64;
             while bytes > target {
-                let row: Option<(String, i64)> = sqlx::query_as(
-                "SELECT cache_key, size_bytes FROM image_cache_index ORDER BY last_accessed_at, cache_key LIMIT 1",
+                let row: Option<(String, String, i64)> = sqlx::query_as(
+                "SELECT cache_key, local_rel_path, size_bytes FROM image_cache_index ORDER BY last_accessed_at, cache_key LIMIT 1",
             ).fetch_optional(&mut *tx).await.map_err(internal)?;
-                let Some((key, size)) = row else { break };
-                if key.len() == 33 && key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-                    match tokio::fs::remove_file(cfg.cache_dir.join(&key)).await {
+                let Some((key, rel_path, size)) = row else { break };
+                let path = std::path::Path::new(&rel_path);
+                if !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    match tokio::fs::remove_file(cfg.cache_dir.join(path)).await {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {

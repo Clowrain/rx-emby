@@ -3,9 +3,7 @@ use rx_emby_api::CatalogQuery;
 use serde_json::Value;
 use sqlx::{types::Json, QueryBuilder, Sqlite};
 
-pub(super) const ACTIVE: &str =
-    "EXISTS (SELECT 1 FROM sync_folders f JOIN sync_files s ON s.folder_id = f.id
-             WHERE f.work_id = w.id AND NOT f.is_ignored)";
+pub(super) const ACTIVE: &str = "w.active_folder_count > 0";
 
 pub(crate) fn work_id(raw: &str) -> Option<i64> {
     raw.strip_prefix("work_")

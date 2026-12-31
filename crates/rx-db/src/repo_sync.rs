@@ -67,6 +67,26 @@ impl SqliteDatabase {
                 .await
                 .map_err(repository_error)?;
         }
+        sqlx::query(
+            "UPDATE sync_folders SET file_count = (SELECT count(*) FROM sync_files WHERE folder_id = ?1)
+             WHERE id = ?1",
+        )
+        .bind(folder_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(repository_error)?;
+        if let Some(work_id) = folder.work_id {
+            sqlx::query(
+                "UPDATE media_works SET
+                 active_folder_count = (SELECT count(*) FROM sync_folders WHERE work_id = ?1 AND NOT is_ignored),
+                 active_file_count = (SELECT coalesce(sum(file_count), 0) FROM sync_folders WHERE work_id = ?1 AND NOT is_ignored)
+                 WHERE id = ?1",
+            )
+            .bind(work_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(repository_error)?;
+        }
         transaction.commit().await.map_err(repository_error)?;
         Ok(folder_id)
     }

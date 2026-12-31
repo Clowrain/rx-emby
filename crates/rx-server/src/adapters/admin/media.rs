@@ -8,8 +8,7 @@ mod metadata;
 mod prewarm;
 
 use super::{
-    begin_write, decode_json, decode_rows, internal, missing_record, ok, read_page, AdminAdapter,
-    AdminResult,
+    begin_write, decode_json, decode_rows, internal, missing_record, ok, AdminAdapter, AdminResult,
 };
 use serde_json::{json, Value};
 use sqlx::{types::Json as DbJson, QueryBuilder, SqliteConnection};
@@ -17,17 +16,24 @@ use sqlx::{types::Json as DbJson, QueryBuilder, SqliteConnection};
 #[async_trait]
 impl AdminMediaPort for AdminAdapter {
     async fn list(&self, query: MediaQuery) -> AdminResult<Value> {
+        let mut count_sql = QueryBuilder::new("SELECT count(*) FROM media_works w WHERE ");
+        push_media_filters(self, &query, &mut count_sql).await?;
+        let total: i64 = count_sql
+            .build_query_scalar()
+            .fetch_one(self.repos.db.read_pool())
+            .await
+            .map_err(internal)?;
         let mut sql = QueryBuilder::new(
-        "WITH page AS (SELECT json_object('id', w.id, 'title', w.title, 'original_title', w.original_title,
-         'media_type', w.media_type, 'category', w.category, 'year', w.year, 'tmdb_id', w.tmdb_id,
-         'metadata_source', w.metadata_source, 'external_id', w.external_id,
-         'poster_path', w.poster_path, 'rating', w.rating, 'updated_at', w.updated_at,
-         'is_locked', json(iif(w.is_locked, 'true', 'false')),
-         'active_file_count', (SELECT count(*) FROM sync_folders f JOIN sync_files s ON s.folder_id = f.id WHERE f.work_id = w.id AND NOT f.is_ignored),
-         'episode_count', (SELECT count(*) FROM sync_folders f JOIN sync_files s ON s.folder_id = f.id WHERE f.work_id = w.id AND NOT f.is_ignored),
-         'folder_count', (SELECT count(*) FROM sync_folders f WHERE f.work_id = w.id AND NOT f.is_ignored)) AS item,
-         count(*) OVER () AS total, row_number() OVER (ORDER BY ",
-    );
+            "SELECT json_object('id', w.id, 'title', w.title, 'original_title', w.original_title,
+             'media_type', w.media_type, 'category', w.category, 'year', w.year, 'tmdb_id', w.tmdb_id,
+             'metadata_source', w.metadata_source, 'external_id', w.external_id,
+             'poster_path', w.poster_path, 'rating', w.rating, 'updated_at', w.updated_at,
+             'is_locked', json(iif(w.is_locked, 'true', 'false')),
+             'active_file_count', w.active_file_count,
+             'episode_count', w.active_file_count,
+             'folder_count', w.active_folder_count) FROM media_works w WHERE ",
+        );
+        push_media_filters(self, &query, &mut sql).await?;
         let order = match query.sort_by.as_deref() {
             Some("title") => "w.title",
             Some("year") => "w.year",
@@ -44,44 +50,23 @@ impl AdminMediaPort for AdminAdapter {
         } else {
             " DESC"
         };
-        sql.push(order).push(direction).push(" NULLS LAST, w.id").push(direction)
-        .push(") AS position FROM media_works w WHERE EXISTS (SELECT 1 FROM sync_folders f JOIN sync_files s ON s.folder_id = f.id WHERE f.work_id = w.id AND NOT f.is_ignored)");
-        for (column, value) in [
-            ("w.category", query.category.as_deref()),
-            ("w.media_type", query.media_type.as_deref()),
-        ] {
-            if let Some(value) = value.filter(|s| !s.is_empty()) {
-                sql.push(" AND ").push(column).push(" = ").push_bind(value);
-            }
-        }
-        if query.category.as_deref() != Some("网盘目录") {
-            sql.push(" AND w.category <> '网盘目录'");
-        }
-        if let Some(keyword) = query
-            .keyword
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            sql.push(" AND (instr(lower(w.title), lower(")
-                .push_bind(keyword)
-                .push(")) > 0 OR instr(lower(w.original_title), lower(")
-                .push_bind(keyword)
-                .push(")) > 0 OR w.tmdb_id = ")
-                .push_bind(keyword.parse::<i32>().ok())
-                .push(")");
-        }
-        if let Some(id) = query.vlib_id {
-            super::virtual_libraries::filter_media(self, id, &mut sql).await?;
-        }
-        let (items, total) = read_page(
-            self,
-            sql,
-            query.limit.unwrap_or(30).clamp(1, 200),
-            query.offset.unwrap_or(0).max(0),
-        )
-        .await?;
-        Ok(json!({"items": items, "total": total}))
+        let limit = query.limit.unwrap_or(30).clamp(1, 200);
+        let offset = query.offset.unwrap_or(0).max(0);
+        sql.push(" ORDER BY ")
+            .push(order)
+            .push(direction)
+            .push(" NULLS LAST, w.id")
+            .push(direction)
+            .push(" LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows: Vec<String> = sql
+            .build_query_scalar()
+            .fetch_all(self.repos.db.read_pool())
+            .await
+            .map_err(internal)?;
+        Ok(json!({"items": decode_rows(rows)?, "total": total}))
     }
 
     async fn detail(&self, id: i64) -> AdminResult<Value> {
@@ -262,5 +247,42 @@ pub(super) async fn refresh_counts(conn: &mut SqliteConnection, id: i64) -> Admi
                               WHERE f.work_id = ?1 AND NOT f.is_ignored),
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
     ).bind(id).execute(conn).await.map_err(internal)?;
+    Ok(())
+}
+
+async fn push_media_filters<'a>(
+    state: &AdminAdapter,
+    query: &'a MediaQuery,
+    sql: &mut QueryBuilder<'a, sqlx::Sqlite>,
+) -> AdminResult<()> {
+    sql.push("w.active_folder_count > 0");
+    for (column, value) in [
+        ("w.category", query.category.as_deref()),
+        ("w.media_type", query.media_type.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|s| !s.is_empty()) {
+            sql.push(" AND ").push(column).push(" = ").push_bind(value);
+        }
+    }
+    if query.category.as_deref() != Some("网盘目录") {
+        sql.push(" AND w.category <> '网盘目录'");
+    }
+    if let Some(keyword) = query
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sql.push(" AND (instr(lower(w.title), lower(")
+            .push_bind(keyword)
+            .push(")) > 0 OR instr(lower(w.original_title), lower(")
+            .push_bind(keyword)
+            .push(")) > 0 OR w.tmdb_id = ")
+            .push_bind(keyword.parse::<i32>().ok())
+            .push(")");
+    }
+    if let Some(id) = query.vlib_id {
+        super::virtual_libraries::filter_media(state, id, sql).await?;
+    }
     Ok(())
 }

@@ -72,8 +72,7 @@ pub(in super::super) async fn filter_media(
 pub(super) async fn count(conn: &mut SqliteConnection, rule: &Value) -> AdminResult<i64> {
     validate(rule, 0)?;
     let mut sql = QueryBuilder::new(
-        "SELECT count(*) FROM media_works w WHERE EXISTS (SELECT 1 FROM sync_folders f
-         JOIN sync_files s ON s.folder_id = f.id WHERE f.work_id = w.id AND NOT f.is_ignored)",
+        "SELECT count(*) FROM media_works w WHERE w.active_folder_count > 0 AND w.category <> '网盘目录'",
     );
     push_rule(&mut sql, &clean(rule));
     sql.build_query_scalar()

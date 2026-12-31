@@ -8,7 +8,7 @@ mod promotion;
 use super::{
     begin_write, decode_rows, internal,
     media::{refresh_counts, set_folder_visibility},
-    missing_record, ok, read_page, unavailable, AdminAdapter, AdminResult,
+    missing_record, ok, unavailable, AdminAdapter, AdminResult,
 };
 use serde_json::{json, Value};
 use sqlx::{types::Json as DbJson, QueryBuilder};
@@ -19,65 +19,46 @@ pub(super) use promotion::promote as promote_browse_local;
 impl AdminStagingPort for AdminAdapter {
     async fn list(&self, query: StagingQuery) -> AdminResult<Value> {
         let ignored = query.is_ignored.unwrap_or(false);
+        let mut count_sql = QueryBuilder::new("SELECT count(*) FROM sync_folders f WHERE ");
+        push_staging_filters(&query, ignored, &mut count_sql);
+        let total: i64 = count_sql
+            .build_query_scalar()
+            .fetch_one(self.repos.db.read_pool())
+            .await
+            .map_err(internal)?;
+
         let mut sql = QueryBuilder::new(
-        "WITH page AS (SELECT json_object('id', f.id, 'folder_path', f.root_dir, 'parsed_title', f.clean_title,
-         'parsed_year', f.year, 'hint_tmdb_id', f.parsed_tmdb_id, 'media_type', f.inferred_media_type,
-         'category', f.category, 'scrape_state', f.scrape_state, 'conflict_reason', coalesce(f.conflict_reason, f.parse_reason),
-         'parse_reason', f.parse_reason, 'conflict_kind', f.conflict_kind,
-         'external_id_conflict', json(iif(f.external_id_conflict, 'true', 'false')),
-         'episodes_unresolved', json(iif(f.episodes_unresolved, 'true', 'false')),
-         'is_browse_folder', json(iif(f.match_tier = 4, 'true', 'false')),
-         'retry_count', f.retry_count, 'next_retry_at', f.next_retry_at,
-         'is_locked', json(iif(f.is_locked, 'true', 'false')), 'is_ignored', json(iif(f.is_ignored, 'true', 'false')),
-         'priority_boost', f.priority_boost, 'work_id', f.work_id, 'work_title', w.title,
-         'file_count', (SELECT count(*) FROM sync_files WHERE folder_id = f.id), 'updated_at', f.updated_at) AS item,
-         count(*) OVER () AS total, row_number() OVER (ORDER BY f.updated_at DESC, f.id DESC) AS position
-         FROM sync_folders f LEFT JOIN media_works w ON w.id = f.work_id WHERE f.is_ignored = ",
-    );
-        sql.push_bind(ignored);
-        if let Some(category) = query.category.filter(|value| !value.is_empty()) {
-            sql.push(" AND f.category = ").push_bind(category);
-        }
-        match query.scrape_state.as_deref() {
-            Some("pending") => {
-                sql.push(" AND f.scrape_state IN ('pending', 'pending_classify')");
-            }
-            Some(filter) if !matches!(filter, "" | "all") => {
-                sql.push(" AND f.scrape_state = ").push_bind(filter);
-            }
-            _ => {}
-        }
-        if let Some(keyword) = query
-            .keyword
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            sql.push(" AND (instr(lower(f.clean_title), lower(")
-                .push_bind(keyword)
-                .push(")) > 0 OR instr(trim(f.root_dir, '/'), ")
-                .push_bind(keyword.trim_start_matches('/'))
-                .push(") = 1 OR f.parsed_tmdb_id = ")
-                .push_bind(keyword.parse::<i32>().ok())
-                .push(")");
-        }
-        let reasons = reason_filters();
-        if let Some((_, filter)) = reasons
-            .iter()
-            .find(|(key, _)| query.reason_kind.as_deref() == Some(*key))
-        {
-            sql.push(" AND ").push(*filter);
-        }
-        let (items, total) = read_page(
-            self,
-            sql,
-            query.limit.unwrap_or(30).clamp(1, 200),
-            query.offset.unwrap_or_default().max(0),
-        )
-        .await?;
+            "SELECT json_object('id', f.id, 'folder_path', f.root_dir, 'parsed_title', f.clean_title,
+             'parsed_year', f.year, 'hint_tmdb_id', f.parsed_tmdb_id, 'media_type', f.inferred_media_type,
+             'category', f.category, 'scrape_state', f.scrape_state, 'conflict_reason', coalesce(f.conflict_reason, f.parse_reason),
+             'parse_reason', f.parse_reason, 'conflict_kind', f.conflict_kind,
+             'external_id_conflict', json(iif(f.external_id_conflict, 'true', 'false')),
+             'episodes_unresolved', json(iif(f.episodes_unresolved, 'true', 'false')),
+             'is_browse_folder', json(iif(f.match_tier = 4, 'true', 'false')),
+             'retry_count', f.retry_count, 'next_retry_at', f.next_retry_at,
+             'is_locked', json(iif(f.is_locked, 'true', 'false')), 'is_ignored', json(iif(f.is_ignored, 'true', 'false')),
+             'priority_boost', f.priority_boost, 'work_id', f.work_id, 'work_title', w.title,
+             'file_count', f.file_count, 'updated_at', f.updated_at)
+             FROM sync_folders f LEFT JOIN media_works w ON w.id = f.work_id WHERE ",
+        );
+        push_staging_filters(&query, ignored, &mut sql);
+        sql.push(" ORDER BY f.updated_at DESC, f.id DESC LIMIT ")
+            .push_bind(query.limit.unwrap_or(30).clamp(1, 200))
+            .push(" OFFSET ")
+            .push_bind(query.offset.unwrap_or_default().max(0));
+        let rows: Vec<String> = sql
+            .build_query_scalar()
+            .fetch_all(self.repos.db.read_pool())
+            .await
+            .map_err(internal)?;
+        let items = decode_rows(rows)?;
         let states: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT scrape_state, count(*) FROM sync_folders WHERE is_ignored = ? GROUP BY scrape_state",
-    ).bind(ignored).fetch_all(self.repos.db.read_pool()).await.map_err(internal)?;
+            "SELECT scrape_state, count(*) FROM sync_folders WHERE is_ignored = ? GROUP BY scrape_state",
+        )
+        .bind(ignored)
+        .fetch_all(self.repos.db.read_pool())
+        .await
+        .map_err(internal)?;
         let mut state_counts: std::collections::BTreeMap<String, i64> =
             states.into_iter().collect();
         if let Some(count) = state_counts.remove("pending_classify") {
@@ -171,6 +152,47 @@ impl AdminStagingPort for AdminAdapter {
 
     async fn convert_batch(&self, body: ConvertBatch) -> AdminResult<Value> {
         promotion::convert_batch(self, body).await
+    }
+}
+
+fn push_staging_filters<'a>(
+    query: &'a StagingQuery,
+    ignored: bool,
+    sql: &mut QueryBuilder<'a, sqlx::Sqlite>,
+) {
+    sql.push("f.is_ignored = ").push_bind(ignored);
+    if let Some(category) = query.category.as_deref().filter(|value| !value.is_empty()) {
+        sql.push(" AND f.category = ").push_bind(category);
+    }
+    match query.scrape_state.as_deref() {
+        Some("pending") => {
+            sql.push(" AND f.scrape_state IN ('pending', 'pending_classify')");
+        }
+        Some(filter) if !matches!(filter, "" | "all") => {
+            sql.push(" AND f.scrape_state = ").push_bind(filter);
+        }
+        _ => {}
+    }
+    if let Some(keyword) = query
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        sql.push(" AND (instr(lower(f.clean_title), lower(")
+            .push_bind(keyword)
+            .push(")) > 0 OR instr(trim(f.root_dir, '/'), ")
+            .push_bind(keyword.trim_start_matches('/'))
+            .push(") = 1 OR f.parsed_tmdb_id = ")
+            .push_bind(keyword.parse::<i32>().ok())
+            .push(")");
+    }
+    let reasons = reason_filters();
+    if let Some((_, filter)) = reasons
+        .iter()
+        .find(|(key, _)| query.reason_kind.as_deref() == Some(*key))
+    {
+        sql.push(" AND ").push(*filter);
     }
 }
 

@@ -12,6 +12,9 @@ impl Repositories {
         read: CatalogRead<'_>,
         query: &CatalogQuery,
     ) -> Result<CatalogPage> {
+        if !needs_user_state_before_page(query) {
+            return self.work_page_fast(user, read, query).await;
+        }
         let mut sql = self.filtered_works(user, read, query).await?;
         sql.push(" SELECT COUNT(*) FROM filtered WHERE 1");
         user_filters(&mut sql, query);
@@ -38,21 +41,56 @@ impl Repositories {
         })
     }
 
-    pub(super) async fn filtered_works(
+    /// 无个人状态筛选/排序时，先按索引分页取当前页作品，再只为该页行计算播放进度与收藏状态。
+    async fn work_page_fast(
         &self,
         user: &User,
         read: CatalogRead<'_>,
         query: &CatalogQuery,
-    ) -> Result<QueryBuilder<'static, Sqlite>> {
-        let mut sql = QueryBuilder::new("WITH filtered AS (SELECT w.*, ");
+    ) -> Result<CatalogPage> {
+        let mut count_sql = QueryBuilder::new("SELECT COUNT(*) FROM media_works w WHERE ");
+        self.push_work_predicates(&mut count_sql, user, read, query)
+            .await?;
+        let total: i64 = count_sql
+            .build_query_scalar()
+            .fetch_one(self.db.read_pool())
+            .await
+            .map_err(storage)?;
+
+        let mut sql = QueryBuilder::new("WITH page_works AS (SELECT w.* FROM media_works w WHERE ");
+        self.push_work_predicates(&mut sql, user, read, query)
+            .await?;
+        order_works(&mut sql, read, query);
+        pagination(&mut sql, query);
+        sql.push("), filtered AS (SELECT w.*, ");
         project_user_fields(&mut sql, user);
         sql.push(", ")
             .push_bind(self.server_id.clone())
-            .push(" AS server_id FROM media_works w WHERE ")
-            .push(ACTIVE);
-        categories(&mut sql, user, "w.category");
-        query_filters(&mut sql, query);
-        self.parent_filter(&mut sql, user, query.parent_id.as_deref())
+            .push(" AS server_id FROM page_works w) SELECT ")
+            .push(WORK_JSON)
+            .push(" FROM filtered");
+        let items = sql
+            .build_query_scalar::<Json<Value>>()
+            .fetch_all(self.db.read_pool())
+            .await
+            .map_err(storage)?;
+        Ok(CatalogPage {
+            items: items.into_iter().map(|item| item.0).collect(),
+            total: total as u64,
+        })
+    }
+
+    async fn push_work_predicates(
+        &self,
+        sql: &mut QueryBuilder<'static, Sqlite>,
+        user: &User,
+        read: CatalogRead<'_>,
+        query: &CatalogQuery,
+    ) -> Result<()> {
+        sql.push(ACTIVE);
+        categories(sql, user, "w.category");
+        query_filters(sql, query);
+        self.parent_filter(sql, user, query.parent_id.as_deref())
             .await?;
         match read {
             CatalogRead::Latest {
@@ -75,6 +113,22 @@ impl Repositories {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    pub(super) async fn filtered_works(
+        &self,
+        user: &User,
+        read: CatalogRead<'_>,
+        query: &CatalogQuery,
+    ) -> Result<QueryBuilder<'static, Sqlite>> {
+        let mut sql = QueryBuilder::new("WITH filtered AS (SELECT w.*, ");
+        project_user_fields(&mut sql, user);
+        sql.push(", ")
+            .push_bind(self.server_id.clone())
+            .push(" AS server_id FROM media_works w WHERE ");
+        self.push_work_predicates(&mut sql, user, read, query)
+            .await?;
         sql.push(")");
         Ok(sql)
     }
@@ -151,6 +205,22 @@ fn project_user_fields(sql: &mut QueryBuilder<'_, Sqlite>, user: &User) {
             )
             .push(alias);
     }
+}
+
+fn needs_user_state_before_page(query: &CatalogQuery) -> bool {
+    if query.is_favorite.is_some() {
+        return true;
+    }
+    if values(query.filters.as_deref()).any(|filter| {
+        matches!(
+            filter.to_ascii_lowercase().as_str(),
+            "isfavorite" | "isfavoriteorlikes" | "isnotfavorite" | "isplayed" | "isunplayed" | "isresumable"
+        )
+    }) {
+        return true;
+    }
+    values(query.sort_by.as_deref())
+        .any(|sort| matches!(sort.to_ascii_lowercase().as_str(), "dateplayed" | "playcount"))
 }
 
 fn order_works(sql: &mut QueryBuilder<'_, Sqlite>, read: CatalogRead<'_>, query: &CatalogQuery) {

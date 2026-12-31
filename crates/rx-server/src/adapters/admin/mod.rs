@@ -95,33 +95,6 @@ fn decode_rows(rows: Vec<String>) -> AdminResult<Vec<Value>> {
     rows.iter().map(|row| decode_json(row)).collect()
 }
 
-async fn read_page(
-    state: &AdminAdapter,
-    mut sql: sqlx::QueryBuilder<'_, Sqlite>,
-    limit: i64,
-    offset: i64,
-) -> AdminResult<(Vec<Value>, i64)> {
-    sql.push(") SELECT item, total FROM page WHERE position = 1 OR (position > ")
-        .push_bind(offset)
-        .push(" AND position - ")
-        .push_bind(offset)
-        .push(" <= ")
-        .push_bind(limit)
-        .push(") ORDER BY position");
-    let rows: Vec<(String, i64)> = sql
-        .build_query_as()
-        .fetch_all(state.repos.db.read_pool())
-        .await
-        .map_err(internal)?;
-    let total = rows.first().map_or(0, |row| row.1);
-    let items = rows
-        .into_iter()
-        .skip(usize::from(offset > 0))
-        .map(|(row, _)| decode_json(&row))
-        .collect::<AdminResult<_>>()?;
-    Ok((items, total))
-}
-
 fn missing_record(message: &str) -> AdminError {
     AdminError(AdminErrorKind::Unprocessable, message.into())
 }

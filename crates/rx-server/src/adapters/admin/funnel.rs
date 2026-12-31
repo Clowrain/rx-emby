@@ -1,4 +1,4 @@
-use super::{begin_write, decode_rows, internal, read_page, staging, AdminAdapter, AdminResult};
+use super::{begin_write, decode_rows, internal, staging, AdminAdapter, AdminResult};
 use async_trait::async_trait;
 use rx_admin_api::ports::funnel::{AdminFunnelPort, Archive, BrowseQuery};
 use rx_admin_api::ports::media::Ignore;
@@ -62,28 +62,52 @@ impl AdminFunnelPort for AdminAdapter {
         let parent = query.parent_id.unwrap_or_default();
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let offset = query.offset.unwrap_or_default().max(0);
-        let mut sql = QueryBuilder::new(
-        "WITH page AS (SELECT json_object('node_id', CAST(b.node_id AS TEXT), 'parent_id', CAST(b.parent_id AS TEXT),
-         'node_kind', b.node_kind, 'name', b.name, 'full_path', b.full_path, 'folder_id', b.folder_id,
-         'work_id', b.work_id, 'child_dir_count', (SELECT count(*) FROM browse_nodes c WHERE c.parent_id = b.node_id),
-         'file_count', b.file_count, 'category', f.category, 'inferred_media_type', f.inferred_media_type,
-         'clean_title', f.clean_title, 'year', f.year, 'scrape_state', f.scrape_state) AS item,
-         count(*) OVER () AS total, row_number() OVER (ORDER BY b.node_kind, b.name, b.node_id) AS position
-         FROM browse_nodes b LEFT JOIN sync_folders f ON f.id = b.folder_id WHERE ",
-    );
-        if let Some(keyword) = query
+        let keyword = query
             .q
             .as_deref()
             .map(str::trim)
-            .filter(|keyword| !keyword.is_empty())
-        {
+            .filter(|keyword| !keyword.is_empty());
+
+        let mut count_sql = QueryBuilder::new("SELECT count(*) FROM browse_nodes b WHERE ");
+        if let Some(keyword) = keyword {
+            count_sql
+                .push("b.node_kind = 1 AND instr(lower(b.full_path), lower(")
+                .push_bind(keyword)
+                .push(")) > 0");
+        } else {
+            count_sql.push("b.parent_id = ").push_bind(parent);
+        }
+        let total: i64 = count_sql
+            .build_query_scalar()
+            .fetch_one(self.repos.db.read_pool())
+            .await
+            .map_err(internal)?;
+
+        let mut sql = QueryBuilder::new(
+            "SELECT json_object('node_id', CAST(b.node_id AS TEXT), 'parent_id', CAST(b.parent_id AS TEXT),
+             'node_kind', b.node_kind, 'name', b.name, 'full_path', b.full_path, 'folder_id', b.folder_id,
+             'work_id', b.work_id, 'child_dir_count', b.child_dir_count,
+             'file_count', b.file_count, 'category', f.category, 'inferred_media_type', f.inferred_media_type,
+             'clean_title', f.clean_title, 'year', f.year, 'scrape_state', f.scrape_state)
+             FROM browse_nodes b LEFT JOIN sync_folders f ON f.id = b.folder_id WHERE ",
+        );
+        if let Some(keyword) = keyword {
             sql.push("b.node_kind = 1 AND instr(lower(b.full_path), lower(")
                 .push_bind(keyword)
                 .push(")) > 0");
         } else {
             sql.push("b.parent_id = ").push_bind(parent);
         }
-        let (items, total) = read_page(self, sql, limit, offset).await?;
+        sql.push(" ORDER BY b.node_kind ASC, b.name ASC, b.node_id ASC LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows: Vec<String> = sql
+            .build_query_scalar()
+            .fetch_all(self.repos.db.read_pool())
+            .await
+            .map_err(internal)?;
+        let items = decode_rows(rows)?;
         let breadcrumbs = sqlx::query_scalar(
         "WITH RECURSIVE crumbs(node_id, parent_id, name, depth) AS (
            SELECT node_id, parent_id, name, 0 FROM browse_nodes WHERE node_id = ?
